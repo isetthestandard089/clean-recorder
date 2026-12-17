@@ -18,6 +18,9 @@ jobs:
         shell: bash
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - name: The program must start without the Microsoft C++ runtime
+        shell: bash
+        run: "! grep -a -i -q vcruntime140.dll target/release/clean-recorder.exe"
       - name: Pack
         shell: bash
         run: |

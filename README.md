@@ -20,7 +20,8 @@
 
 ## Start
 
-Download the zip file from [Releases](https://github.com/isetthestandard089/clean-recorder/releases), unpack it and double-click `clean-recorder.exe`. No installation needed.
+1. Open [Releases](https://github.com/isetthestandard089/clean-recorder/releases) and download the file ending in **`windows-x64.zip`**. "Source code" does not contain the program.
+2. Unpack it and double-click `clean-recorder.exe`. No installation needed.
 
 The program is not signed, so Windows may show a warning the first time.
 
@@ -120,7 +121,7 @@ The program is then in `target\release\clean-recorder.exe`.
 | `src/platform/windows/thumbs.rs` | Live thumbnails in the preview |
 | `src/platform/stub.rs` | Sample data to view the user interface without Windows |
 
-To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.0.0`. GitHub then builds the program and prepares a draft release, which you check and publish.
+To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.0.1`. GitHub then builds the program and prepares a draft release, which you check and publish.
 
 Settings and templates are stored in `%APPDATA%\Clean Recorder\settings.json`.
 
