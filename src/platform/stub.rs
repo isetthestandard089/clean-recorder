@@ -1,0 +1,139 @@
+use crate::model::*;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+pub enum AppEvent {
+    List(Vec<AppEntry>),
+    Icon(usize, IconImage),
+    Finished,
+}
+
+pub fn startup() {}
+pub fn attach(_cc: &eframe::CreationContext<'_>) {}
+pub fn exclude_from_capture(_on: bool) {}
+pub fn show_file(_p: &std::path::Path) {}
+
+pub fn audio_devices() -> Vec<Device> {
+    ["Microphone (USB Audio)", "Headset (Bluetooth)", "Line-In"]
+        .iter()
+        .enumerate()
+        .map(|(i, n)| Device { id: format!("demo.{i}"), name: n.to_string() })
+        .collect()
+}
+
+pub fn webcams() -> Vec<Device> {
+    vec![Device { id: "demo.cam".into(), name: "HD Webcam".into() }]
+}
+
+#[derive(Clone)]
+pub struct CameraFrame {
+    pub w: usize,
+    pub h: usize,
+    pub bgra: Arc<Vec<u8>>,
+    pub number: u64,
+}
+
+/// Shows a still color gradient.
+pub struct Camera(CameraFrame);
+impl Camera {
+    pub fn open(_d: &Device) -> Self {
+        let (w, h) = (640, 360);
+        let bgra = (0..w * h).flat_map(|i| [(i % w * 255 / w) as u8, 120, (i / w * 255 / h) as u8, 255]).collect();
+        Self(CameraFrame { w, h, bgra: Arc::new(bgra), number: 1 })
+    }
+    pub fn frame(&self) -> Option<CameraFrame> {
+        Some(self.0.clone())
+    }
+    pub fn error(&self) -> Option<String> {
+        None
+    }
+}
+
+pub fn monitors() -> Vec<MonitorInfo> {
+    vec![
+        MonitorInfo { handle: 1, name: "Display 1".into(), x: 0, y: 0, w: 2560, h: 1440, scale: 1.25 },
+        MonitorInfo { handle: 2, name: "Display 2".into(), x: 2560, y: 0, w: 1920, h: 1080, scale: 1.0 },
+    ]
+}
+
+pub fn load_apps(_extra: Vec<std::path::PathBuf>, _ctx: eframe::egui::Context) -> Receiver<AppEvent> {
+    let names = [
+        "Browser", "Editor", "File Explorer", "Terminal", "Mail", "Music", "Calculator", "Calendar", "Maps",
+        "Photos", "Notes", "Paint", "Settings", "Weather", "Clock", "Camera", "Video Editor",
+        "Spreadsheet", "Word Processor", "Presentation", "Database Manager", "Task Scheduler",
+    ];
+    let (tx, rx) = channel();
+    let mut list: Vec<AppEntry> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| AppEntry { id: format!("demo.{i}"), name: n.to_string(), on_desktop: i < 4, ..Default::default() })
+        .collect();
+    list.push(AppEntry { id: "demo.bin".into(), name: "Recycle Bin".into(), on_desktop: true, is_folder: true, ..Default::default() });
+    let n = list.len();
+    let _ = tx.send(AppEvent::List(list));
+    for i in 0..n {
+        let hue = [[31u8, 102, 193], [59, 70, 87], [168, 100, 15], [16, 22, 29], [29, 122, 114], [154, 53, 99]][i % 6];
+        let mut rgba = Vec::new();
+        for y in 0..64i32 {
+            for x in 0..64i32 {
+                let (dx, dy) = ((x - 32).abs() - 20, (y - 32).abs() - 20);
+                let inside = dx.max(0).pow(2) + dy.max(0).pow(2) <= 100;
+                rgba.extend_from_slice(&[hue[0], hue[1], hue[2], if inside { 255 } else { 0 }]);
+            }
+        }
+        let _ = tx.send(AppEvent::Icon(i, IconImage { w: 64, h: 64, rgba }));
+    }
+    let _ = tx.send(AppEvent::Finished);
+    rx
+}
+
+pub fn live_windows(apps: &[AppEntry], _m: &MonitorInfo) -> Vec<LiveWindow> {
+    apps.iter()
+        .enumerate()
+        .filter(|(_, a)| a.choice.window == WindowMode::Open)
+        .map(|(i, _)| LiveWindow { hwnd: i as isize + 1, app: i, rect: [0.28, 0.14, 0.62, 0.66] })
+        .collect()
+}
+
+#[derive(Default)]
+pub struct Thumbnails;
+impl Thumbnails {
+    /// `false`: no live thumbnails available, the user interface draws placeholders.
+    pub fn update(&mut self, _w: &[LiveWindow], _area: eframe::egui::Rect, _visible: eframe::egui::Rect, _ppp: f32) -> bool {
+        false
+    }
+    pub fn clear(&mut self) {}
+}
+
+pub struct Session {
+    start: Instant,
+    stopped: bool,
+    record: bool,
+    paused_at: Option<Instant>,
+    paused: Duration,
+}
+impl Session {
+    pub fn start(cfg: SessionConfig, _ctx: eframe::egui::Context) -> Self {
+        Self { start: Instant::now(), stopped: false, record: cfg.output.is_some(), paused_at: None, paused: Duration::ZERO }
+    }
+    pub fn stop(&mut self) {
+        self.stopped = true;
+    }
+    pub fn toggle_pause(&mut self) {
+        match self.paused_at.take() {
+            Some(t) => self.paused += t.elapsed(),
+            None => self.paused_at = Some(Instant::now()),
+        }
+    }
+    pub fn state(&self) -> SessionState {
+        if self.stopped {
+            return SessionState::Done(if self.record { Err("Recording only works on Windows.".into()) } else { Ok(None) });
+        }
+        let pause = self.paused + self.paused_at.map_or(Duration::ZERO, |t| t.elapsed());
+        match (self.start.elapsed() - pause).as_secs() {
+            s @ 0..3 => SessionState::Countdown(3 - s as u32),
+            s => SessionState::Running { seconds: s - 3, paused: self.paused_at.is_some(), note: None },
+        }
+    }
+}

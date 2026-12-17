@@ -1,0 +1,745 @@
+//! Shared data types: apps, settings, icon layout.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+/// Name of the app. Change it only here.
+pub const APP_NAME: &str = "Clean Recorder";
+
+/// Shortcut that ends a recording or test run (registered in `platform::windows::session`).
+pub const STOP_HOTKEY: &str = "Ctrl+Shift+F9";
+/// Shortcut that pauses and resumes a recording.
+pub const PAUSE_HOTKEY: &str = "Ctrl+Shift+F8";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum WindowMode {
+    /// Never appears in the video.
+    #[default]
+    Off,
+    /// Appears once the app is opened.
+    Launchable,
+    /// Visible from the start.
+    Open,
+}
+
+impl WindowMode {
+    pub const ALL: [WindowMode; 3] = [WindowMode::Off, WindowMode::Launchable, WindowMode::Open];
+    pub fn label(self) -> &'static str {
+        match self {
+            WindowMode::Off => "Hidden",
+            WindowMode::Launchable => "On launch",
+            WindowMode::Open => "Open",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct Choice {
+    pub icon: bool,
+    pub window: WindowMode,
+}
+
+/// RGBA, not premultiplied.
+#[derive(Clone, Debug)]
+pub struct IconImage {
+    pub w: usize,
+    pub h: usize,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AppEntry {
+    /// AppUserModelID, desktop item or path to the .exe.
+    pub id: String,
+    pub name: String,
+    /// Path to the .exe if Windows knows it.
+    pub target: Option<String>,
+    pub on_desktop: bool,
+    /// Folder, Recycle Bin etc.: opens an Explorer window.
+    pub is_folder: bool,
+    pub icon: Option<IconImage>,
+    pub choice: Choice,
+}
+
+impl AppEntry {
+    pub fn selected(&self) -> bool {
+        self.choice.icon || self.choice.window != WindowMode::Off
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonitorInfo {
+    pub handle: isize,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub scale: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Resolution {
+    Original,
+    P1080,
+    P1440,
+    P2160,
+}
+
+impl Resolution {
+    pub const ALL: [Resolution; 4] =
+        [Resolution::Original, Resolution::P1080, Resolution::P1440, Resolution::P2160];
+    pub fn label(self) -> &'static str {
+        match self {
+            Resolution::Original => "Original",
+            Resolution::P1080 => "1080p",
+            Resolution::P1440 => "1440p",
+            Resolution::P2160 => "4K",
+        }
+    }
+    /// Target size at the same aspect ratio; always even and at most 4096 wide (H.264).
+    pub fn output_size(self, w: u32, h: u32) -> (u32, u32) {
+        let th = match self {
+            Resolution::Original => h,
+            Resolution::P1080 => 1080,
+            Resolution::P1440 => 1440,
+            Resolution::P2160 => 2160,
+        };
+        let (mut ow, mut oh) = (w as f64 * th as f64 / h as f64, th as f64);
+        let k = (4096.0 / ow).min(4096.0 / oh).min(1.0);
+        ow *= k;
+        oh *= k;
+        (((ow / 2.0).round() as u32) * 2, ((oh / 2.0).round() as u32) * 2)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Quality {
+    Small,
+    Medium,
+    High,
+}
+
+impl Quality {
+    pub const ALL: [Quality; 3] = [Quality::Small, Quality::Medium, Quality::High];
+    pub fn label(self) -> &'static str {
+        match self {
+            Quality::Small => "Small",
+            Quality::Medium => "Medium",
+            Quality::High => "High",
+        }
+    }
+    pub fn bitrate(self, w: u32, h: u32, fps: u32) -> u32 {
+        let per_pixel = match self {
+            Quality::Small => 0.05,
+            Quality::Medium => 0.09,
+            Quality::High => 0.16,
+        };
+        ((w as f64 * h as f64 * fps as f64 * per_pixel) as u32).clamp(2_000_000, 120_000_000)
+    }
+}
+
+/// Bits per second of the audio track.
+pub const AUDIO_BITRATE: u32 = 192_000;
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Wallpaper {
+    BuiltIn(usize),
+    File(PathBuf),
+}
+
+/// Microphone or webcam.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+}
+
+/// Target platform. Sets the size of the video; `Display` keeps the shape of the display.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Format {
+    #[default]
+    Display,
+    TikTok,
+    InstagramReel,
+    InstagramStory,
+    YouTubeShorts,
+    FacebookReel,
+    FacebookStory,
+    Snapchat,
+    Pinterest,
+    Threads,
+    WhatsAppStatus,
+    InstagramFeed,
+    FacebookFeed,
+    LinkedInFeed,
+    Square,
+    YouTube,
+    X,
+    LinkedIn,
+    Facebook,
+    Twitch,
+    Reddit,
+    Bluesky,
+    Vimeo,
+}
+
+impl Format {
+    /// For the menu, grouped by shape.
+    pub const GROUPS: [(&'static str, &'static [Format]); 4] = [
+        (
+            "Vertical 9:16",
+            &[
+                Format::TikTok,
+                Format::InstagramReel,
+                Format::InstagramStory,
+                Format::YouTubeShorts,
+                Format::FacebookReel,
+                Format::FacebookStory,
+                Format::Snapchat,
+                Format::Pinterest,
+                Format::Threads,
+                Format::WhatsAppStatus,
+            ],
+        ),
+        ("Portrait 4:5", &[Format::InstagramFeed, Format::FacebookFeed, Format::LinkedInFeed]),
+        ("Square 1:1", &[Format::Square]),
+        (
+            "Landscape 16:9",
+            &[
+                Format::YouTube,
+                Format::X,
+                Format::LinkedIn,
+                Format::Facebook,
+                Format::Twitch,
+                Format::Reddit,
+                Format::Bluesky,
+                Format::Vimeo,
+            ],
+        ),
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Format::Display => "Same as display",
+            Format::TikTok => "TikTok",
+            Format::InstagramReel => "Instagram Reel",
+            Format::InstagramStory => "Instagram Story",
+            Format::YouTubeShorts => "YouTube Shorts",
+            Format::FacebookReel => "Facebook Reel",
+            Format::FacebookStory => "Facebook Story",
+            Format::Snapchat => "Snapchat",
+            Format::Pinterest => "Pinterest",
+            Format::Threads => "Threads",
+            Format::WhatsAppStatus => "WhatsApp Status",
+            Format::InstagramFeed => "Instagram feed",
+            Format::FacebookFeed => "Facebook feed",
+            Format::LinkedInFeed => "LinkedIn feed",
+            Format::Square => "Square post",
+            Format::YouTube => "YouTube",
+            Format::X => "X (Twitter)",
+            Format::LinkedIn => "LinkedIn",
+            Format::Facebook => "Facebook",
+            Format::Twitch => "Twitch",
+            Format::Reddit => "Reddit",
+            Format::Bluesky => "Bluesky",
+            Format::Vimeo => "Vimeo",
+        }
+    }
+
+    /// `None` = depends on display and resolution.
+    pub fn size(self) -> Option<(u32, u32)> {
+        let group = Format::GROUPS.iter().position(|(_, list)| list.contains(&self))?;
+        Some([(1080, 1920), (1080, 1350), (1080, 1080), (1920, 1080)][group])
+    }
+}
+
+/// How the display gets into a format with a different shape.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Fit {
+    /// The whole display, with a background around it.
+    #[default]
+    Whole,
+    /// Fills the video, the rest of the display is cut off.
+    Fill,
+}
+
+/// Webcam picture in the video.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Webcam {
+    pub on: bool,
+    pub device: Option<Device>,
+    /// Position within the free space: 0 = left or top, 1 = right or bottom.
+    pub x: f32,
+    pub y: f32,
+    /// Width relative to the video.
+    pub size: f32,
+}
+
+impl Default for Webcam {
+    fn default() -> Self {
+        Self { on: false, device: None, x: 0.98, y: 0.96, size: 0.25 }
+    }
+}
+
+impl Webcam {
+    pub const MIN: f32 = 0.08;
+
+    /// Place in the video as x, y, width, height. Never sticks out.
+    pub fn rect(&self, aspect: f32, out: (u32, u32)) -> [u32; 4] {
+        let (ow, oh) = (out.0 as f32, out.1 as f32);
+        let w = (ow * self.size.clamp(Self::MIN, 1.0)).min(oh * aspect);
+        let even = |v: f32, max: u32| (((v / 2.0).round() as u32) * 2).clamp(2, max);
+        let (w, h) = (even(w, out.0), even(w / aspect, out.1));
+        let at = |pos: f32, free: u32| (pos.clamp(0.0, 1.0) * free as f32).round() as u32;
+        [at(self.x, out.0 - w), at(self.y, out.1 - h), w, h]
+    }
+}
+
+/// Which part of the display goes where in the video; each x, y, width, height.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FrameLayout {
+    pub src: [u32; 4],
+    pub dst: [u32; 4],
+}
+
+impl FrameLayout {
+    /// `section`: which part stays visible with `Fit::Fill`, 0 = left or top, 1 = right or bottom.
+    pub fn new(display: (u32, u32), out: (u32, u32), fit: Fit, section: f32) -> Self {
+        let (dw, dh) = (display.0 as f64, display.1 as f64);
+        let (kx, ky) = (out.0 as f64 / dw, out.1 as f64 / dh);
+        let even = |v: f64, max: u32| (((v / 2.0).round() as u32) * 2).clamp(2, max);
+        let (mut src, mut dst) = ([0, 0, display.0, display.1], [0, 0, out.0, out.1]);
+        // Rounding to even sizes is no different shape.
+        if (kx / ky - 1.0).abs() > 0.004 {
+            match fit {
+                Fit::Whole => {
+                    let k = kx.min(ky);
+                    let (w, h) = (even(dw * k, out.0), even(dh * k, out.1));
+                    dst = [(out.0 - w) / 2, (out.1 - h) / 2, w, h];
+                }
+                Fit::Fill => {
+                    let k = kx.max(ky);
+                    let (w, h) = (even(out.0 as f64 / k, display.0), even(out.1 as f64 / k, display.1));
+                    let at = |free: u32| (section.clamp(0.0, 1.0) * free as f32).round() as u32;
+                    src = [at(display.0 - w), at(display.1 - h), w, h];
+                }
+            }
+        }
+        Self { src, dst }
+    }
+
+    /// Does the display fill the whole video?
+    pub fn covers(&self, out: (u32, u32)) -> bool {
+        self.dst == [0, 0, out.0, out.1]
+    }
+}
+
+/// A named setup: everything except file name and save location.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Template {
+    pub monitor: usize,
+    pub wallpaper: Wallpaper,
+    pub taskbar: bool,
+    pub cursor: bool,
+    pub resolution: Resolution,
+    pub fps: u32,
+    pub quality: Quality,
+    #[serde(default)]
+    pub audio: Option<Device>,
+    /// Older templates have no switch: the microphone is on if one is chosen.
+    #[serde(default = "on")]
+    pub mic: bool,
+    #[serde(default)]
+    pub system_audio: bool,
+    #[serde(default)]
+    pub webcam: Webcam,
+    #[serde(default)]
+    pub format: Format,
+    #[serde(default)]
+    pub fit: Fit,
+    #[serde(default = "middle")]
+    pub section: f32,
+    pub choices: BTreeMap<String, Choice>,
+}
+
+fn on() -> bool {
+    true
+}
+
+fn middle() -> f32 {
+    0.5
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub monitor: usize,
+    pub wallpaper: Wallpaper,
+    pub taskbar: bool,
+    pub cursor: bool,
+    pub resolution: Resolution,
+    pub fps: u32,
+    pub quality: Quality,
+    /// Chosen microphone; recorded only if `mic` is on.
+    pub audio: Option<Device>,
+    pub mic: bool,
+    /// Sound the PC plays.
+    pub system_audio: bool,
+    pub webcam: Webcam,
+    pub format: Format,
+    pub fit: Fit,
+    /// Visible part of the display with `Fit::Fill`.
+    pub section: f32,
+    pub choices: BTreeMap<String, Choice>,
+    pub templates: BTreeMap<String, Template>,
+    /// Most recently loaded or saved template.
+    pub template: Option<String>,
+    /// Without extension; empty = automatic name with date and time.
+    pub file_name: String,
+    /// `None` = "Recordings" folder inside Videos.
+    pub folder: Option<PathBuf>,
+    /// Programs added by the user.
+    pub extra: Vec<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            monitor: 0,
+            wallpaper: Wallpaper::BuiltIn(0),
+            taskbar: false,
+            cursor: true,
+            resolution: Resolution::Original,
+            fps: 60,
+            quality: Quality::High,
+            audio: None,
+            mic: on(),
+            system_audio: false,
+            webcam: Webcam::default(),
+            format: Format::Display,
+            fit: Fit::Whole,
+            section: middle(),
+            choices: BTreeMap::new(),
+            templates: BTreeMap::new(),
+            template: None,
+            file_name: String::new(),
+            folder: None,
+            extra: Vec::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn dir() -> PathBuf {
+        dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("Clean Recorder")
+    }
+    pub fn to_template(&self) -> Template {
+        Template {
+            monitor: self.monitor,
+            wallpaper: self.wallpaper.clone(),
+            taskbar: self.taskbar,
+            cursor: self.cursor,
+            resolution: self.resolution,
+            fps: self.fps,
+            quality: self.quality,
+            audio: self.audio.clone(),
+            mic: self.mic,
+            system_audio: self.system_audio,
+            webcam: self.webcam.clone(),
+            format: self.format,
+            fit: self.fit,
+            section: self.section,
+            choices: self.choices.clone(),
+        }
+    }
+
+    pub fn apply_template(&mut self, t: &Template) {
+        self.monitor = t.monitor;
+        self.wallpaper = t.wallpaper.clone();
+        self.taskbar = t.taskbar;
+        self.cursor = t.cursor;
+        self.resolution = t.resolution;
+        self.fps = t.fps;
+        self.quality = t.quality;
+        self.audio = t.audio.clone();
+        self.mic = t.mic;
+        self.system_audio = t.system_audio;
+        self.webcam = t.webcam.clone();
+        self.format = t.format;
+        self.fit = t.fit;
+        self.section = t.section;
+        self.choices = t.choices.clone();
+    }
+
+    /// The microphone to record, if it is switched on.
+    pub fn microphone(&self) -> Option<&Device> {
+        self.audio.as_ref().filter(|_| self.mic)
+    }
+
+    /// Size of the video for a display of this size.
+    pub fn output_size(&self, w: u32, h: u32) -> (u32, u32) {
+        self.format.size().unwrap_or_else(|| self.resolution.output_size(w, h))
+    }
+
+    /// Estimated megabytes per minute with a lot of motion; still pictures need far less.
+    pub fn megabytes_per_minute(&self, out: (u32, u32)) -> f64 {
+        let sound = if self.microphone().is_some() || self.system_audio { AUDIO_BITRATE } else { 0 };
+        (self.quality.bitrate(out.0, out.1, self.fps) + sound) as f64 * 60.0 / 8.0 / 1e6
+    }
+
+    pub fn output_dir(&self) -> PathBuf {
+        self.folder.clone().unwrap_or_else(|| {
+            dirs::video_dir().or_else(dirs::home_dir).unwrap_or_default().join("Recordings")
+        })
+    }
+
+    /// Creates the folder and returns a path that does not overwrite an existing file.
+    pub fn next_output(&self) -> Result<PathBuf, String> {
+        let dir = self.output_dir();
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("The save location {} is not available: {e}", dir.display()))?;
+        let mut name = clean_file_name(&self.file_name);
+        if name.is_empty() {
+            name = chrono::Local::now().format("Recording %Y-%m-%d %H-%M-%S").to_string();
+        }
+        let mut path = dir.join(format!("{name}.mp4"));
+        let mut n = 2;
+        while path.exists() {
+            path = dir.join(format!("{name} ({n}).mp4"));
+            n += 1;
+        }
+        Ok(path)
+    }
+
+    pub fn load() -> Self {
+        std::fs::read(Self::dir().join("settings.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+    pub fn save(&self) {
+        let dir = Self::dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(json) = serde_json::to_vec_pretty(self) {
+            let _ = std::fs::write(dir.join("settings.json"), json);
+        }
+    }
+}
+
+/// Removes characters Windows does not allow in file names, and a duplicate extension.
+pub fn clean_file_name(raw: &str) -> String {
+    let mut s: String = raw.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '-' } else { c }).collect();
+    if s.to_lowercase().ends_with(".mp4") {
+        s.truncate(s.len() - 4);
+    }
+    let s: String = s.trim().trim_end_matches(['.', ' ']).chars().take(120).collect();
+    let stem = s.split('.').next().unwrap_or("").to_uppercase();
+    let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
+        || (stem.chars().count() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.ends_with(|c: char| c.is_ascii_digit()));
+    if reserved { format!("_{s}") } else { s }
+}
+
+/// Everything a recording or test run needs.
+#[derive(Clone)]
+pub struct SessionConfig {
+    pub monitor: MonitorInfo,
+    /// Wallpaper at monitor size, RGBA.
+    pub wallpaper: std::sync::Arc<image::RgbaImage>,
+    pub label_dark: bool,
+    pub label_shadow: bool,
+    pub apps: Vec<AppEntry>,
+    pub taskbar: bool,
+    pub cursor: bool,
+    /// `None` = without microphone.
+    pub audio: Option<Device>,
+    pub system_audio: bool,
+    pub webcam: Option<Webcam>,
+    pub layout: FrameLayout,
+    /// Visible around the display if it does not fill the video.
+    pub background: Option<std::sync::Arc<image::RgbaImage>>,
+    pub out_size: (u32, u32),
+    pub fps: u32,
+    pub bitrate: u32,
+    /// `None` = test run without recording.
+    pub output: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SessionState {
+    Countdown(u32),
+    Running { seconds: u64, paused: bool, note: Option<String> },
+    Finishing,
+    Done(Result<Option<PathBuf>, String>),
+}
+
+/// A running window for the preview, coordinates relative to the monitor (0..1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveWindow {
+    pub hwnd: isize,
+    pub app: usize,
+    pub rect: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Cell {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub icon: f32,
+}
+
+/// Desktop icon layout as in Windows: top to bottom, then the next column.
+pub fn icon_cells(count: usize, w: f32, h: f32, scale: f32, reserved_bottom: f32) -> Vec<Cell> {
+    let (cw, ch, margin) = (92.0 * scale, 98.0 * scale, 14.0 * scale);
+    let rows = (((h - reserved_bottom - 2.0 * margin) / ch).floor() as usize).max(1);
+    let cols = (((w - 2.0 * margin) / cw).floor() as usize).max(1);
+    (0..count.min(rows * cols))
+        .map(|i| Cell {
+            x: margin + (i / rows) as f32 * cw,
+            y: margin + (i % rows) as f32 * ch,
+            w: cw,
+            h: ch,
+            icon: 48.0 * scale,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_size_keeps_ratio_and_is_even() {
+        assert_eq!(Resolution::P1080.output_size(2560, 1440), (1920, 1080));
+        assert_eq!(Resolution::Original.output_size(1920, 1200), (1920, 1200));
+        let (w, h) = Resolution::Original.output_size(5120, 1440);
+        assert_eq!((w, h), (4096, 1152));
+        let (w, h) = Resolution::P1080.output_size(1366, 768);
+        assert!(w % 2 == 0 && h % 2 == 0);
+    }
+
+    #[test]
+    fn icons_stay_on_screen() {
+        for c in icon_cells(500, 1920.0, 1080.0, 1.25, 60.0) {
+            assert!(c.x + c.w <= 1920.0 && c.y + c.h <= 1020.0);
+        }
+    }
+
+    #[test]
+    fn file_names() {
+        assert_eq!(clean_file_name("Part 1: Start/End?.mp4"), "Part 1- Start-End-");
+        assert_eq!(clean_file_name("  Demo v1.2. "), "Demo v1.2");
+        assert_eq!(clean_file_name("con"), "_con");
+        assert_eq!(clean_file_name("Compact"), "Compact");
+    }
+
+    #[test]
+    fn never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("sr-test-{}", std::process::id()));
+        let s = Settings { folder: Some(dir.clone()), file_name: "Demo".into(), ..Default::default() };
+        let a = s.next_output().unwrap();
+        std::fs::write(&a, b"x").unwrap();
+        let b = s.next_output().unwrap();
+        assert_eq!(b.file_name().unwrap(), "Demo (2).mp4");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn template_restores_everything() {
+        let mut s = Settings {
+            taskbar: true,
+            fps: 30,
+            file_name: "Mine".into(),
+            mic: false,
+            system_audio: true,
+            format: Format::TikTok,
+            fit: Fit::Fill,
+            section: 0.3,
+            webcam: Webcam { on: true, x: 0.1, y: 0.7, size: 0.33, ..Default::default() },
+            ..Default::default()
+        };
+        s.choices.insert("a".into(), Choice { icon: true, window: WindowMode::Open });
+        let t: Template = serde_json::from_slice(&serde_json::to_vec(&s.to_template()).unwrap()).unwrap();
+        let mut other = Settings { file_name: "Other".into(), ..Default::default() };
+        other.apply_template(&t);
+        assert_eq!(other.to_template(), s.to_template());
+        assert_eq!(other.file_name, "Other");
+    }
+
+    #[test]
+    fn templates_from_older_versions_still_load() {
+        let old = r#"{"monitor":0,"wallpaper":{"BuiltIn":1},"taskbar":true,"cursor":true,"resolution":"Original",
+            "fps":60,"quality":"High","audio":{"id":"a","name":"Mic"},"choices":{}}"#;
+        let t: Template = serde_json::from_str(old).unwrap();
+        let mut s = Settings::default();
+        s.apply_template(&t);
+        assert_eq!(s.microphone().unwrap().name, "Mic");
+        assert!(!s.system_audio && !s.webcam.on);
+        assert_eq!(s.output_size(1920, 1080), (1920, 1080));
+    }
+
+    #[test]
+    fn file_size_follows_the_settings() {
+        let mut s = Settings { fps: 60, quality: Quality::High, ..Default::default() };
+        let high = s.megabytes_per_minute((1920, 1080));
+        assert!((high - 149.3).abs() < 0.1, "{high}");
+        s.system_audio = true;
+        assert!((s.megabytes_per_minute((1920, 1080)) - high - 1.44).abs() < 0.01);
+        (s.fps, s.quality) = (30, Quality::Small);
+        assert!(s.megabytes_per_minute((1920, 1080)) < high / 5.0);
+    }
+
+    #[test]
+    fn every_format_has_a_size() {
+        assert_eq!(Format::Display.size(), None);
+        assert_eq!(Format::TikTok.size(), Some((1080, 1920)));
+        assert_eq!(Format::InstagramFeed.size(), Some((1080, 1350)));
+        assert_eq!(Format::YouTube.size(), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn display_fits_into_the_format() {
+        let (display, out) = ((1920, 1080), (1080, 1920));
+        let whole = FrameLayout::new(display, out, Fit::Whole, 0.5);
+        assert_eq!(whole, FrameLayout { src: [0, 0, 1920, 1080], dst: [0, 656, 1080, 608] });
+        assert!(!whole.covers(out));
+        for (section, x) in [(0.0, 0), (0.5, 656), (1.0, 1312)] {
+            let fill = FrameLayout::new(display, out, Fit::Fill, section);
+            assert_eq!(fill, FrameLayout { src: [x, 0, 608, 1080], dst: [0, 0, 1080, 1920] });
+        }
+        // Same shape: nothing is cut off and there is no border, even after rounding.
+        for out in [(1920, 1080), (1366, 768)] {
+            assert_eq!(FrameLayout::new(display, out, Fit::Fill, 0.0).src, [0, 0, 1920, 1080]);
+            assert!(FrameLayout::new(display, out, Fit::Whole, 0.0).covers(out));
+        }
+    }
+
+    #[test]
+    fn webcam_stays_in_the_video() {
+        for out in [(1920, 1080), (1080, 1920), (1080, 1080)] {
+            for aspect in [16.0 / 9.0, 4.0 / 3.0, 9.0 / 16.0] {
+                for size in [0.0, 0.25, 1.0, 5.0] {
+                    for pos in [-1.0, 0.0, 0.5, 1.0, 2.0] {
+                        let [x, y, w, h] = Webcam { x: pos, y: pos, size, ..Default::default() }.rect(aspect, out);
+                        assert!(x + w <= out.0 && y + h <= out.1 && w % 2 == 0 && h % 2 == 0);
+                        assert!((w as f32 / h as f32 / aspect - 1.0).abs() < 0.05);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn settings_roundtrip() {
+        let mut s = Settings::default();
+        s.choices.insert("x".into(), Choice { icon: true, window: WindowMode::Open });
+        let t: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(t.choices, s.choices);
+    }
+}

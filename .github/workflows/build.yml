@@ -1,0 +1,52 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+        shell: bash
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Pack
+        shell: bash
+        run: |
+          mkdir package
+          cp target/release/clean-recorder.exe LICENSE package/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: clean-recorder-windows-x64
+          path: package
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag must match the version in Cargo.toml
+        run: grep -qx "version = \"${TAG#v}\"" Cargo.toml
+      - uses: actions/download-artifact@v8
+        with:
+          name: clean-recorder-windows-x64
+          path: package
+      - name: Create a draft release
+        run: |
+          (cd package && zip "../clean-recorder-$TAG-windows-x64.zip" *)
+          sha256sum "clean-recorder-$TAG-windows-x64.zip" > "clean-recorder-$TAG-windows-x64.zip.sha256"
+          gh release create "$TAG" clean-recorder-"$TAG"-windows-x64.zip* --draft --title "Clean Recorder ${TAG#v}" --generate-notes

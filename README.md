@@ -1,0 +1,129 @@
+<p align="center"><img src="assets/logo.svg" width="128" alt=""></p>
+
+<h1 align="center">Clean Recorder</h1>
+
+<p align="center">Screen recorder for Windows 11. The video shows only the wallpaper, icons and apps you choose.</p>
+
+![Demo: choose apps, switch on webcam and sound, pick a platform, record](docs/demo.gif)
+
+[Watch the demo in full quality](docs/demo.mp4)
+
+- Records a clean desktop: no private icons, no unexpected windows
+- Microphone, PC sound and webcam, each with its own switch
+- Ready-made formats for TikTok, Instagram, YouTube and other platforms
+- Pause and continue
+- Templates for setups you use often
+
+| Set up | Vertical for TikTok | Result |
+| --- | --- | --- |
+| ![Main window with webcam](docs/screenshot.png) | ![Main window with the TikTok format](docs/formats.png) | ![Frame of a finished video](docs/result.png) |
+
+## Start
+
+Download the zip file from [Releases](https://github.com/isetthestandard089/clean-recorder/releases), unpack it and double-click `clean-recorder.exe`. No installation needed.
+
+The program is not signed, so Windows may show a warning the first time.
+
+## Your first recording
+
+1. For each app you want to show, tick **Icon** and choose a **Window** setting:
+   - **Open**: visible from the start
+   - **On launch**: appears once you open the app in the video
+   - **Hidden**: never visible
+2. Use **Test run** to check everything without recording.
+3. Click **Start recording**. Recording begins after three seconds.
+4. Press **Ctrl+Shift+F8** to pause and to continue, **Ctrl+Shift+F9** to finish.
+
+You can also use the small bar at the bottom right. It is not visible in the video, and you can drag it anywhere.
+
+Save a setup as a **template** to load it again later.
+
+## Format
+
+Choose the platform under **Format**, and the video gets the right size:
+
+| Shape | Size | Platforms |
+| --- | --- | --- |
+| Vertical 9:16 | 1080 × 1920 | TikTok, Instagram Reel and Story, YouTube Shorts, Facebook Reel and Story, Snapchat, Pinterest, Threads, WhatsApp Status |
+| Portrait 4:5 | 1080 × 1350 | Instagram, Facebook and LinkedIn feed |
+| Square 1:1 | 1080 × 1080 | Square posts |
+| Landscape 16:9 | 1920 × 1080 | YouTube, X, LinkedIn, Facebook, Twitch, Reddit, Bluesky, Vimeo |
+
+**Whole display** shows everything with a soft background around it. **Fill video** cuts off the sides; drag the preview to choose the visible part. Length limits differ per platform and change often, so check them before you upload.
+
+## Sound and webcam
+
+- **Microphone** and **PC sound** have their own switches. Both end up in one audio track. Use headphones, otherwise the microphone picks up the PC sound again.
+- **Webcam** adds your camera to the video. Drag it in the preview to move it, drag its round handle to resize it. It is not visible on your screen while recording.
+
+Templates remember all of this.
+
+## File size
+
+Below the preview you see roughly how large the video gets per minute. The estimate is for a lot of motion; recordings with little motion are much smaller.
+
+## What happens while recording
+
+- The Windows taskbar on the recorded display is hidden.
+- Windows that are not allowed are minimized. Until they are gone, the video holds the last clean frame.
+- Everything comes back at the end. After a crash, start the program once to restore the taskbar.
+
+## Known limits
+
+- PC sound includes everything Windows plays, also from apps that are not in the video.
+- If the webcam covers an open window in the preview, that window is shown as a placeholder.
+- Windows notifications are not hidden. Turn on Do not disturb first.
+- Programs running as administrator cannot be minimized. The video then freezes and the bar shows a message.
+- Videos are at most 4096 pixels wide. Larger displays are scaled down.
+
+## Roadmap
+
+Version 1.0 has everything described above. These are ideas for later, without dates:
+
+- [ ] Suppress Windows notifications while recording
+- [ ] Separate volume for microphone and PC sound
+- [ ] Round webcam picture, mirrored if you like
+- [ ] Choose your own shortcuts
+- [ ] Remember the position of the small bar after closing the program
+- [ ] Signed program and installation with winget
+- [ ] User interface in more languages
+
+Missing something? Open an [issue](https://github.com/isetthestandard089/clean-recorder/issues).
+
+## Build it yourself
+
+You need [Rust](https://rustup.rs) and the [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with "Desktop development with C++".
+
+```
+cargo build --release
+cargo test
+cargo test -- --ignored
+```
+
+The last command checks video and PC sound on your graphics card and audio output.
+
+The program is then in `target\release\clean-recorder.exe`.
+
+| File | Content |
+| --- | --- |
+| `src/ui.rs` | User interface |
+| `src/model.rs` | Settings, templates, app name (`APP_NAME`) |
+| `src/wallpaper.rs` | Wallpapers |
+| `src/platform/windows/apps.rs` | Reads and starts installed apps |
+| `src/platform/windows/filter.rs` | Decides which windows are visible |
+| `src/platform/windows/stage.rs` | The clean desktop |
+| `src/platform/windows/session.rs` | Course of a recording |
+| `src/platform/windows/capture.rs` | Captures the display, writes the MP4 |
+| `src/platform/windows/audio.rs` | Microphone, PC sound, mixing |
+| `src/platform/windows/clock.rs` | Time in the video, leaves out pauses |
+| `src/platform/windows/webcam.rs` | Webcam |
+| `src/platform/windows/thumbs.rs` | Live thumbnails in the preview |
+| `src/platform/stub.rs` | Sample data to view the user interface without Windows |
+
+To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.0.0`. GitHub then builds the program and prepares a draft release, which you check and publish.
+
+Settings and templates are stored in `%APPDATA%\Clean Recorder\settings.json`.
+
+## License
+
+[MIT](LICENSE)
