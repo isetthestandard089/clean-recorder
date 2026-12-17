@@ -11,6 +11,10 @@ pub const APP_NAME: &str = "Clean Recorder";
 pub const STOP_HOTKEY: &str = "Ctrl+Shift+F9";
 /// Shortcut that pauses and resumes a recording.
 pub const PAUSE_HOTKEY: &str = "Ctrl+Shift+F8";
+/// Shortcut that hides and shows the webcam while recording.
+pub const WEBCAM_HOTKEY: &str = "Ctrl+Shift+F7";
+/// Shortcut that hides and shows the control window while recording.
+pub const WINDOW_HOTKEY: &str = "Ctrl+Shift+F6";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum WindowMode {
@@ -337,6 +341,64 @@ impl FrameLayout {
     }
 }
 
+/// Where the webcam is on the display while recording.
+///
+/// If the display fills the video, this is exactly the place in the video. With a background around
+/// the display, the edges of the display stand for the edges of the video.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct WebcamPlace {
+    /// The visible part of the display in desktop coordinates: x, y, width, height.
+    area: [i32; 4],
+    out: (u32, u32),
+}
+
+impl WebcamPlace {
+    pub fn new(m: &MonitorInfo, layout: &FrameLayout, out: (u32, u32)) -> Self {
+        let [x, y, w, h] = layout.src.map(|v| v as i32);
+        Self { area: [m.x + x, m.y + y, w, h], out }
+    }
+
+    /// Pixels on the display per pixel in the video.
+    fn scale(&self) -> f32 {
+        (self.area[2] as f32 / self.out.0 as f32).min(self.area[3] as f32 / self.out.1 as f32)
+    }
+
+    /// Place in desktop coordinates as x, y, width, height.
+    pub fn rect(&self, webcam: &Webcam, aspect: f32) -> [i32; 4] {
+        let [x, y, w, h] = self.area;
+        let [_, _, cw, ch] = webcam.rect(aspect, self.out).map(|v| v as f32 * self.scale());
+        let (cw, ch) = ((cw.round() as i32).clamp(1, w), (ch.round() as i32).clamp(1, h));
+        let at = |pos: f32, free: i32| (pos.clamp(0.0, 1.0) * free as f32).round() as i32;
+        [x + at(webcam.x, w - cw), y + at(webcam.y, h - ch), cw, ch]
+    }
+
+    /// Moves the webcam, or resizes it at a corner (left, top). The opposite corner stays in place.
+    /// `start`: place when the drag began; `by`: mouse movement since then.
+    pub fn drag(&self, webcam: &mut Webcam, aspect: f32, start: [i32; 4], corner: Option<(bool, bool)>, by: (i32, i32)) {
+        let [ax, ay, aw, ah] = self.area;
+        let [mut x, mut y, w, h] = start;
+        if let Some((left, top)) = corner {
+            let dx = if left { -by.0 } else { by.0 } as f32;
+            let dy = if top { -by.1 } else { by.1 } as f32 * aspect;
+            let grown = if dx.abs() > dy.abs() { dx } else { dy };
+            let room_x = if left { x + w - ax } else { ax + aw - x } as f32;
+            let room_y = if top { y + h - ay } else { ay + ah - y } as f32;
+            let full = self.out.0 as f32 * self.scale();
+            let max = (room_x.min(room_y * aspect) / full).clamp(Webcam::MIN, 1.0);
+            webcam.size = ((w as f32 + grown) / full).clamp(Webcam::MIN, max);
+            let [_, _, nw, nh] = self.rect(webcam, aspect);
+            x += if left { w - nw } else { 0 };
+            y += if top { h - nh } else { 0 };
+        } else {
+            (x, y) = (x + by.0, y + by.1);
+        }
+        let [_, _, w, h] = self.rect(webcam, aspect);
+        let at = |pos: i32, free: i32, old: f32| if free > 0 { (pos as f32 / free as f32).clamp(0.0, 1.0) } else { old };
+        webcam.x = at(x - ax, aw - w, webcam.x);
+        webcam.y = at(y - ay, ah - h, webcam.y);
+    }
+}
+
 /// A named setup: everything except file name and save location.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Template {
@@ -486,8 +548,8 @@ impl Settings {
 
     /// Estimated megabytes per minute with a lot of motion; still pictures need far less.
     pub fn megabytes_per_minute(&self, out: (u32, u32)) -> f64 {
-        let sound = if self.microphone().is_some() || self.system_audio { AUDIO_BITRATE } else { 0 };
-        (self.quality.bitrate(out.0, out.1, self.fps) + sound) as f64 * 60.0 / 8.0 / 1e6
+        // The audio track is always there and needs the same space even when it is silent.
+        (self.quality.bitrate(out.0, out.1, self.fps) + AUDIO_BITRATE) as f64 * 60.0 / 8.0 / 1e6
     }
 
     pub fn output_dir(&self) -> PathBuf {
@@ -544,7 +606,8 @@ pub fn clean_file_name(raw: &str) -> String {
     if reserved { format!("_{s}") } else { s }
 }
 
-/// Everything a recording or test run needs.
+/// Everything a recording or test run needs. Wallpaper, background, apps, taskbar, mouse pointer and
+/// sound can be changed while it is running.
 #[derive(Clone)]
 pub struct SessionConfig {
     pub monitor: MonitorInfo,
@@ -558,7 +621,7 @@ pub struct SessionConfig {
     /// `None` = without microphone.
     pub audio: Option<Device>,
     pub system_audio: bool,
-    pub webcam: Option<Webcam>,
+    pub webcam: Webcam,
     pub layout: FrameLayout,
     /// Visible around the display if it does not fill the video.
     pub background: Option<std::sync::Arc<image::RgbaImage>>,
@@ -688,9 +751,7 @@ mod tests {
     fn file_size_follows_the_settings() {
         let mut s = Settings { fps: 60, quality: Quality::High, ..Default::default() };
         let high = s.megabytes_per_minute((1920, 1080));
-        assert!((high - 149.3).abs() < 0.1, "{high}");
-        s.system_audio = true;
-        assert!((s.megabytes_per_minute((1920, 1080)) - high - 1.44).abs() < 0.01);
+        assert!((high - 150.7).abs() < 0.1, "{high}");
         (s.fps, s.quality) = (30, Quality::Small);
         assert!(s.megabytes_per_minute((1920, 1080)) < high / 5.0);
     }
@@ -732,6 +793,56 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    fn second_display() -> MonitorInfo {
+        MonitorInfo { handle: 0, name: String::new(), x: -2560, y: 100, w: 2560, h: 1440, scale: 1.0 }
+    }
+
+    #[test]
+    fn webcam_on_the_display_matches_the_video() {
+        let (m, aspect) = (second_display(), 16.0 / 9.0);
+        // One pixel in the video is one pixel (Fill) or 4/3 pixels (same shape) on the display.
+        for (out, fit, k) in [((1920, 1080), Fit::Whole, 4.0 / 3.0), ((810, 1440), Fit::Fill, 1.0)] {
+            let layout = FrameLayout::new((2560, 1440), out, fit, 0.3);
+            let place = WebcamPlace::new(&m, &layout, out);
+            let webcam = Webcam { x: 0.9, y: 0.2, size: 0.3, ..Default::default() };
+            let video = webcam.rect(aspect, out).map(|v| v as f32 * k);
+            let [x, y, w, h] = place.rect(&webcam, aspect);
+            let shown = [x - m.x - layout.src[0] as i32, y - m.y, w, h];
+            assert!(video.iter().zip(shown).all(|(a, b)| (a - b as f32).abs() <= 2.0), "{video:?} {shown:?}");
+        }
+    }
+
+    #[test]
+    fn webcam_follows_the_mouse() {
+        let aspect = 16.0 / 9.0;
+        for (out, fit) in [((1920, 1080), Fit::Whole), ((1080, 1920), Fit::Whole), ((1080, 1920), Fit::Fill)] {
+            let place = WebcamPlace::new(&second_display(), &FrameLayout::new((2560, 1440), out, fit, 0.5), out);
+            let [ax, ay, aw, ah] = place.area;
+            let mut webcam = Webcam { x: 0.5, y: 0.5, size: 0.4, ..Default::default() };
+            let start = place.rect(&webcam, aspect);
+            place.drag(&mut webcam, aspect, start, None, (40, -30));
+            let moved = place.rect(&webcam, aspect);
+            assert_eq!(moved, [start[0] + 40, start[1] - 30, start[2], start[3]]);
+
+            for corner in [(false, false), (false, true), (true, false), (true, true)] {
+                let fixed = |r: [i32; 4]| (if corner.0 { r[0] + r[2] } else { r[0] }, if corner.1 { r[1] + r[3] } else { r[1] });
+                for by in [30, -30, 5000, -5000] {
+                    let mut w = webcam.clone();
+                    let sign = |left: bool| if left { -by } else { by };
+                    place.drag(&mut w, aspect, moved, Some(corner), (sign(corner.0), sign(corner.1)));
+                    let r = place.rect(&w, aspect);
+                    let (a, b) = (fixed(moved), fixed(r));
+                    assert!((a.0 - b.0).abs() <= 2 && (a.1 - b.1).abs() <= 2, "{out:?} {corner:?} {by}: {moved:?} {r:?}");
+                    assert_eq!(r[2] > moved[2], by > 0);
+                    assert!(r[0] >= ax && r[1] >= ay && r[0] + r[2] <= ax + aw && r[1] + r[3] <= ay + ah);
+                }
+            }
+            // Far outside: stops at the edge.
+            place.drag(&mut webcam, aspect, moved, None, (9000, 9000));
+            assert_eq!((webcam.x, webcam.y), (1.0, 1.0));
         }
     }
 

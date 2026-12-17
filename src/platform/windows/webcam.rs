@@ -1,6 +1,6 @@
 //! Webcam picture (Media Foundation).
 
-use crate::model::Device;
+use crate::model::{Device, Webcam};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
@@ -77,6 +77,67 @@ impl Drop for Camera {
         if let Ok(done) = self.done.lock() {
             let _ = done.recv_timeout(Duration::from_secs(3));
         }
+    }
+}
+
+/// The webcam of a running recording, shared by the screen, the video and the control window.
+pub struct LiveWebcam {
+    settings: Mutex<Webcam>,
+    camera: Mutex<Option<(String, Arc<Camera>)>>,
+}
+
+impl LiveWebcam {
+    pub fn new(settings: Webcam) -> Self {
+        Self { settings: Mutex::new(settings), camera: Mutex::new(None) }
+    }
+
+    /// Current place and size; `on` is off while the webcam is hidden.
+    pub fn get(&self) -> Webcam {
+        self.settings.lock().unwrap().clone()
+    }
+
+    pub fn change(&self, f: impl FnOnce(&mut Webcam)) {
+        f(&mut self.settings.lock().unwrap());
+    }
+
+    /// Opens the chosen webcam as soon as it is shown. While hidden it stays open, so it is back immediately.
+    pub fn sync(&self) {
+        let w = self.get();
+        let mut camera = self.camera.lock().unwrap();
+        let wrong = camera.as_ref().is_some_and(|(id, c)| match w.on {
+            true => w.device.as_ref().is_none_or(|d| d.id != *id),
+            // Switching off and on tries again.
+            false => c.error().is_some(),
+        });
+        if wrong && let Some(old) = camera.take() {
+            // Closing may take a while.
+            std::thread::spawn(move || drop(old));
+        }
+        if w.on
+            && camera.is_none()
+            && let Some(d) = &w.device
+        {
+            *camera = Some((d.id.clone(), Arc::new(Camera::open(d))));
+        }
+    }
+
+    fn camera(&self) -> Option<Arc<Camera>> {
+        self.camera.lock().unwrap().as_ref().map(|c| c.1.clone())
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.camera()?.error()
+    }
+
+    /// The newest picture; `None` after an error.
+    pub fn frame(&self) -> Option<CameraFrame> {
+        let c = self.camera()?;
+        c.frame().filter(|_| c.error().is_none())
+    }
+
+    pub fn close(&self) {
+        let camera = self.camera.lock().unwrap().take();
+        drop(camera);
     }
 }
 

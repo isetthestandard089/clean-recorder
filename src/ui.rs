@@ -21,13 +21,30 @@ const TRACK: Color32 = Color32::from_rgb(0xE2, 0xE7, 0xEB);
 const RED: Color32 = Color32::from_rgb(0xC4, 0x2F, 0x1D);
 
 const ROW: f32 = 46.0;
-const MINI: Vec2 = vec2(500.0, 60.0);
+/// Size of the control window while recording, and the smallest size of the main window.
+const CONTROL: Vec2 = vec2(440.0, 640.0);
+const MAIN: Vec2 = vec2(1060.0, 700.0);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     All,
     Desktop,
     Selected,
+}
+
+/// Pages of the control window.
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Apps,
+    Settings,
+}
+
+/// Wallpaper in full size for a recording or test run.
+struct Scenery {
+    of: Wallpaper,
+    image: Arc<image::RgbaImage>,
+    dark: bool,
+    background: Option<Arc<image::RgbaImage>>,
 }
 
 struct Message {
@@ -71,6 +88,8 @@ pub struct App {
     icons: Vec<Option<TextureHandle>>,
     events: Receiver<AppEvent>,
     loading: bool,
+    /// The list of apps is complete and keeps its order.
+    listed: bool,
     search: String,
     tab: Tab,
     wall_thumbs: Vec<TextureHandle>,
@@ -91,10 +110,16 @@ pub struct App {
     confirm_delete: bool,
     /// A menu covers the preview; live thumbnails would be drawn on top of it.
     overlay: bool,
+    /// Main window before the recording: size, position in desktop pixels, maximized.
     restore: Option<(Vec2, egui::Pos2, bool)>,
-    /// The small bar was dragged: display and position, kept for the next recording.
-    bar_at: Option<(usize, egui::Pos2)>,
-    bar_dragged: bool,
+    /// Settings and apps before the recording. Changes in the control window are only for one recording.
+    before: Option<(Settings, Vec<Choice>)>,
+    scenery: Option<Scenery>,
+    page: Page,
+    /// Where the control window was placed, in desktop pixels.
+    control_placed: egui::Pos2,
+    /// It was dragged somewhere else: recorded display and position, kept for the next recording.
+    control_at: Option<(usize, egui::Pos2)>,
     msg: Message,
     dirty: bool,
 }
@@ -204,6 +229,15 @@ fn switch(ui: &mut Ui, on: &mut bool, name: &str) -> bool {
     resp.changed()
 }
 
+/// Name on the left, switch on the right.
+fn switch_row(ui: &mut Ui, on: &mut bool, name: &str) -> bool {
+    ui.horizontal(|ui| {
+        heading(ui, name);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, on, name)).inner
+    })
+    .inner
+}
+
 /// Checkbox.
 fn check(ui: &mut Ui, on: &mut bool, name: &str) {
     let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 32.0), Sense::click());
@@ -310,6 +344,7 @@ impl App {
             order: Vec::new(),
             icons: Vec::new(),
             loading: true,
+            listed: false,
             search: String::new(),
             tab: Tab::All,
             wall_thumbs,
@@ -328,8 +363,11 @@ impl App {
             confirm_delete: false,
             overlay: false,
             restore: None,
-            bar_at: None,
-            bar_dragged: false,
+            before: None,
+            scenery: None,
+            page: Page::Apps,
+            control_placed: egui::Pos2::ZERO,
+            control_at: None,
             msg: Message::info("Double-click an icon to start the app in your video."),
             dirty: false,
         }
@@ -599,6 +637,8 @@ impl App {
         ui.vertical(|ui| {
             heading(ui, "Webcam size");
             ui.spacing_mut().slider_width = 120.0;
+            // Visible on white as well.
+            ui.visuals_mut().widgets.inactive.bg_fill = TRACK;
             let mut percent = self.settings.webcam.size * 100.0;
             let slider = egui::Slider::new(&mut percent, Webcam::MIN * 100.0..=100.0).show_value(false);
             let r = ui.add(slider);
@@ -654,6 +694,7 @@ impl App {
         while let Ok(ev) = self.events.try_recv() {
             match ev {
                 AppEvent::List(list) => {
+                    self.listed = true;
                     self.apps = list;
                     for a in &mut self.apps {
                         if let Some(c) = self.settings.choices.get(&a.id) {
@@ -678,6 +719,7 @@ impl App {
 
     fn reload_apps(&mut self, ctx: &egui::Context) {
         self.loading = true;
+        self.listed = false;
         self.events = platform::load_apps(self.settings.extra.clone(), ctx.clone());
     }
 
@@ -693,85 +735,98 @@ impl App {
         }
     }
 
+    /// Everything a recording needs, from the current settings.
+    fn config(&mut self, m: &MonitorInfo, output: Option<PathBuf>) -> Result<SessionConfig, String> {
+        let s = &self.settings;
+        let display = (m.w as u32, m.h as u32);
+        let out_size = s.output_size(display.0, display.1);
+        let layout = FrameLayout::new(display, out_size, s.fit, s.section);
+        if self.scenery.as_ref().is_none_or(|x| x.of != s.wallpaper) {
+            let image = wallpaper::render(&s.wallpaper, display.0, display.1)?;
+            self.scenery = Some(Scenery {
+                of: s.wallpaper.clone(),
+                dark: wallpaper::wants_dark_labels(&image),
+                background: (!layout.covers(out_size)).then(|| Arc::new(wallpaper::backdrop(&image, out_size.0, out_size.1))),
+                image: Arc::new(image),
+            });
+        }
+        let scenery = self.scenery.as_ref().expect("was just made");
+        Ok(SessionConfig {
+            background: scenery.background.clone(),
+            layout,
+            system_audio: s.system_audio,
+            webcam: s.webcam.clone(),
+            label_dark: scenery.dark,
+            label_shadow: matches!(s.wallpaper, Wallpaper::File(_)),
+            wallpaper: scenery.image.clone(),
+            apps: self.apps.clone(),
+            taskbar: s.taskbar,
+            cursor: s.cursor,
+            audio: s.microphone().cloned(),
+            out_size,
+            fps: s.fps,
+            bitrate: s.quality.bitrate(out_size.0, out_size.1, s.fps),
+            output,
+            monitor: m.clone(),
+        })
+    }
+
     fn start(&mut self, ctx: &egui::Context, record: bool) {
         let Some(m) = self.monitor().cloned() else {
             self.msg = Message::error("No display found.");
             return;
         };
-        let wp = match wallpaper::render(&self.settings.wallpaper, m.w as u32, m.h as u32) {
-            Ok(i) => i,
+        if self.settings.webcam.on && self.settings.webcam.device.is_none() {
+            self.msg = Message::error("Choose a webcam or switch it off.");
+            return;
+        }
+        self.scenery = None;
+        let output = if record { self.settings.next_output().map(Some) } else { Ok(None) };
+        let cfg = match output.and_then(|o| self.config(&m, o)) {
+            Ok(c) => c,
             Err(e) => {
                 self.msg = Message::error(e);
                 return;
             }
         };
-        let output = if record {
-            match self.settings.next_output() {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    self.msg = Message::error(e);
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        if record && self.settings.webcam.on && self.settings.webcam.device.is_none() {
-            self.msg = Message::error("Choose a webcam or switch it off.");
-            return;
-        }
         // The recording needs the webcam for itself.
         self.camera = None;
-        let display = (m.w as u32, m.h as u32);
-        let out_size = self.settings.output_size(display.0, display.1);
-        let layout = FrameLayout::new(display, out_size, self.settings.fit, self.settings.section);
-        let cfg = SessionConfig {
-            background: (!layout.covers(out_size)).then(|| Arc::new(wallpaper::backdrop(&wp, out_size.0, out_size.1))),
-            layout,
-            system_audio: self.settings.system_audio,
-            webcam: Some(self.settings.webcam.clone()).filter(|w| w.on),
-            label_dark: wallpaper::wants_dark_labels(&wp),
-            label_shadow: matches!(self.settings.wallpaper, Wallpaper::File(_)),
-            wallpaper: Arc::new(wp),
-            apps: self.apps.clone(),
-            taskbar: self.settings.taskbar,
-            cursor: self.settings.cursor,
-            audio: self.settings.microphone().cloned(),
-            out_size,
-            fps: self.settings.fps,
-            bitrate: self.settings.quality.bitrate(out_size.0, out_size.1, self.settings.fps),
-            output,
-            monitor: m.clone(),
-        };
         self.thumbs.clear();
         self.recording = record;
+        self.before = Some((self.settings.clone(), self.apps.iter().map(|a| a.choice).collect()));
+        self.page = Page::Apps;
+        self.search.clear();
+        self.msg = Message::info("");
 
-        // The window shrinks to a small bar that does not appear in the video.
+        // The main window becomes the control window, which does not appear in the video.
+        let ppp = ctx.pixels_per_point();
         let (size, pos, max) = ctx.input(|i| {
             let v = i.viewport();
             (
                 v.inner_rect.map_or(vec2(1360.0, 880.0), |r| r.size()),
-                v.outer_rect.map_or(pos2(60.0, 60.0), |r| r.min),
+                v.outer_rect.map_or(pos2(60.0, 60.0), |r| r.min) * ppp,
                 v.maximized.unwrap_or(false),
             )
         });
         self.restore = Some((size, pos, max));
         platform::exclude_from_capture(true);
-        self.bar_dragged = false;
-        // Bottom right, above the taskbar.
-        let taskbar = if self.settings.taskbar { 48.0 } else { 0.0 };
-        let corner = vec2((m.x + m.w) as f32, (m.y + m.h) as f32) - (MINI + vec2(16.0, 16.0 + taskbar)) * m.scale;
-        let place = match self.bar_at {
+        let webcam = cfg.webcam.on.then(|| {
+            let [x, y, w, h] = WebcamPlace::new(&m, &cfg.layout, cfg.out_size).rect(&cfg.webcam, self.camera_aspect).map(|v| v as f32);
+            Rect::from_min_size(pos2(x, y), vec2(w, h))
+        });
+        let other = self.monitors.iter().enumerate().find(|(i, _)| *i != self.settings.monitor).map(|(_, m)| m);
+        self.control_placed = match self.control_at {
             Some((monitor, p)) if monitor == self.settings.monitor => p,
-            _ => (corner / ctx.pixels_per_point()).to_pos2(),
+            _ => control_place(&m, other, self.settings.taskbar, webcam),
         };
         for c in [
             ViewportCommand::Maximized(false),
-            ViewportCommand::MinInnerSize(MINI),
-            ViewportCommand::Decorations(false),
-            ViewportCommand::InnerSize(MINI),
+            ViewportCommand::EnableButtons { close: true, minimized: true, maximize: false },
+            ViewportCommand::MinInnerSize(vec2(CONTROL.x, 360.0)),
+            ViewportCommand::MaxInnerSize(vec2(640.0, 1200.0)),
+            ViewportCommand::InnerSize(vec2(CONTROL.x, control_height(other.unwrap_or(&m)))),
             ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop),
-            ViewportCommand::OuterPosition(place),
+            ViewportCommand::OuterPosition(self.control_placed / ppp),
         ] {
             ctx.send_viewport_cmd(c);
         }
@@ -779,7 +834,24 @@ impl App {
     }
 
     fn finish(&mut self, ctx: &egui::Context, result: Result<Option<PathBuf>, String>) {
-        self.session = None;
+        let webcam = self.session.take().map(|s| s.webcam());
+        if let Some((settings, choices)) = self.before.take() {
+            if settings.wallpaper != self.settings.wallpaper {
+                self.preview = None;
+            }
+            self.settings = settings;
+            for (a, c) in self.apps.iter_mut().zip(choices) {
+                a.choice = c;
+            }
+        }
+        // Keep the place the webcam was dragged to.
+        if let Some(w) = webcam {
+            let old = &mut self.settings.webcam;
+            self.dirty |= (w.x, w.y, w.size) != (old.x, old.y, old.size);
+            (old.x, old.y, old.size) = (w.x, w.y, w.size);
+        }
+        self.scenery = None;
+        self.search.clear();
         self.msg = match result {
             Ok(Some(p)) => Message {
                 text: format!("Saved: {}", p.file_name().unwrap_or_default().to_string_lossy()),
@@ -790,16 +862,21 @@ impl App {
             Err(e) => Message::error(e),
         };
         platform::exclude_from_capture(false);
-        if self.bar_dragged {
-            self.bar_at = ctx.input(|i| i.viewport().outer_rect).map(|r| (self.settings.monitor, r.min));
+        let ppp = ctx.pixels_per_point();
+        if let Some(r) = ctx.input(|i| i.viewport().outer_rect.filter(|_| i.viewport().minimized != Some(true))) {
+            let at = r.min * ppp;
+            if (at - self.control_placed).length() > 4.0 {
+                self.control_at = Some((self.settings.monitor, at));
+            }
         }
         let (size, pos, max) = self.restore.take().unwrap_or((vec2(1360.0, 880.0), pos2(60.0, 60.0), false));
         for c in [
             ViewportCommand::WindowLevel(egui::WindowLevel::Normal),
-            ViewportCommand::Decorations(true),
-            ViewportCommand::MinInnerSize(vec2(1060.0, 700.0)),
+            ViewportCommand::EnableButtons { close: true, minimized: true, maximize: true },
+            ViewportCommand::MaxInnerSize(Vec2::INFINITY),
+            ViewportCommand::MinInnerSize(MAIN),
             ViewportCommand::InnerSize(size),
-            ViewportCommand::OuterPosition(pos),
+            ViewportCommand::OuterPosition(pos / ppp),
             ViewportCommand::Maximized(max),
             ViewportCommand::Focus,
         ] {
@@ -808,73 +885,116 @@ impl App {
         self.live_at = None;
     }
 
-    fn mini_bar(&mut self, ctx: &egui::Context, state: &SessionState) {
-        egui::CentralPanel::default()
-            .frame(Frame::new().fill(Color32::WHITE).stroke(line(1.0, INK)).inner_margin(Margin::symmetric(14, 0)))
-            .show(ctx, |ui| {
-                // Otherwise dragging over the text would select it.
-                ui.style_mut().interaction.selectable_labels = false;
-                let drag = ui.interact(ui.max_rect(), ui.id().with("drag"), Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
-                if drag.drag_started() {
-                    self.bar_dragged = true;
-                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+    /// Passes on what was changed in the control window.
+    fn update_session(&mut self, shown: &Webcam) {
+        if self.settings.webcam != *shown
+            && let Some(s) = &mut self.session
+        {
+            s.set_webcam(self.settings.webcam.clone());
+        }
+        if !std::mem::take(&mut self.dirty) {
+            return;
+        }
+        let Some(m) = self.monitor().cloned() else { return };
+        match self.config(&m, None) {
+            Ok(cfg) => {
+                if let Some(s) = &mut self.session {
+                    s.update(cfg);
                 }
-                ui.horizontal_centered(|ui| {
-                    let (big, small) = match state {
-                        SessionState::Countdown(n) => (format!("Starting in {n}"), "Preparing windows".to_string()),
-                        SessionState::Running { seconds, paused, note } => (
-                            if *paused { format!("{} paused", time_text(*seconds)) } else { time_text(*seconds) },
-                            note.clone().unwrap_or_else(|| match (self.recording, *paused) {
-                                (true, false) => format!("Pause: {PAUSE_HOTKEY}, stop: {STOP_HOTKEY}"),
-                                (true, true) => format!("Resume: {PAUSE_HOTKEY}, stop: {STOP_HOTKEY}"),
-                                _ => format!("Stop: {STOP_HOTKEY}"),
-                            }),
-                        ),
-                        _ => ("Saving".into(), "One moment".into()),
-                    };
-                    if self.recording && matches!(state, SessionState::Running { .. }) {
-                        let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                        if matches!(state, SessionState::Running { paused: true, .. }) {
-                            for x in [-3.5, 3.5] {
-                                ui.painter().rect_filled(Rect::from_center_size(r.center() + vec2(x, 0.0), vec2(4.0, 12.0)), 1, INK);
-                            }
-                        } else {
-                            ui.painter().circle_filled(r.center(), 6.0, RED);
+            }
+            Err(e) => {
+                // Only the wallpaper can fail: keep the one before.
+                self.msg = Message::error(e);
+                if let Some(s) = &self.scenery {
+                    self.settings.wallpaper = s.of.clone();
+                }
+            }
+        }
+    }
+
+    /// The window while recording: duration, pause, stop, apps and settings.
+    fn control(&mut self, ctx: &egui::Context, state: &SessionState) {
+        let frame = Frame::new().fill(Color32::WHITE).inner_margin(Margin::symmetric(16, 12));
+        let (big, note) = match state {
+            SessionState::Countdown(n) => (format!("Starting in {n}"), None),
+            SessionState::Running { seconds, paused, note } => {
+                (if *paused { format!("{} paused", time_text(*seconds)) } else { time_text(*seconds) }, note.clone())
+            }
+            _ => ("Saving".into(), None),
+        };
+        let busy = !matches!(state, SessionState::Countdown(_) | SessionState::Running { .. });
+        egui::TopBottomPanel::top("control-state").frame(frame).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if self.recording && let SessionState::Running { paused, .. } = state {
+                    let (r, _) = ui.allocate_exact_size(vec2(14.0, 34.0), Sense::hover());
+                    if *paused {
+                        for x in [-3.5, 3.5] {
+                            ui.painter().rect_filled(Rect::from_center_size(r.center() + vec2(x, 0.0), vec2(4.0, 14.0)), 1, INK);
                         }
+                    } else {
+                        ui.painter().circle_filled(r.center(), 6.5, RED);
                     }
-                    // Buttons first, the text gets the rest and is shortened if necessary.
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let label = if self.recording { "Stop" } else { "End test run" };
-                        let b = egui::Button::new(RichText::new(label).font(bold(14.5)).color(Color32::WHITE))
-                            .fill(if self.recording { RED } else { INK })
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(17));
-                        let busy = matches!(state, SessionState::Finishing);
-                        if ui.add_enabled(!busy, b).clicked()
+                }
+                ui.label(RichText::new(big).font(bold(21.0)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let stop = egui::Button::new(RichText::new(if self.recording { "Stop" } else { "End test run" }).font(bold(14.5)).color(Color32::WHITE))
+                        .fill(if self.recording { RED } else { INK })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(17));
+                    if ui.add_enabled(!busy, stop).on_hover_text(STOP_HOTKEY).clicked()
+                        && let Some(s) = &mut self.session
+                    {
+                        s.stop();
+                    }
+                    if self.recording && let SessionState::Running { paused, .. } = state {
+                        let text = RichText::new(if *paused { "Resume" } else { "Pause" }).font(bold(14.5));
+                        let b = ui.add(egui::Button::new(text).corner_radius(CornerRadius::same(17))).on_hover_text(PAUSE_HOTKEY);
+                        if b.clicked()
                             && let Some(s) = &mut self.session
                         {
-                            s.stop();
+                            s.toggle_pause();
                         }
-                        if self.recording
-                            && let SessionState::Running { paused, .. } = state
-                        {
-                            let text = RichText::new(if *paused { "Resume" } else { "Pause" }).font(bold(14.5));
-                            let b = ui.add(egui::Button::new(text).corner_radius(CornerRadius::same(17))).on_hover_text(PAUSE_HOTKEY);
-                            if b.clicked()
-                                && let Some(s) = &mut self.session
-                            {
-                                s.toggle_pause();
-                            }
-                        }
-                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                            ui.add_space(8.0);
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.label(RichText::new(big).font(bold(18.0)));
-                            ui.add(egui::Label::new(RichText::new(small).size(12.5).color(MUTED)).truncate());
-                        });
-                    });
+                    }
                 });
             });
+            let error = Some(&self.msg.text).filter(|_| self.msg.error).cloned();
+            if let Some(text) = note.or(error) {
+                ui.add(egui::Label::new(RichText::new(text).size(13.0).color(RED)).wrap());
+            }
+        });
+        egui::TopBottomPanel::bottom("control-hint").frame(frame).show(ctx, |ui| {
+            let run = if self.recording { "recording" } else { "test run" };
+            ui.label(RichText::new(format!("This window is not in the video. Changes apply to this {run} only.")).size(12.5).color(MUTED));
+            ui.label(RichText::new(format!("Hide or show it: {WINDOW_HOTKEY}")).size(12.5).color(MUTED));
+        });
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            if busy {
+                ui.disable();
+            }
+            segmented(ui, &[(Page::Apps, "Apps".to_string()), (Page::Settings, "Settings".to_string())], &mut self.page, 18.0);
+            ui.add_space(4.0);
+            match self.page {
+                Page::Apps => self.app_list(ui, ctx),
+                Page::Settings => {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.control_settings(ui));
+                }
+            }
+        });
+    }
+
+    fn control_settings(&mut self, ui: &mut Ui) {
+        let width = 230.0;
+        self.webcam_picker(ui, width);
+        self.webcam_size(ui);
+        ui.add_space(4.0);
+        if self.recording {
+            self.microphone_picker(ui, width);
+            ui.add_space(4.0);
+            self.dirty |= switch_row(ui, &mut self.settings.system_audio, "PC sound");
+        }
+        self.wallpaper_picker(ui);
+        ui.add_space(4.0);
+        self.desktop_switches(ui);
     }
 
     fn header(&mut self, ctx: &egui::Context) {
@@ -886,7 +1006,7 @@ impl App {
                 self.template_menu(ui);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().button_padding = vec2(20.0, 10.0);
-                    let ready = !(self.loading && self.apps.is_empty());
+                    let ready = self.listed;
                     let rec = egui::Button::new(RichText::new("Start recording").font(bold(15.0)).color(Color32::WHITE))
                         .fill(RED)
                         .stroke(Stroke::NONE)
@@ -937,70 +1057,78 @@ impl App {
             });
 
             ui.add_space(6.0);
-            heading(ui, "Wallpaper");
-            ui.horizontal(|ui| {
-                let own = matches!(self.settings.wallpaper, Wallpaper::File(_));
-                let w = (ui.available_width() - 3.0 * 8.0 - 108.0 - 8.0) / 4.0;
-                for i in 0..self.wall_thumbs.len() {
-                    let on = self.settings.wallpaper == Wallpaper::BuiltIn(i);
-                    let (rect, resp) = ui.allocate_exact_size(vec2(w, 42.0), Sense::click());
-                    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, wallpaper::name(i)));
-                    egui::Image::new(&self.wall_thumbs[i]).corner_radius(CornerRadius::same(7)).paint_at(ui, rect);
-                    let s = if on { line(3.0, INK) } else { line(1.0, Color32::from_rgb(0xC9, 0xD0, 0xD7)) };
-                    ui.painter().rect_stroke(rect, CornerRadius::same(7), s, StrokeKind::Outside);
-                    if resp.on_hover_text(wallpaper::name(i)).clicked() {
-                        self.set_wallpaper(Wallpaper::BuiltIn(i));
-                    }
-                }
-                let b = egui::Button::new(RichText::new("Your image").font(bold(13.5)))
-                    .stroke(if own { line(2.0, INK) } else { line(1.0, Color32::from_rgb(0xB4, 0xBE, 0xC8)) })
-                    .min_size(vec2(108.0, 42.0));
-                if ui.add(b).clicked()
-                    && let Some(p) = rfd::FileDialog::new()
-                        .set_title("Choose wallpaper")
-                        .add_filter("Images", &["jpg", "jpeg", "png", "webp", "bmp"])
-                        .pick_file()
-                {
-                    self.set_wallpaper(Wallpaper::File(p));
-                }
-            });
-
+            self.wallpaper_picker(ui);
             ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                heading(ui, "Show taskbar");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    self.dirty |= switch(ui, &mut self.settings.taskbar, "Show taskbar");
-                });
-            });
-            ui.horizontal(|ui| {
-                heading(ui, "Show mouse pointer");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    self.dirty |= switch(ui, &mut self.settings.cursor, "Show mouse pointer");
-                });
-            });
+            self.desktop_switches(ui);
             ui.separator();
             self.app_list(ui, ctx);
         });
     }
 
-    fn app_list(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+    fn wallpaper_picker(&mut self, ui: &mut Ui) {
+        heading(ui, "Wallpaper");
+        // While recording there is no file dialog, it would be in the video. Only the own image from before is offered.
+        let kept = self.before.as_ref().map(|(s, _)| s.wallpaper.clone());
+        let own_button = kept.as_ref().is_none_or(|w| matches!(w, Wallpaper::File(_)));
         ui.horizontal(|ui| {
-            heading(ui, "Apps");
-            if self.loading {
-                ui.spinner();
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().button_padding = vec2(10.0, 4.0);
-                if ui.button("Add program").on_hover_text("For programs that are not in the Start menu").clicked()
-                    && let Some(p) = rfd::FileDialog::new().set_title("Choose program").add_filter("Programs", &["exe"]).pick_file()
-                    && !self.settings.extra.contains(&p)
-                {
-                    self.settings.extra.push(p);
-                    self.dirty = true;
-                    self.reload_apps(ctx);
+            let own = matches!(self.settings.wallpaper, Wallpaper::File(_));
+            let w = (ui.available_width() - 3.0 * 8.0 - if own_button { 108.0 + 8.0 } else { 0.0 }) / 4.0;
+            for i in 0..self.wall_thumbs.len() {
+                let on = self.settings.wallpaper == Wallpaper::BuiltIn(i);
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, 42.0), Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, wallpaper::name(i)));
+                egui::Image::new(&self.wall_thumbs[i]).corner_radius(CornerRadius::same(7)).paint_at(ui, rect);
+                let s = if on { line(3.0, INK) } else { line(1.0, Color32::from_rgb(0xC9, 0xD0, 0xD7)) };
+                ui.painter().rect_stroke(rect, CornerRadius::same(7), s, StrokeKind::Outside);
+                if resp.on_hover_text(wallpaper::name(i)).clicked() {
+                    self.set_wallpaper(Wallpaper::BuiltIn(i));
                 }
-            });
+            }
+            if !own_button {
+                return;
+            }
+            let b = egui::Button::new(RichText::new("Your image").font(bold(13.5)))
+                .stroke(if own { line(2.0, INK) } else { line(1.0, Color32::from_rgb(0xB4, 0xBE, 0xC8)) })
+                .min_size(vec2(108.0, 42.0));
+            if ui.add(b).clicked() {
+                let chosen = kept.or_else(|| {
+                    let dialog = rfd::FileDialog::new().set_title("Choose wallpaper").add_filter("Images", &["jpg", "jpeg", "png", "webp", "bmp"]);
+                    dialog.pick_file().map(Wallpaper::File)
+                });
+                if let Some(w) = chosen {
+                    self.set_wallpaper(w);
+                }
+            }
         });
+    }
+
+    fn desktop_switches(&mut self, ui: &mut Ui) {
+        for (name, on) in [("Show taskbar", &mut self.settings.taskbar), ("Show mouse pointer", &mut self.settings.cursor)] {
+            self.dirty |= switch_row(ui, on, name);
+        }
+    }
+
+    fn app_list(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        // The control window has a tab with this name, and a file dialog would be in the video.
+        if self.session.is_none() {
+            ui.horizontal(|ui| {
+                heading(ui, "Apps");
+                if self.loading {
+                    ui.spinner();
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().button_padding = vec2(10.0, 4.0);
+                    if ui.button("Add program").on_hover_text("For programs that are not in the Start menu").clicked()
+                        && let Some(p) = rfd::FileDialog::new().set_title("Choose program").add_filter("Programs", &["exe"]).pick_file()
+                        && !self.settings.extra.contains(&p)
+                    {
+                        self.settings.extra.push(p);
+                        self.dirty = true;
+                        self.reload_apps(ctx);
+                    }
+                });
+            });
+        }
         ui.add(
             egui::TextEdit::singleline(&mut self.search)
                 .hint_text(RichText::new("Search apps").color(MUTED))
@@ -1457,6 +1585,30 @@ impl App {
     }
 }
 
+/// Height of the control window in points; small displays have less room.
+fn control_height(m: &MonitorInfo) -> f32 {
+    CONTROL.y.min(m.h as f32 / m.scale - 120.0)
+}
+
+/// Place of the control window in desktop pixels: on another display if there is one. Otherwise in the
+/// first corner where it does not cover the webcam.
+fn control_place(m: &MonitorInfo, other: Option<&MonitorInfo>, taskbar: bool, webcam: Option<Rect>) -> egui::Pos2 {
+    let at = other.unwrap_or(m);
+    // Including title bar and borders.
+    let size = vec2(CONTROL.x + 16.0, control_height(at) + 40.0) * at.scale;
+    let area = Rect::from_min_size(pos2(at.x as f32, at.y as f32), vec2(at.w as f32, at.h as f32));
+    if other.is_some() {
+        return (area.center() - size / 2.0).round();
+    }
+    let gap = 16.0 * m.scale;
+    let (left, top) = (area.left() + gap, area.top() + gap);
+    let right = area.right() - gap - size.x;
+    let bottom = area.bottom() - gap - size.y - if taskbar { 48.0 * m.scale } else { 0.0 };
+    let corners = [pos2(right, bottom), pos2(left, bottom), pos2(right, top), pos2(left, top)];
+    let free = corners.into_iter().find(|c| webcam.is_none_or(|w| !w.intersects(Rect::from_min_size(*c, size))));
+    free.unwrap_or(corners[0]).round()
+}
+
 /// Apps shown in our own taskbar: selected icons and open windows.
 pub fn bar_items(apps: &[AppEntry], monitor_w: f32, scale: f32) -> Vec<usize> {
     let max = ((monitor_w / (44.0 * scale)) as usize).saturating_sub(2);
@@ -1484,15 +1636,18 @@ impl eframe::App for App {
             if let SessionState::Done(result) = state {
                 self.finish(ctx, result);
             } else {
-                self.mini_bar(ctx, &state);
+                let shown = self.session.as_ref().map(|s| s.webcam()).unwrap_or_default();
+                self.settings.webcam = shown.clone();
+                self.control(ctx, &state);
+                self.update_session(&shown);
                 ctx.request_repaint_after(Duration::from_millis(200));
                 return;
             }
         }
 
-        // After a recording the window is still as small as the bar until the new size takes effect.
+        // After a recording the window keeps the size of the control window until the new size takes effect.
         // The full layout does not fit in there, egui panics on negative sizes.
-        if ctx.viewport_rect().height() < MINI.y * 2.0 {
+        if ctx.viewport_rect().width() < 700.0 {
             egui::CentralPanel::default().show(ctx, |_| {});
             ctx.request_repaint();
             return;
@@ -1520,5 +1675,25 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.thumbs.clear();
         self.session = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_window_stays_clear_of_the_webcam() {
+        let m = MonitorInfo { handle: 0, name: String::new(), x: 1920, y: 0, w: 1920, h: 1080, scale: 1.0 };
+        let at = |x: f32, y: f32, w: f32, h: f32| Some(Rect::from_min_size(pos2(x, y), vec2(w, h)));
+        assert_eq!(control_place(&m, None, false, None), pos2(3368.0, 384.0));
+        assert_eq!(control_place(&m, None, true, None), pos2(3368.0, 336.0));
+        assert_eq!(control_place(&m, None, false, at(3331.0, 778.0, 480.0, 270.0)), pos2(1936.0, 384.0));
+        // Nowhere is enough room: the usual place, in front of the webcam.
+        assert_eq!(control_place(&m, None, false, at(1920.0, 0.0, 1920.0, 1080.0)), pos2(3368.0, 384.0));
+        // Another display is always better, even if it is small.
+        let other = MonitorInfo { handle: 0, name: String::new(), x: 0, y: 0, w: 1280, h: 720, scale: 1.25 };
+        let p = control_place(&m, Some(&other), false, None);
+        assert_eq!(p, pos2(355.0, 50.0));
     }
 }

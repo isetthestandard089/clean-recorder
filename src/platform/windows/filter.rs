@@ -2,6 +2,7 @@
 
 use crate::model::{AppEntry, WindowMode};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
@@ -24,11 +25,22 @@ pub enum Verdict {
 }
 
 struct Known {
-    mode: WindowMode,
+    /// Position in `WindowMode::ALL`; changes while recording.
+    mode: AtomicU8,
     folder: bool,
     aumid: String,
     exe: String,
     dir: String,
+}
+
+impl Known {
+    fn mode(&self) -> WindowMode {
+        WindowMode::ALL[self.mode.load(Ordering::Relaxed) as usize]
+    }
+}
+
+fn index(m: WindowMode) -> u8 {
+    WindowMode::ALL.iter().position(|x| *x == m).unwrap_or(0) as u8
 }
 
 #[derive(Default)]
@@ -208,7 +220,7 @@ impl Filter {
                 // Shared folders are no use for matching.
                 let generic = dir.starts_with(&windows_dir) || dir.matches('\\').count() < 2;
                 Known {
-                    mode: a.choice.window,
+                    mode: AtomicU8::new(index(a.choice.window)),
                     folder: a.is_folder,
                     aumid: if a.on_desktop && a.id.contains('\\') { String::new() } else { a.id.to_lowercase() },
                     exe,
@@ -217,6 +229,13 @@ impl Filter {
             })
             .collect();
         Self { apps: known, windows_dir, learned: Mutex::default() }
+    }
+
+    /// Takes over changed window settings; the list of apps stays the same.
+    pub fn set_modes(&self, apps: &[AppEntry]) {
+        for (k, a) in self.apps.iter().zip(apps) {
+            k.mode.store(index(a.choice.window), Ordering::Relaxed);
+        }
     }
 
     /// Remembers a launch so that unknown follow-up programs are matched too.
@@ -257,7 +276,7 @@ impl Filter {
             WindowMode::Launchable => 1,
             WindowMode::Off => 0,
         };
-        (0..self.apps.len()).filter(|&i| hit(&self.apps[i])).max_by_key(|&i| (rank(self.apps[i].mode), std::cmp::Reverse(i)))
+        (0..self.apps.len()).filter(|&i| hit(&self.apps[i])).max_by_key(|&i| (rank(self.apps[i].mode()), std::cmp::Reverse(i)))
     }
 
     fn identify(&self, class: &str, aumid: &str, proc: &Proc) -> Option<usize> {
@@ -303,7 +322,7 @@ impl Filter {
         let aumid = self.aumid(w);
         let main = is_app_window(w);
         if let Some(i) = self.identify(&class, &aumid, &proc) {
-            return match (self.apps[i].mode, main) {
+            return match (self.apps[i].mode(), main) {
                 (WindowMode::Off, true) => Verdict::Minimize,
                 (WindowMode::Off, false) if !proc.path.starts_with(&self.windows_dir) => Verdict::Hide,
                 _ => Verdict::Show,
@@ -316,7 +335,7 @@ impl Filter {
                 && t.elapsed() < Duration::from_secs(20)
                 && !before.contains(&(w.0 as isize))
                 && !proc.path.is_empty()
-                && self.apps[*app].mode != WindowMode::Off
+                && self.apps[*app].mode() != WindowMode::Off
             {
                 let app = *app;
                 l.exes.insert(proc.path.clone(), app);
@@ -394,6 +413,18 @@ mod tests {
     fn store_apps_match_by_id() {
         let f = Filter::new(&[app("Contoso.App_abc!App", "", WindowMode::Open)]);
         assert_eq!(f.identify("ApplicationFrameWindow", "contoso.app_abc!app", &Proc::default()), Some(0));
+    }
+
+    #[test]
+    fn modes_change_while_recording() {
+        let path = "C:\\Program Files\\Tool\\a\\tool.exe";
+        let mut apps = [app("First", path, WindowMode::Off), app("Second", path, WindowMode::Launchable)];
+        let f = Filter::new(&apps);
+        assert_eq!(f.identify("X", "", &proc(path)), Some(1));
+        (apps[0].choice.window, apps[1].choice.window) = (WindowMode::Open, WindowMode::Off);
+        f.set_modes(&apps);
+        assert_eq!(f.identify("X", "", &proc(path)), Some(0));
+        assert!(f.apps[0].mode() == WindowMode::Open && f.apps[1].mode() == WindowMode::Off);
     }
 
     #[test]

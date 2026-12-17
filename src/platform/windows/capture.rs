@@ -6,11 +6,13 @@
 use super::audio::{self, Input, Mixer, Packet, Recorder};
 use super::clock::Clock;
 use super::filter::Filter;
-use super::webcam::{Camera, CameraFrame};
+use super::webcam::{CameraFrame, LiveWebcam};
 use crate::model::{AUDIO_BITRATE, SessionConfig, Webcam};
+use image::RgbaImage;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 use windows::Foundation::Metadata::ApiInformation;
 use windows::Graphics::Capture::*;
@@ -129,8 +131,10 @@ impl Gpu {
         unsafe { self.context.UpdateSubresource(to, 0, None, bgra.as_ptr() as *const _, w as u32 * 4, 0) };
     }
 
-    fn place(&self, to: &ID3D11Texture2D, x: u32, y: u32, from: &ID3D11Texture2D) {
-        unsafe { self.context.CopySubresourceRegion(to, 0, x, y, 0, from, 0, None) };
+    /// Copies the top left part of `from` with this size.
+    fn place(&self, to: &ID3D11Texture2D, [x, y, w, h]: [u32; 4], from: &ID3D11Texture2D) {
+        let part = D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
+        unsafe { self.context.CopySubresourceRegion(to, 0, x, y, 0, from, 0, Some(&part)) };
     }
 }
 
@@ -152,7 +156,6 @@ impl Source {
             let pool =
                 Direct3D11CaptureFramePool::CreateFreeThreaded(&device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size).ctx(what)?;
             let session = pool.CreateCaptureSession(&item).ctx(what)?;
-            let _ = session.SetIsCursorCaptureEnabled(cfg.cursor);
             let class = h!("Windows.Graphics.Capture.GraphicsCaptureSession");
             if ApiInformation::IsPropertyPresent(class, h!("IsBorderRequired")).unwrap_or(false) {
                 if let Ok(op) = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless) {
@@ -160,9 +163,15 @@ impl Source {
                 }
                 let _ = session.SetIsBorderRequired(false);
             }
-            session.StartCapture().ctx(what)?;
-            Ok(Self { pool, session, size: (size.Width as u32, size.Height as u32) })
+            let source = Self { pool, session, size: (size.Width as u32, size.Height as u32) };
+            source.show_cursor(cfg.cursor);
+            source.session.StartCapture().ctx(what)?;
+            Ok(source)
         }
+    }
+
+    fn show_cursor(&self, on: bool) {
+        let _ = self.session.SetIsCursorCaptureEnabled(on);
     }
 
     /// The newest frame since the last call, copied to `to`.
@@ -238,11 +247,8 @@ impl Converter {
             // Set all areas explicitly: the chosen part to the whole target.
             let [x, y, w, h] = part.map(|v| v as i32);
             let part = RECT { left: x, top: y, right: x + w, bottom: y + h };
-            let full = |s: (u32, u32)| RECT { left: 0, top: 0, right: s.0 as i32, bottom: s.1 as i32 };
             context.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
             context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&part));
-            context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&full(to)));
-            context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&full(to)));
             // No automatic "enhancements" by the driver.
             context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             let vd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
@@ -252,7 +258,18 @@ impl Converter {
             };
             let mut input = None;
             device.CreateVideoProcessorInputView(src, &en, &vd, Some(&mut input)).ctx(what)?;
-            Ok(Self { device, context, en, processor, input: input.ok_or(what)? })
+            let s = Self { device, context, en, processor, input: input.ok_or(what)? };
+            s.resize(to);
+            Ok(s)
+        }
+    }
+
+    /// Size of the picture in the top left corner of the target.
+    fn resize(&self, to: (u32, u32)) {
+        let full = RECT { left: 0, top: 0, right: to.0 as i32, bottom: to.1 as i32 };
+        unsafe {
+            self.context.VideoProcessorSetStreamDestRect(&self.processor, 0, true, Some(&full));
+            self.context.VideoProcessorSetOutputTargetRect(&self.processor, true, Some(&full));
         }
     }
 
@@ -294,8 +311,15 @@ struct WebcamLayer {
     size: (usize, usize),
     input: ID3D11Texture2D,
     scaler: Converter,
+    /// As large as the video, so the webcam can change its size at any time.
     scaled: ID3D11Texture2D,
-    at: (u32, u32),
+    /// Place in the video: x, y, width, height.
+    at: [u32; 4],
+}
+
+fn upload_image(gpu: &Gpu, to: &ID3D11Texture2D, img: &RgbaImage) {
+    let bgra: Vec<u8> = img.pixels().flat_map(|p| [p.0[2], p.0[1], p.0[0], 255]).collect();
+    gpu.upload(to, img.width() as usize, img.height() as usize, &bgra);
 }
 
 /// Puts background, display and webcam together into one picture.
@@ -304,7 +328,7 @@ struct Composer {
     background: Option<ID3D11Texture2D>,
     scaler: Converter,
     scaled: ID3D11Texture2D,
-    at: (u32, u32),
+    at: [u32; 4],
     webcam: Option<WebcamLayer>,
     out: (u32, u32),
     fps: u32,
@@ -313,13 +337,12 @@ struct Composer {
 impl Composer {
     fn new(gpu: &Gpu, display: &ID3D11Texture2D, size: (u32, u32), cfg: &SessionConfig) -> Res<Self> {
         let out = cfg.out_size;
-        let [x, y, w, h] = cfg.layout.dst;
+        let [_, _, w, h] = cfg.layout.dst;
         let scaled = gpu.texture(w, h)?;
         let background = match &cfg.background {
             Some(img) if img.dimensions() == out => {
                 let t = gpu.texture(out.0, out.1)?;
-                let bgra: Vec<u8> = img.pixels().flat_map(|p| [p.0[2], p.0[1], p.0[0], 255]).collect();
-                gpu.upload(&t, out.0 as usize, out.1 as usize, &bgra);
+                upload_image(gpu, &t, img);
                 Some(t)
             }
             _ => None,
@@ -329,40 +352,61 @@ impl Composer {
             background,
             scaler: Converter::new(gpu, display, size, cfg.layout.src, (w, h), cfg.fps, Colors::Rgb)?,
             scaled,
-            at: (x, y),
+            at: cfg.layout.dst,
             webcam: None,
             out,
             fps: cfg.fps,
         })
     }
 
-    fn run(&mut self, gpu: &Gpu, webcam: Option<(&Webcam, CameraFrame)>) -> Res<()> {
+    /// Another image of the same size.
+    fn set_background(&self, gpu: &Gpu, img: &RgbaImage) {
+        if let Some(t) = &self.background
+            && img.dimensions() == self.out
+        {
+            upload_image(gpu, t, img);
+        }
+    }
+
+    /// Turns the finished picture into the encoder's colors.
+    fn converter(&self, gpu: &Gpu) -> Res<Converter> {
+        Converter::new(gpu, &self.canvas, self.out, [0, 0, self.out.0, self.out.1], self.out, self.fps, Colors::Video)
+    }
+
+    fn run(&mut self, gpu: &Gpu, webcam: Option<(&Webcam, &CameraFrame)>) -> Res<()> {
         if let Some(b) = &self.background {
             unsafe { gpu.context.CopyResource(&self.canvas, b) };
         }
         self.scaler.run(&self.scaled, 0)?;
-        gpu.place(&self.canvas, self.at.0, self.at.1, &self.scaled);
+        gpu.place(&self.canvas, self.at, &self.scaled);
         let Some((settings, frame)) = webcam else { return Ok(()) };
+        let at = settings.rect(frame.w as f32 / frame.h as f32, self.out);
         if self.webcam.as_ref().is_none_or(|l| l.size != (frame.w, frame.h)) {
-            let [x, y, w, h] = settings.rect(frame.w as f32 / frame.h as f32, self.out);
             let from = (frame.w as u32, frame.h as u32);
             let input = gpu.texture(from.0, from.1)?;
             self.webcam = Some(WebcamLayer {
                 number: 0,
                 size: (frame.w, frame.h),
-                scaler: Converter::new(gpu, &input, from, [0, 0, from.0, from.1], (w, h), self.fps, Colors::Rgb)?,
+                scaler: Converter::new(gpu, &input, from, [0, 0, from.0, from.1], self.out, self.fps, Colors::Rgb)?,
                 input,
-                scaled: gpu.texture(w, h)?,
-                at: (x, y),
+                scaled: gpu.texture(self.out.0, self.out.1)?,
+                at: [0; 4],
             });
         }
         if let Some(l) = &mut self.webcam {
-            if l.number != frame.number {
+            let (new, resized) = (l.number != frame.number, l.at[2..] != at[2..]);
+            l.at = at;
+            if new {
                 gpu.upload(&l.input, frame.w, frame.h, &frame.bgra);
-                l.scaler.run(&l.scaled, 0)?;
                 l.number = frame.number;
             }
-            gpu.place(&self.canvas, l.at.0, l.at.1, &l.scaled);
+            if resized {
+                l.scaler.resize((at[2], at[3]));
+            }
+            if new || resized {
+                l.scaler.run(&l.scaled, 0)?;
+            }
+            gpu.place(&self.canvas, at, &l.scaled);
         }
         Ok(())
     }
@@ -373,7 +417,7 @@ struct Writer {
     frames: IMFVideoSampleAllocatorEx,
     _manager: IMFDXGIDeviceManager,
     video: u32,
-    audio: Option<u32>,
+    audio: u32,
 }
 
 impl Writer {
@@ -416,7 +460,8 @@ impl Writer {
             let nv12 = video_type(&MFVideoFormat_NV12)?;
             sink.SetInputMediaType(video, &nv12, None)?;
 
-            let audio = if cfg.audio.is_some() || cfg.system_audio {
+            // Always there, so sound can be switched on while recording.
+            let audio = {
                 let t = MFCreateMediaType()?;
                 t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
                 t.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
@@ -435,9 +480,7 @@ impl Writer {
                 t.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, audio::RATE * audio::BLOCK as u32)?;
                 t.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
                 sink.SetInputMediaType(id, &t, None)?;
-                Some(id)
-            } else {
-                None
+                id
             };
 
             // Pool of frames; if it is empty the encoder cannot keep up and a frame is dropped.
@@ -487,7 +530,6 @@ impl Writer {
 
     fn write_audio(&self, p: &Packet) -> Res<()> {
         let what = "Cannot write the audio";
-        let Some(stream) = self.audio else { return Ok(()) };
         unsafe {
             let buf = MFCreateMemoryBuffer(p.pcm.len() as u32).ctx(what)?;
             let mut data = std::ptr::null_mut();
@@ -501,7 +543,7 @@ impl Writer {
             let end = p.start + (p.pcm.len() / audio::BLOCK) as u64;
             sample.SetSampleTime(t(p.start)).ctx(what)?;
             sample.SetSampleDuration(t(end) - t(p.start)).ctx(what)?;
-            self.sink.WriteSample(stream, &sample).ctx(what)
+            self.sink.WriteSample(self.audio, &sample).ctx(what)
         }
     }
 }
@@ -511,30 +553,92 @@ impl Writer {
 pub struct Control {
     pub stop: AtomicBool,
     pub pause: AtomicBool,
+    /// Changed settings, until the recording has taken them over.
+    pub update: Mutex<Option<SessionConfig>>,
+}
+
+enum Sounding {
+    Off,
+    /// Opening a device takes a moment; the picture must not wait for it.
+    Opening(Receiver<Res<Recorder>>),
+    On(Recorder),
+    Failed(String),
 }
 
 /// All sound sources, mixed to one track. Players and platforms use only the first track.
 struct Sound {
-    sources: Vec<Recorder>,
+    /// Microphone and PC sound.
+    sources: [(Option<Input>, Sounding); 2],
     mixer: Mixer,
+    clock: Arc<Clock>,
 }
 
 impl Sound {
+    fn inputs(cfg: &SessionConfig) -> [Option<Input>; 2] {
+        [cfg.audio.clone().map(Input::Microphone), cfg.system_audio.then_some(Input::System)]
+    }
+
+    /// Before the recording: waits for the devices and reports errors.
     fn open(cfg: &SessionConfig, clock: &Arc<Clock>) -> Res<Self> {
-        let inputs = cfg.audio.clone().map(Input::Microphone).into_iter().chain(cfg.system_audio.then_some(Input::System));
-        let sources = inputs.map(|i| Recorder::open(i, clock.clone())).collect::<Res<Vec<_>>>()?;
-        Ok(Self { mixer: Mixer::new(sources.len()), sources })
+        let mut s = Self { sources: [(None, Sounding::Off), (None, Sounding::Off)], mixer: Mixer::new(2), clock: clock.clone() };
+        for (i, input) in Self::inputs(cfg).into_iter().enumerate() {
+            if let Some(input) = input {
+                s.sources[i] = (Some(input.clone()), Sounding::On(Recorder::open(input, clock.clone())?));
+                s.mixer.start(i);
+            }
+        }
+        Ok(s)
+    }
+
+    /// While recording: switches sources on and off.
+    fn change(&mut self, cfg: &SessionConfig) {
+        for (i, input) in Self::inputs(cfg).into_iter().enumerate() {
+            if self.sources[i].0 == input {
+                continue;
+            }
+            self.mixer.stop(i);
+            let state = input.clone().map_or(Sounding::Off, |input| {
+                let (tx, rx) = channel();
+                let clock = self.clock.clone();
+                std::thread::spawn(move || tx.send(Recorder::open(input, clock)));
+                Sounding::Opening(rx)
+            });
+            self.sources[i] = (input, state);
+        }
+    }
+
+    fn error(&self) -> Option<String> {
+        self.sources.iter().find_map(|s| if let Sounding::Failed(e) = &s.1 { Some(e.clone()) } else { None })
     }
 
     fn write(&mut self, writer: &Writer, rest: bool) -> Res<()> {
-        for (i, s) in self.sources.iter().enumerate() {
-            s.packets.try_iter().for_each(|p| self.mixer.add(i, &p));
+        for (i, (_, state)) in self.sources.iter_mut().enumerate() {
+            if let Sounding::Opening(rx) = state {
+                match rx.try_recv() {
+                    Ok(Ok(r)) => {
+                        self.mixer.start(i);
+                        *state = Sounding::On(r);
+                    }
+                    Ok(Err(e)) => *state = Sounding::Failed(e),
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => *state = Sounding::Failed("Cannot open the audio device.".into()),
+                }
+            }
+            if let Sounding::On(r) = state {
+                r.packets.try_iter().for_each(|p| self.mixer.add(i, &p));
+            }
         }
-        self.mixer.take(rest).map_or(Ok(()), |p| writer.write_audio(&p))
+        let now = self.clock.position(Instant::now()).map_or(0, |p| (p * audio::RATE as f64) as u64);
+        self.mixer.take(rest, now).map_or(Ok(()), |p| writer.write_audio(&p))
     }
 
     fn finish(&mut self) {
-        self.sources.iter_mut().for_each(Recorder::finish);
+        for (_, state) in &mut self.sources {
+            match state {
+                Sounding::On(r) => r.finish(),
+                _ => *state = Sounding::Off,
+            }
+        }
     }
 }
 
@@ -542,7 +646,7 @@ pub fn record(
     cfg: &SessionConfig,
     path: &Path,
     filter: &Filter,
-    camera: Option<&Camera>,
+    webcam: &LiveWebcam,
     control: &Control,
     progress: &Mutex<Progress>,
 ) -> Res<()> {
@@ -551,22 +655,23 @@ pub fn record(
     let source = Source::open(&gpu, cfg)?;
     let latest = gpu.texture(source.size.0, source.size.1)?;
     let clean = gpu.texture(source.size.0, source.size.1)?;
+    let mut cfg = cfg.clone();
     // Without webcam and border, the display goes straight to the encoder.
-    let mut composer = if camera.is_some() || !cfg.layout.covers(cfg.out_size) {
-        Some(Composer::new(&gpu, &clean, source.size, cfg)?)
+    let mut composer = if webcam.get().on || !cfg.layout.covers(cfg.out_size) {
+        Some(Composer::new(&gpu, &clean, source.size, &cfg)?)
     } else {
         None
     };
-    let conv = match &composer {
-        Some(c) => Converter::new(&gpu, &c.canvas, c.out, [0, 0, c.out.0, c.out.1], cfg.out_size, cfg.fps, Colors::Video)?,
+    let mut conv = match &composer {
+        Some(c) => c.converter(&gpu)?,
         None => Converter::new(&gpu, &clean, source.size, cfg.layout.src, cfg.out_size, cfg.fps, Colors::Video)?,
     };
     let clock = Arc::new(Clock::default());
-    let mut sound = Sound::open(cfg, &clock)?;
-    let writer = match Writer::new(&gpu, path, cfg, true) {
+    let mut sound = Sound::open(&cfg, &clock)?;
+    let writer = match Writer::new(&gpu, path, &cfg, true) {
         Ok(w) => w,
         // Some graphics cards reject the size or format; the processor does the work then.
-        Err(_) => Writer::new(&gpu, path, cfg, false).ctx("Cannot start the video encoder")?,
+        Err(_) => Writer::new(&gpu, path, &cfg, false).ctx("Cannot start the video encoder")?,
     };
 
     let m = &cfg.monitor;
@@ -580,6 +685,16 @@ pub fn record(
     let mut result = Ok(());
 
     while !control.stop.load(Ordering::Relaxed) {
+        if let Some(new) = control.update.lock().unwrap().take() {
+            source.show_cursor(new.cursor);
+            sound.change(&new);
+            if let (Some(c), Some(img)) = (&composer, &new.background)
+                && !cfg.background.as_ref().is_some_and(|old| Arc::ptr_eq(old, img))
+            {
+                c.set_background(&gpu, img);
+            }
+            cfg = new;
+        }
         // Order matters: fetch the frame first, then check whether it was clean.
         match source.latest(&gpu, &latest) {
             Ok(new) => pending |= new,
@@ -614,16 +729,19 @@ pub fn record(
             std::thread::sleep(Duration::from_millis(5));
             continue;
         }
-        let mut webcam = None;
-        if let (Some(c), Some(settings)) = (camera, &cfg.webcam) {
-            match (c.error(), c.frame()) {
+        let mut picture = None;
+        let place = webcam.get();
+        if place.on {
+            match (webcam.error(), webcam.frame()) {
                 (Some(e), _) if !started => {
                     result = Err(e);
                     break;
                 }
                 // Keep recording without the webcam if it gets unplugged.
                 (Some(e), _) => note = note.or(Some(e)),
-                (None, Some(f)) => webcam = Some((settings, f)),
+                (None, Some(f)) => picture = Some((place, f)),
+                // Switched on while recording: it appears as soon as it is ready.
+                (None, None) if started => {}
                 (None, None) if opened.elapsed() > Duration::from_secs(12) => {
                     result = Err("The webcam does not deliver a picture.".into());
                     break;
@@ -641,7 +759,16 @@ pub fn record(
         } else {
             clock.run(now);
             started = true;
-            let drawn = composer.as_mut().map_or(Ok(()), |c| c.run(&gpu, webcam));
+            if picture.is_some() && composer.is_none() {
+                match Composer::new(&gpu, &clean, source.size, &cfg).and_then(|c| Ok((c.converter(&gpu)?, c))) {
+                    Ok((v, c)) => (conv, composer) = (v, Some(c)),
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+            let drawn = composer.as_mut().map_or(Ok(()), |c| c.run(&gpu, picture.as_ref().map(|(w, f)| (w, f))));
             if let Err(e) = drawn.and_then(|_| writer.write_frame(&conv, n, cfg.fps)) {
                 result = Err(e);
                 break;
@@ -652,7 +779,7 @@ pub fn record(
             break;
         }
         let position = clock.position(Instant::now()).unwrap_or(0.0);
-        *progress.lock().unwrap() = Progress { seconds: position as u64, paused, note };
+        *progress.lock().unwrap() = Progress { seconds: position as u64, paused, note: note.or_else(|| sound.error()) };
         if paused {
             std::thread::sleep(Duration::from_millis(10));
             continue;
@@ -691,7 +818,7 @@ mod tests {
     use super::*;
     use crate::model::*;
 
-    fn config(format: Format, fit: Fit, webcam: Option<Webcam>) -> SessionConfig {
+    fn config(format: Format, fit: Fit) -> SessionConfig {
         let display = (1920, 1080);
         let out_size = format.size().unwrap_or(display);
         SessionConfig {
@@ -704,7 +831,7 @@ mod tests {
             cursor: false,
             audio: None,
             system_audio: true,
-            webcam,
+            webcam: Webcam::default(),
             layout: FrameLayout::new(display, out_size, fit, 0.0),
             background: Some(Arc::new(image::RgbaImage::from_pixel(out_size.0, out_size.1, image::Rgba([0, 0, 200, 255])))),
             out_size,
@@ -758,9 +885,9 @@ mod tests {
         let (green, red, blue, pink) = ([0, 200, 0], [200, 0, 0], [0, 0, 200], [200, 0, 200]);
         let webcam = Webcam { on: true, x: 1.0, y: 1.0, size: 0.5, ..Default::default() };
 
-        let cfg = config(Format::TikTok, Fit::Whole, Some(webcam.clone()));
+        let cfg = config(Format::TikTok, Fit::Whole);
         let mut c = Composer::new(&gpu, &d, (1920, 1080), &cfg).unwrap();
-        c.run(&gpu, Some((&webcam, frame(1)))).unwrap();
+        c.run(&gpu, Some((&webcam, &frame(1)))).unwrap();
         for (x, y, want) in [
             (540, 100, blue),
             (540, 652, blue),
@@ -774,16 +901,73 @@ mod tests {
             let got = pixel(&gpu, &c.canvas, x, y);
             assert!(near(got, want), "whole {x},{y}: {got:?} instead of {want:?}");
         }
+        // Moved and resized while recording, with the same webcam picture.
+        for (size, inside, outside) in [(1.0, (5, 5), (5, 615)), (0.25, (265, 145), (275, 5))] {
+            let moved = Webcam { x: 0.0, y: 0.0, size, ..webcam.clone() };
+            c.run(&gpu, Some((&moved, &frame(1)))).unwrap();
+            for (at, want) in [(inside, pink), (outside, blue), ((1070, 1910), blue)] {
+                let got = pixel(&gpu, &c.canvas, at.0, at.1);
+                assert!(near(got, want), "moved, {size} {at:?}: {got:?} instead of {want:?}");
+            }
+        }
         // Switched off again: nothing may be left over.
         c.run(&gpu, None).unwrap();
         assert!(near(pixel(&gpu, &c.canvas, 1070, 1910), blue));
+        // Another wallpaper while recording.
+        c.set_background(&gpu, &RgbaImage::from_pixel(1080, 1920, image::Rgba([200, 200, 0, 255])));
+        c.run(&gpu, None).unwrap();
+        assert!(near(pixel(&gpu, &c.canvas, 1070, 1910), [200, 200, 0]));
+        assert!(near(pixel(&gpu, &c.canvas, 100, 662), green));
 
         // The left part fills the video, so nothing of the red half is visible.
-        let mut c = Composer::new(&gpu, &d, (1920, 1080), &config(Format::TikTok, Fit::Fill, None)).unwrap();
+        let mut c = Composer::new(&gpu, &d, (1920, 1080), &config(Format::TikTok, Fit::Fill)).unwrap();
         c.run(&gpu, None).unwrap();
         for (x, y) in [(2, 2), (1077, 2), (2, 1917), (1077, 1917)] {
             assert!(near(pixel(&gpu, &c.canvas, x, y), green));
         }
+    }
+
+    /// Switches the sound off and on again while writing; the track has no gaps.
+    #[test]
+    #[ignore]
+    fn sound_can_be_switched_while_recording() {
+        let dir = std::env::temp_dir().join("clean-recorder-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let _rt = Runtime::new().unwrap();
+        let gpu = Gpu::new().unwrap();
+        let mut cfg = config(Format::Square, Fit::Whole);
+        cfg.system_audio = false;
+        let mut c = Composer::new(&gpu, &display(&gpu), (1920, 1080), &cfg).unwrap();
+        let conv = c.converter(&gpu).unwrap();
+        let path = dir.join("Sound.mp4");
+        let writer = Writer::new(&gpu, &path, &cfg, true).or_else(|_| Writer::new(&gpu, &path, &cfg, false)).unwrap();
+        let clock = Arc::new(Clock::default());
+        let mut sound = Sound::open(&cfg, &clock).unwrap();
+        let _tone = audio::tests::Tone::play();
+        let mut seen = Vec::new();
+        for n in 0..240u64 {
+            if n % 80 == 40 {
+                cfg.system_audio = !cfg.system_audio;
+                sound.change(&cfg);
+            }
+            clock.run(Instant::now());
+            c.run(&gpu, None).unwrap();
+            writer.write_frame(&conv, n, 60).unwrap();
+            sound.write(&writer, false).unwrap();
+            assert_eq!(sound.error(), None);
+            seen.push(matches!(sound.sources[1].1, Sounding::On(_)));
+            let due = clock.due((n + 1) as f64 / 60.0).unwrap();
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
+        clock.pause(Instant::now());
+        sound.finish();
+        sound.write(&writer, true).unwrap();
+        unsafe { writer.sink.Finalize() }.unwrap();
+        // Off, on from frame 40, off from 120, on from 200; opening may take a moment.
+        assert!(!seen[39] && seen[110] && !seen[121] && seen[239]);
+        let end = clock.position(Instant::now()).unwrap();
+        let written = sound.mixer.written as f64 / audio::RATE as f64;
+        assert!((end - written).abs() < 0.05, "{end} {written}");
     }
 
     /// Writes one video per shape with a pause in the middle, to check with a player:
@@ -798,9 +982,9 @@ mod tests {
         let d = display(&gpu);
         let webcam = Webcam { on: true, ..Default::default() };
         for format in [Format::TikTok, Format::InstagramFeed, Format::Square, Format::YouTube] {
-            let cfg = config(format, Fit::Whole, Some(webcam.clone()));
+            let cfg = config(format, Fit::Whole);
             let mut c = Composer::new(&gpu, &d, (1920, 1080), &cfg).unwrap();
-            let conv = Converter::new(&gpu, &c.canvas, c.out, [0, 0, c.out.0, c.out.1], c.out, 60, Colors::Video).unwrap();
+            let conv = c.converter(&gpu).unwrap();
             let path = dir.join(format!("{format:?}.mp4"));
             let writer = Writer::new(&gpu, &path, &cfg, true).or_else(|e| {
                 println!("{format:?}: without hardware encoder: {}", e.message());
@@ -818,7 +1002,7 @@ mod tests {
                     sound.write(&writer, false).unwrap();
                 }
                 clock.run(Instant::now());
-                c.run(&gpu, Some((&webcam, frame(n)))).unwrap();
+                c.run(&gpu, Some((&webcam, &frame(n)))).unwrap();
                 written += writer.write_frame(&conv, n, 60).unwrap() as u32;
                 sound.write(&writer, false).unwrap();
                 let due = clock.due((n + 1) as f64 / 60.0).unwrap();

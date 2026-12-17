@@ -11,6 +11,8 @@
 - Records a clean desktop: no private icons, no unexpected windows
 - Microphone, PC sound and webcam, each with its own switch
 - Ready-made formats for TikTok, Instagram, YouTube and other platforms
+- Control window while recording: duration, pause, stop, add and remove apps, change settings
+- Move, resize, hide and show the webcam while recording
 - Pause and continue
 - Templates for setups you use often
 
@@ -35,7 +37,17 @@ The program is not signed, so Windows may show a warning the first time.
 3. Click **Start recording**. Recording begins after three seconds.
 4. Press **Ctrl+Shift+F8** to pause and to continue, **Ctrl+Shift+F9** to finish.
 
-You can also use the small bar at the bottom right. It is not visible in the video, and you can drag it anywhere.
+## While recording
+
+The main window turns into a small control window. It is not visible in the video. With a second display it opens there, otherwise in a corner of the recorded one; you can drag it anywhere.
+
+- **Top**: duration, **Pause** and **Stop**
+- **Apps**: add or remove apps and icons. **Open** starts the app or brings its window to the front, **Hidden** removes it from the video.
+- **Settings**: webcam, microphone, PC sound, wallpaper, taskbar and mouse pointer
+
+Press **Ctrl+Shift+F6** to hide the control window and to show it again. The recording continues.
+
+Changes apply to the current recording only. Afterwards your setup is as it was before, except for the place and size of the webcam. Format, resolution, frames per second and quality cannot change during a recording.
 
 Save a setup as a **template** to load it again later.
 
@@ -54,8 +66,15 @@ Choose the platform under **Format**, and the video gets the right size:
 
 ## Sound and webcam
 
-- **Microphone** and **PC sound** have their own switches. Both end up in one audio track. Use headphones, otherwise the microphone picks up the PC sound again.
-- **Webcam** adds your camera to the video. Drag it in the preview to move it, drag its round handle to resize it. It is not visible on your screen while recording.
+- **Microphone** and **PC sound** have their own switches. Both end up in one audio track, which is silent if both are off. Use headphones, otherwise the microphone picks up the PC sound again.
+- **Webcam** adds your camera to the video. Drag it in the preview to move it, drag its round handle to resize it.
+
+While recording, you see the webcam on your screen and can change it at any time; the video follows immediately:
+
+- Drag it to move it, drag a corner to resize it.
+- Press **Ctrl+Shift+F7** or use the switch in the control window to hide it and to show it again. The camera stays on while hidden.
+
+The webcam stays where you put it for the next recording. If the video has a background around the display, the edges of your screen stand for the edges of the video.
 
 Templates remember all of this.
 
@@ -74,7 +93,7 @@ Below the preview you see roughly how large the video gets per minute. The estim
 - PC sound includes everything Windows plays, also from apps that are not in the video.
 - If the webcam covers an open window in the preview, that window is shown as a placeholder.
 - Windows notifications are not hidden. Turn on Do not disturb first.
-- Programs running as administrator cannot be minimized. The video then freezes and the bar shows a message.
+- Programs running as administrator cannot be minimized. The video then freezes and the control window shows a message.
 - Videos are at most 4096 pixels wide. Larger displays are scaled down.
 
 ## Roadmap
@@ -85,7 +104,7 @@ Version 1.0 has everything described above. These are ideas for later, without d
 - [ ] Separate volume for microphone and PC sound
 - [ ] Round webcam picture, mirrored if you like
 - [ ] Choose your own shortcuts
-- [ ] Remember the position of the small bar after closing the program
+- [ ] Remember the position of the control window after closing the program
 - [ ] Signed program and installation with winget
 - [ ] User interface in more languages
 
@@ -118,6 +137,7 @@ The program is then in `target\release\clean-recorder.exe`.
 | `src/platform/windows/audio.rs` | Microphone, PC sound, mixing |
 | `src/platform/windows/clock.rs` | Time in the video, leaves out pauses |
 | `src/platform/windows/webcam.rs` | Webcam |
+| `src/platform/windows/overlay.rs` | The webcam on the screen while recording |
 | `src/platform/windows/thumbs.rs` | Live thumbnails in the preview |
 | `src/platform/stub.rs` | Sample data to view the user interface without Windows |
 

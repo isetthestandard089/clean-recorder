@@ -1,9 +1,10 @@
 //! Course of a recording: prepare the desktop, filter windows, record, restore everything.
 
 use super::filter::{self, Filter, Verdict};
+use super::overlay::Overlay;
 use super::stage::{self, Action, Stage};
-use super::webcam::Camera;
-use super::{apps, capture};
+use super::webcam::LiveWebcam;
+use super::{apps, capture, main_window};
 use crate::model::*;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -23,6 +24,9 @@ struct Shared {
     stop: AtomicBool,
     pause: AtomicBool,
     state: Mutex<SessionState>,
+    webcam: Arc<LiveWebcam>,
+    /// Changed settings, until the session has taken them over.
+    update: Mutex<Option<SessionConfig>>,
 }
 
 pub struct Session {
@@ -32,11 +36,19 @@ pub struct Session {
 
 impl Session {
     pub fn start(cfg: SessionConfig, ctx: eframe::egui::Context) -> Self {
-        let shared = Arc::new(Shared { stop: AtomicBool::new(false), pause: AtomicBool::new(false), state: Mutex::new(SessionState::Countdown(3)) });
+        let shared = Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            pause: AtomicBool::new(false),
+            state: Mutex::new(SessionState::Countdown(3)),
+            webcam: Arc::new(LiveWebcam::new(cfg.webcam.clone())),
+            update: Mutex::new(None),
+        });
         let s = shared.clone();
         let thread = std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&cfg, &s, &ctx)))
                 .unwrap_or_else(|_| Err("The recording stopped because of an internal error.".into()));
+            s.webcam.close();
+            show_main_window();
             *s.state.lock().unwrap() = SessionState::Done(result);
             ctx.request_repaint();
         });
@@ -49,6 +61,17 @@ impl Session {
     pub fn toggle_pause(&mut self) {
         self.shared.pause.fetch_xor(true, Ordering::Relaxed);
     }
+    /// Changes a running session. File, display, size, frames per second and quality stay as they are.
+    pub fn update(&mut self, cfg: SessionConfig) {
+        *self.shared.update.lock().unwrap() = Some(cfg);
+    }
+    /// The webcam as it is now. It also changes by dragging and with the shortcut.
+    pub fn webcam(&self) -> Webcam {
+        self.shared.webcam.get()
+    }
+    pub fn set_webcam(&mut self, w: Webcam) {
+        self.shared.webcam.change(|x| *x = w);
+    }
     pub fn state(&self) -> SessionState {
         self.shared.state.lock().unwrap().clone()
     }
@@ -59,6 +82,34 @@ impl Drop for Session {
         self.stop();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
+        }
+    }
+}
+
+/// Hides the control window or shows it again. It stays reachable without the Windows taskbar.
+fn toggle_main_window() {
+    let h = main_window();
+    unsafe {
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+            let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, keep);
+        } else {
+            let _ = ShowWindowAsync(h, SW_SHOWMINNOACTIVE);
+        }
+    }
+}
+
+/// At the end. A minimized window is not redrawn, so it would never notice that the recording is over.
+fn show_main_window() {
+    let h = main_window();
+    let begin = Instant::now();
+    unsafe {
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindowAsync(h, SW_RESTORE);
+        }
+        while IsIconic(h).as_bool() && begin.elapsed() < Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -136,14 +187,20 @@ impl Desktop {
         let state = appbar_state(None);
         let _ = std::fs::create_dir_all(Settings::dir());
         let _ = std::fs::write(marker(), state.to_string());
-        if !own_bar && !bars.is_empty() {
-            // Otherwise a strip would stay empty below maximized windows.
-            appbar_state(Some(state | ABS_AUTOHIDE));
-        }
         let order = filter::app_windows();
         let s = Self { bars, state, minimized: Vec::new(), hidden: Vec::new(), touched: HashSet::new(), order };
+        if !own_bar {
+            s.reserve_bar(false);
+        }
         s.hide_bars();
         s
+    }
+
+    /// Without our own taskbar, a strip would stay empty below maximized windows.
+    fn reserve_bar(&self, on: bool) {
+        if !self.bars.is_empty() {
+            appbar_state(Some(if on { self.state } else { self.state | ABS_AUTOHIDE }));
+        }
     }
 
     fn hide_bars(&self) {
@@ -242,9 +299,17 @@ struct HotKeys {
 impl HotKeys {
     const STOP: i32 = 1;
     const PAUSE: i32 = 2;
+    const WEBCAM: i32 = 3;
+    const WINDOW: i32 = 4;
+    const ALL: [(i32, VIRTUAL_KEY, &str); 4] = [
+        (Self::WINDOW, VK_F6, WINDOW_HOTKEY),
+        (Self::WEBCAM, VK_F7, WEBCAM_HOTKEY),
+        (Self::PAUSE, VK_F8, PAUSE_HOTKEY),
+        (Self::STOP, VK_F9, STOP_HOTKEY),
+    ];
     fn new() -> Self {
         let mut taken = None;
-        for (id, key, name) in [(Self::PAUSE, VK_F8, PAUSE_HOTKEY), (Self::STOP, VK_F9, STOP_HOTKEY)] {
+        for (id, key, name) in Self::ALL {
             if unsafe { RegisterHotKey(None, id, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, key.0 as u32) }.is_err() {
                 taken = Some(name);
             }
@@ -254,7 +319,7 @@ impl HotKeys {
 }
 impl Drop for HotKeys {
     fn drop(&mut self) {
-        for id in [Self::STOP, Self::PAUSE] {
+        for (id, ..) in Self::ALL {
             unsafe {
                 let _ = UnregisterHotKey(None, id);
             }
@@ -305,12 +370,25 @@ struct Recorder {
     thread: JoinHandle<Result<(), String>>,
 }
 
+type Note = Option<(String, Instant)>;
+/// App, time, and the windows that already existed then.
+type Launched = Vec<(usize, Instant, HashSet<isize>)>;
+
+fn launch(cfg: &SessionConfig, i: usize, filter: &Filter, launched: &mut Launched, note: &mut Note) {
+    filter.note_launch(i);
+    launched.push((i, Instant::now(), filter::app_windows().iter().map(|w| w.0 as isize).collect()));
+    if let Err(e) = apps::launch(&cfg.apps[i]) {
+        *note = Some((e, Instant::now()));
+    }
+}
+
 fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Result<Option<PathBuf>, String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
     let _com = Com;
-    let m = &cfg.monitor;
+    let mut cfg = cfg.clone();
+    let m = &cfg.monitor.clone();
     let area = RECT { left: m.x, top: m.y, right: m.x + m.w, bottom: m.y + m.h };
     let filter = Arc::new(Filter::new(&cfg.apps));
 
@@ -320,13 +398,11 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
     let bar_height = if gap > 20 { gap } else { (48.0 * m.scale) as i32 };
 
     let mut desk = Desktop::new(m, cfg.taskbar);
-    let _stage = Stage::create(cfg, bar_height)?;
+    let mut stage = Stage::create(&cfg, bar_height)?;
     let hotkeys = HotKeys::new();
     // Starting a webcam takes a moment, so use the countdown for it.
-    let camera = match &cfg.webcam {
-        Some(w) if cfg.output.is_some() => Some(Arc::new(Camera::open(w.device.as_ref().ok_or("No webcam chosen.")?))),
-        _ => None,
-    };
+    shared.webcam.sync();
+    let mut overlay = Overlay::open(WebcamPlace::new(m, &cfg.layout, cfg.out_size), shared.webcam.clone(), m.scale);
 
     // Initial state: only "Open" stays, everything else on this display disappears.
     let mut present = HashSet::new();
@@ -346,16 +422,11 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
         bring_to(w, &area);
     }
     // Shown after the countdown, hence the later time.
-    let mut note = hotkeys.taken.map(|k| (format!("Another program uses {k}"), Instant::now() + Duration::from_secs(3)));
-    let mut launched: Vec<(usize, Instant, HashSet<isize>)> = Vec::new();
-    let existing = || filter::app_windows().iter().map(|w| w.0 as isize).collect::<HashSet<_>>();
-    for (i, a) in cfg.apps.iter().enumerate() {
-        if a.choice.window == WindowMode::Open && !present.contains(&i) {
-            filter.note_launch(i);
-            launched.push((i, Instant::now(), existing()));
-            if let Err(e) = apps::launch(a) {
-                note = Some((e, Instant::now()));
-            }
+    let mut note: Note = hotkeys.taken.map(|k| (format!("Another program uses {k}"), Instant::now() + Duration::from_secs(3)));
+    let mut launched = Launched::new();
+    for i in 0..cfg.apps.len() {
+        if cfg.apps[i].choice.window == WindowMode::Open && !present.contains(&i) {
+            launch(&cfg, i, &filter, &mut launched, &mut note);
         }
     }
 
@@ -373,6 +444,11 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
                         HotKeys::PAUSE if cfg.output.is_some() && begin.elapsed() >= countdown => {
                             shared.pause.fetch_xor(true, Ordering::Relaxed);
                         }
+                        HotKeys::WEBCAM if shared.webcam.get().device.is_none() => {
+                            note = Some(("Choose a webcam first".into(), Instant::now()));
+                        }
+                        HotKeys::WEBCAM => shared.webcam.change(|w| w.on = !w.on),
+                        HotKeys::WINDOW => toggle_main_window(),
                         HotKeys::STOP => shared.stop.store(true, Ordering::Relaxed),
                         _ => {}
                     }
@@ -380,6 +456,47 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+        }
+
+        let update = shared.update.lock().unwrap().take();
+        if let Some(new) = update {
+            let old = std::mem::replace(&mut cfg, new);
+            cfg.output = old.output.clone();
+            // First the filter: a window that was just removed must not get into the next frame.
+            filter.set_modes(&cfg.apps);
+            if let Some(r) = &recorder {
+                *r.control.update.lock().unwrap() = Some(cfg.clone());
+            }
+            if cfg.taskbar != old.taskbar {
+                desk.reserve_bar(cfg.taskbar);
+            }
+            let choices = |c: &SessionConfig| c.apps.iter().map(|a| a.choice).collect::<Vec<_>>();
+            let (before, after) = (choices(&old), choices(&cfg));
+            if cfg.taskbar != old.taskbar || before != after || !Arc::ptr_eq(&cfg.wallpaper, &old.wallpaper) {
+                if let Err(e) = stage.update(&cfg, bar_height) {
+                    note = Some((e, Instant::now()));
+                }
+                if let Some(o) = &overlay {
+                    o.raise();
+                }
+            }
+            for i in (0..after.len()).filter(|&i| after[i].window == WindowMode::Open && before[i].window != WindowMode::Open) {
+                let open: Vec<HWND> = filter::app_windows().into_iter().filter(|w| filter.app_of(*w) == Some(i)).collect();
+                for &w in open.iter().rev() {
+                    bring_to(w, &area);
+                }
+                match open.first() {
+                    Some(&w) => unsafe {
+                        let _ = SetForegroundWindow(w);
+                    },
+                    None => launch(&cfg, i, &filter, &mut launched, &mut note),
+                }
+            }
+        }
+
+        shared.webcam.sync();
+        if let Some(o) = &mut overlay {
+            o.update(shared.webcam.frame());
         }
 
         for action in stage::take_actions() {
@@ -401,11 +518,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
                 }
                 continue;
             }
-            filter.note_launch(i);
-            launched.push((i, Instant::now(), existing()));
-            if let Err(e) = apps::launch(a) {
-                note = Some((e, Instant::now()));
-            }
+            launch(&cfg, i, &filter, &mut launched, &mut note);
         }
 
         // Remove unwanted windows right away.
@@ -449,20 +562,22 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
                 break Ok(None);
             }
             let seconds = (t - countdown).as_secs();
-            set_state(shared, ctx, SessionState::Running { seconds, paused: false, note: note.as_ref().map(|n| n.0.clone()) });
+            let note = note.as_ref().map(|n| n.0.clone()).or_else(|| shared.webcam.error().filter(|_| shared.webcam.get().on));
+            set_state(shared, ctx, SessionState::Running { seconds, paused: false, note });
             continue;
         };
         let rec = recorder.get_or_insert_with(|| {
             let control = Arc::new(capture::Control::default());
             let progress = Arc::new(Mutex::new(capture::Progress::default()));
             let (c, f, s, p, path) = (cfg.clone(), filter.clone(), control.clone(), progress.clone(), output.clone());
-            let cam = camera.clone();
-            let thread = std::thread::spawn(move || capture::record(&c, &path, &f, cam.as_deref(), &s, &p));
+            let webcam = shared.webcam.clone();
+            let thread = std::thread::spawn(move || capture::record(&c, &path, &f, &webcam, &s, &p));
             Recorder { control, progress, thread }
         });
         rec.control.pause.store(shared.pause.load(Ordering::Relaxed), Ordering::Relaxed);
         if stop || rec.thread.is_finished() {
             rec.control.stop.store(true, Ordering::Relaxed);
+            drop(overlay.take());
             set_state(shared, ctx, SessionState::Finishing);
             let rec = recorder.take().expect("is running");
             // Keep processing messages while the file is being written.

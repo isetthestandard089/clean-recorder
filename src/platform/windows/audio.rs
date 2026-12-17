@@ -80,7 +80,7 @@ fn list() -> windows::core::Result<Vec<Device>> {
 }
 
 /// What to record.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Input {
     Microphone(Device),
     /// Everything the PC plays on its default output.
@@ -103,18 +103,20 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    /// Packets start with the first video frame, as told by the clock.
+    /// Packets start with the first video frame, as told by the clock, or at the current position of
+    /// a running video.
     pub fn open(input: Input, clock: Arc<Clock>) -> Result<Self, String> {
         let (tx, packets) = channel();
         let (ready_tx, ready) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let (s, i) = (stop.clone(), input.clone());
+        let begin = clock.position(Instant::now()).map_or(0, |p| (p * RATE as f64) as u64);
         let thread = std::thread::spawn(move || {
             let _com = ComMta::new();
             match Connection::open(&i) {
                 Ok(c) => {
                     let _ = ready_tx.send(Ok(()));
-                    pump(&i, c, &s, &clock, &tx);
+                    pump(&i, c, &s, &clock, &tx, begin);
                 }
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
@@ -227,8 +229,9 @@ pub struct Aligner {
 }
 
 impl Aligner {
-    pub fn new() -> Self {
-        Self { written: 0 }
+    /// `begin`: position of the first packet, in frames.
+    pub fn new(begin: u64) -> Self {
+        Self { written: begin }
     }
 
     /// `at`: start of the packet relative to the start of the video, in frames (may be negative).
@@ -265,27 +268,49 @@ impl Aligner {
     }
 }
 
-/// Adds up several sources to one track. All of them start at zero and have no gaps.
+/// Adds up several sources to one track without gaps. Sources come and go while recording;
+/// without any source the track is silent.
 pub struct Mixer {
-    waiting: Vec<VecDeque<i16>>,
-    written: u64,
+    /// `None` while the source is off.
+    waiting: Vec<Option<VecDeque<i16>>>,
+    /// Length of the track so far, in frames.
+    pub written: u64,
 }
 
 impl Mixer {
     pub fn new(sources: usize) -> Self {
-        Self { waiting: vec![VecDeque::new(); sources], written: 0 }
+        Self { waiting: vec![None; sources], written: 0 }
+    }
+
+    /// From now on the track waits for sound from this source.
+    pub fn start(&mut self, source: usize) {
+        self.waiting[source] = Some(VecDeque::new());
+    }
+
+    pub fn stop(&mut self, source: usize) {
+        self.waiting[source] = None;
     }
 
     pub fn add(&mut self, source: usize, p: &Packet) {
-        self.waiting[source].extend(p.pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+        let Some(w) = &mut self.waiting[source] else { return };
+        // A source that joins later does not fit exactly: cut off what is too early, fill what is missing.
+        let next = self.written + (w.len() * 2 / BLOCK) as u64;
+        w.extend(std::iter::repeat_n(0, p.start.saturating_sub(next) as usize * BLOCK / 2));
+        let early = next.saturating_sub(p.start) as usize * BLOCK;
+        w.extend(p.pcm.chunks_exact(2).skip(early / 2).map(|b| i16::from_le_bytes([b[0], b[1]])));
     }
 
     /// Everything that has arrived from all sources; with `rest` also what only some of them have.
-    pub fn take(&mut self, rest: bool) -> Option<Packet> {
-        let lengths = self.waiting.iter().map(|w| w.len());
-        let n = if rest { lengths.max() } else { lengths.min() }.filter(|n| *n > 0)?;
+    /// Without sources: silence up to `now`, the position in the video in frames.
+    pub fn take(&mut self, rest: bool, now: u64) -> Option<Packet> {
+        let lengths = self.waiting.iter().flatten().map(|w| w.len());
+        let n = if rest { lengths.max() } else { lengths.min() };
+        let n = n.unwrap_or(now.saturating_sub(self.written) as usize * BLOCK / 2);
+        if n == 0 {
+            return None;
+        }
         let mut sum = vec![0i32; n];
-        for w in &mut self.waiting {
+        for w in self.waiting.iter_mut().flatten() {
             let have = w.len().min(n);
             for (s, v) in sum.iter_mut().zip(w.drain(..have)) {
                 *s += v as i32;
@@ -298,9 +323,9 @@ impl Mixer {
     }
 }
 
-fn pump(input: &Input, first: Connection, stop: &AtomicBool, clock: &Clock, tx: &Sender<Packet>) {
+fn pump(input: &Input, first: Connection, stop: &AtomicBool, clock: &Clock, tx: &Sender<Packet>, begin: u64) {
     let frames = |seconds: f64| (seconds * RATE as f64).round() as i64;
-    let mut align = Aligner::new();
+    let mut align = Aligner::new(begin);
     let mut connection = Some(first);
     let mut checked = Instant::now();
     while !stop.load(Ordering::Relaxed) {
@@ -405,7 +430,7 @@ pub mod tests {
 
     #[test]
     fn continuous_audio_is_unchanged() {
-        let mut a = Aligner::new();
+        let mut a = Aligner::new(0);
         for i in 0..100i64 {
             let p = a.place(i * 480 + (i % 3) * 40, &[1; 480 * BLOCK]).unwrap();
             assert_eq!(p.start, i as u64 * 480);
@@ -415,7 +440,7 @@ pub mod tests {
 
     #[test]
     fn gaps_become_silence() {
-        let mut a = Aligner::new();
+        let mut a = Aligner::new(0);
         a.place(0, &[1; 480 * BLOCK]);
         let p = a.place(48_000, &[1; 480 * BLOCK]).unwrap();
         assert_eq!(p.start, 480);
@@ -426,7 +451,7 @@ pub mod tests {
 
     #[test]
     fn audio_before_the_video_is_dropped() {
-        let mut a = Aligner::new();
+        let mut a = Aligner::new(0);
         assert!(a.place(-960, &[1; 480 * BLOCK]).is_none());
         assert_eq!(a.silence_until(100).unwrap().pcm.len(), 100 * BLOCK);
         assert!(a.silence_until(100).is_none());
@@ -439,14 +464,45 @@ pub mod tests {
     #[test]
     fn sources_are_mixed_and_never_wrap() {
         let mut m = Mixer::new(2);
+        m.start(0);
+        m.start(1);
         m.add(0, &packet(&[100, -100, 30_000, -30_000, 7, 7]));
-        assert!(m.take(false).is_none());
+        assert!(m.take(false, 99).is_none());
         m.add(1, &packet(&[1, 1, 30_000, -30_000]));
-        let p = m.take(false).unwrap();
+        let p = m.take(false, 99).unwrap();
         assert_eq!((p.start, p.pcm), (0, packet(&[101, -99, i16::MAX, i16::MIN]).pcm));
         // At the end the longer source is kept.
-        let p = m.take(true).unwrap();
+        let p = m.take(true, 99).unwrap();
         assert_eq!((p.start, p.pcm), (2, packet(&[7, 7]).pcm));
-        assert!(m.take(true).is_none());
+        assert!(m.take(true, 99).is_none());
+    }
+
+    #[test]
+    fn sources_join_and_leave_while_recording() {
+        let at = |start, values: &[i16]| Packet { start, ..packet(values) };
+        let mut m = Mixer::new(2);
+        // Silence as long as nothing is switched on.
+        let p = m.take(false, 3).unwrap();
+        assert_eq!((p.start, p.pcm), (0, packet(&[0; 6]).pcm));
+        assert!(m.take(false, 3).is_none());
+        // Sound from before joining is cut off.
+        m.start(0);
+        m.add(0, &at(2, &[1, 1, 2, 2]));
+        let p = m.take(false, 9).unwrap();
+        assert_eq!((p.start, p.pcm), (3, packet(&[2, 2]).pcm));
+        // The second source joins late: the gap is filled.
+        m.start(1);
+        m.add(0, &at(4, &[3, 3, 4, 4]));
+        m.add(1, &at(5, &[10, 10]));
+        let p = m.take(false, 9).unwrap();
+        assert_eq!((p.start, p.pcm), (4, packet(&[3, 3, 14, 14]).pcm));
+        // Leaving again: the other one goes on alone, then silence.
+        m.stop(1);
+        m.add(0, &at(6, &[5, 5]));
+        assert_eq!(m.take(false, 9).unwrap().pcm, packet(&[5, 5]).pcm);
+        m.stop(0);
+        m.add(0, &at(7, &[6, 6]));
+        let p = m.take(false, 9).unwrap();
+        assert_eq!((p.start, p.pcm), (7, packet(&[0; 4]).pcm));
     }
 }

@@ -1,6 +1,6 @@
 //! The clean desktop: wallpaper with the selected icons and, if wanted, our own taskbar.
 
-use super::hwnd;
+use super::{behind_main, hwnd};
 use crate::model::*;
 use image::{RgbaImage, imageops};
 use std::cell::RefCell;
@@ -206,22 +206,52 @@ impl Stage {
         let desktop = open(instance, desktop_surface(cfg, reserved)?, m.x, m.y, WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, HWND_BOTTOM)?;
         let mut stage = Self { desktop, bar: None };
         if cfg.taskbar {
-            let y = m.y + m.h - bar_height;
-            let ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-            stage.bar = Some(open(instance, bar_surface(cfg, bar_height)?, m.x, y, ex, HWND_TOPMOST)?);
+            stage.open_bar(cfg, bar_height)?;
         }
         Ok(stage)
     }
+
+    fn open_bar(&mut self, cfg: &SessionConfig, height: i32) -> Result<(), String> {
+        let instance: HINSTANCE = unsafe { GetModuleHandleW(None) }.map_err(|e| e.message())?.into();
+        let m = &cfg.monitor;
+        let ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        self.bar = Some(open(instance, bar_surface(cfg, height)?, m.x, m.y + m.h - height, ex, behind_main())?);
+        Ok(())
+    }
+
+    /// Takes over changed wallpaper, icons and taskbar. The desktop window stays, so nothing flickers.
+    pub fn update(&mut self, cfg: &SessionConfig, bar_height: i32) -> Result<(), String> {
+        replace(self.desktop, desktop_surface(cfg, if cfg.taskbar { bar_height } else { 0 })?);
+        match self.bar {
+            Some(h) if cfg.taskbar => replace(h, bar_surface(cfg, bar_height)?),
+            Some(h) => {
+                close(h);
+                self.bar = None;
+            }
+            None if cfg.taskbar => self.open_bar(cfg, bar_height)?,
+            None => {}
+        }
+        Ok(())
+    }
+}
+
+fn replace(h: isize, s: Surface) {
+    SURFACES.with(|m| m.borrow_mut().insert(h, s));
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd(h)), None, false);
+    }
+}
+
+fn close(h: isize) {
+    unsafe {
+        let _ = DestroyWindow(hwnd(h));
+    }
+    SURFACES.with(|s| s.borrow_mut().remove(&h));
 }
 
 impl Drop for Stage {
     fn drop(&mut self) {
-        for h in [Some(self.desktop), self.bar].into_iter().flatten() {
-            unsafe {
-                let _ = DestroyWindow(hwnd(h));
-            }
-            SURFACES.with(|s| s.borrow_mut().remove(&h));
-        }
+        [Some(self.desktop), self.bar].into_iter().flatten().for_each(close);
         take_actions();
     }
 }
@@ -309,4 +339,67 @@ fn bar_surface(cfg: &SessionConfig, height: i32) -> Result<Surface, String> {
         x += step;
     }
     Ok(c.surface)
+}
+
+/// This test shows a small picture behind all windows for a moment: `cargo test -- --ignored`
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn pixel(h: isize, x: i32, y: i32) -> u32 {
+        // What the window paints, even if other windows cover it.
+        SURFACES.with(|s| unsafe { GetPixel(s.borrow()[&h].dc, x, y).0 })
+    }
+
+    #[test]
+    #[ignore]
+    fn desktop_changes_while_recording() {
+        let size = (400, 300);
+        let image = |c: [u8; 3]| Arc::new(RgbaImage::from_pixel(size.0, size.1, image::Rgba([c[0], c[1], c[2], 255])));
+        let icon = IconImage { w: 8, h: 8, rgba: [255, 0, 0, 255].repeat(64) };
+        let mut cfg = SessionConfig {
+            monitor: MonitorInfo { handle: 0, name: String::new(), x: 0, y: 0, w: 400, h: 300, scale: 1.0 },
+            wallpaper: image([0, 0, 200]),
+            label_dark: false,
+            label_shadow: false,
+            apps: vec![AppEntry { id: "a".into(), name: "A".into(), icon: Some(icon), ..Default::default() }],
+            taskbar: false,
+            cursor: false,
+            audio: None,
+            system_audio: false,
+            webcam: Webcam::default(),
+            layout: FrameLayout::new(size, size, Fit::Whole, 0.5),
+            background: None,
+            out_size: size,
+            fps: 60,
+            bitrate: 1,
+            output: None,
+        };
+        let mut s = Stage::create(&cfg, 48).unwrap();
+        let cell = icon_cells(1, 400.0, 300.0, 1.0, 0.0)[0];
+        let at = ((cell.x + cell.w / 2.0) as i32, (cell.y + 6.0 + cell.icon / 2.0) as i32);
+        let icon_is_there = |s: &Stage| pixel(s.desktop, at.0, at.1) & 0xFF > 200;
+        assert!(s.bar.is_none() && !icon_is_there(&s));
+        assert_eq!(pixel(s.desktop, 390, 290), 0xC80000);
+
+        // App added, other wallpaper, taskbar switched on.
+        cfg.apps[0].choice = Choice { icon: true, window: WindowMode::Open };
+        cfg.wallpaper = image([0, 200, 0]);
+        cfg.taskbar = true;
+        let desktop = s.desktop;
+        s.update(&cfg, 48).unwrap();
+        assert_eq!((s.desktop, pixel(s.desktop, 390, 290)), (desktop, 0x00C800));
+        assert!(icon_is_there(&s));
+        let bar = s.bar.unwrap();
+        assert!(pixel(bar, 200, 24) != pixel(bar, 10, 24));
+
+        // App removed: its place in the taskbar is empty. Then without taskbar.
+        cfg.apps[0].choice = Choice::default();
+        s.update(&cfg, 48).unwrap();
+        assert!(s.bar == Some(bar) && pixel(bar, 200, 24) == pixel(bar, 10, 24) && !icon_is_there(&s));
+        cfg.taskbar = false;
+        s.update(&cfg, 48).unwrap();
+        assert!(s.bar.is_none() && !unsafe { IsWindow(Some(hwnd(bar))) }.as_bool());
+    }
 }

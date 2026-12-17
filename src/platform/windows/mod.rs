@@ -5,6 +5,7 @@ mod audio;
 mod capture;
 mod clock;
 mod filter;
+mod overlay;
 mod session;
 mod stage;
 mod thumbs;
@@ -20,6 +21,7 @@ use crate::model::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -34,6 +36,13 @@ pub(crate) fn hwnd(v: isize) -> HWND {
 
 pub(crate) fn main_window() -> HWND {
     hwnd(MAIN_WINDOW.load(Ordering::Relaxed))
+}
+
+/// Where topmost windows of a recording belong: behind the control window, its buttons must be reachable.
+pub(crate) fn behind_main() -> HWND {
+    let main = main_window();
+    let topmost = unsafe { GetWindowLongW(main, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 && !IsIconic(main).as_bool() };
+    if topmost { main } else { HWND_TOPMOST }
 }
 
 /// Runs before anything else: repairs the desktop if the last recording crashed.
@@ -53,6 +62,9 @@ pub fn attach(cc: &eframe::CreationContext<'_>) {
 pub fn exclude_from_capture(on: bool) {
     unsafe {
         let _ = SetWindowDisplayAffinity(main_window(), if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
+        // No animation when the window is hidden or shown during a recording.
+        let off = BOOL::from(on);
+        let _ = DwmSetWindowAttribute(main_window(), DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as *const _, 4);
     }
 }
 

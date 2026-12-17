@@ -112,10 +112,11 @@ pub struct Session {
     record: bool,
     paused_at: Option<Instant>,
     paused: Duration,
+    webcam: Webcam,
 }
 impl Session {
     pub fn start(cfg: SessionConfig, _ctx: eframe::egui::Context) -> Self {
-        Self { start: Instant::now(), stopped: false, record: cfg.output.is_some(), paused_at: None, paused: Duration::ZERO }
+        Self { start: Instant::now(), stopped: false, record: cfg.output.is_some(), paused_at: None, paused: Duration::ZERO, webcam: cfg.webcam }
     }
     pub fn stop(&mut self) {
         self.stopped = true;
@@ -125,6 +126,13 @@ impl Session {
             Some(t) => self.paused += t.elapsed(),
             None => self.paused_at = Some(Instant::now()),
         }
+    }
+    pub fn update(&mut self, _cfg: SessionConfig) {}
+    pub fn webcam(&self) -> Webcam {
+        self.webcam.clone()
+    }
+    pub fn set_webcam(&mut self, w: Webcam) {
+        self.webcam = w;
     }
     pub fn state(&self) -> SessionState {
         if self.stopped {
