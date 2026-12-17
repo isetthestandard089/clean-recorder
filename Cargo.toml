@@ -1,6 +1,6 @@
 [package]
 name = "clean-recorder"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
 description = "Clean screen recordings with a desktop of your choice"
 repository = "https://github.com/isetthestandard089/clean-recorder"
