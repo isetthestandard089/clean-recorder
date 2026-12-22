@@ -583,11 +583,14 @@ impl Widget for Round<'_> {
         } else {
             vec2(self.size + 12.0 + text.size().x, self.size)
         };
-        let (rect, r) = ui.allocate_exact_size(size, Sense::click());
-        r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), self.text));
+        let (rect, all) = ui.allocate_exact_size(size, Sense::hover());
         let half = self.size / 2.0;
         let center = if self.below { pos2(rect.center().x, rect.top() + half) } else { pos2(rect.left() + half, rect.center().y) };
-        body(ui, &r, Rect::from_center_size(center, Vec2::splat(self.size)), PILL, Height::Button);
+        let circle = Rect::from_center_size(center, Vec2::splat(self.size));
+        // A name on the right is only text, so that a click on it does not start a recording.
+        let r = ui.interact(if self.below { rect } else { circle }, all.id.with("button"), Sense::click());
+        r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), self.text));
+        body(ui, &r, circle, PILL, Height::Button);
         icon(ui.painter(), self.icon, center, self.size * 0.42, if self.red { c.accent } else { c.ink });
         let at = if self.below {
             pos2(rect.center().x - text.size().x / 2.0, rect.bottom() - text.size().y)
