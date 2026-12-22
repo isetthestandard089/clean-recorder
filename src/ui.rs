@@ -598,10 +598,24 @@ impl App {
         });
     }
 
-    fn pc_sound_switch(&mut self, ui: &mut Ui) {
+    fn pc_sound_picker(&mut self, ui: &mut Ui, width: f32) {
         ui.vertical(|ui| {
             heading(ui, "PC sound");
-            self.dirty |= switch(ui, &mut self.settings.system_audio, "Record PC sound");
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let s = &mut self.settings;
+                self.dirty |= switch(ui, &mut s.system_audio, "Record PC sound");
+                let r = egui::ComboBox::from_id_salt("pc-sound").width(width).truncate().selected_text(s.sound_from.label()).show_ui(ui, |ui| {
+                    for from in SoundFrom::ALL {
+                        // Choosing something also switches it on, as with the microphone.
+                        if ui.selectable_value(&mut s.sound_from, from, from.label()).clicked() {
+                            s.system_audio = true;
+                            self.dirty = true;
+                        }
+                    }
+                });
+                r.response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Which PC sound"));
+            });
         });
     }
 
@@ -755,6 +769,7 @@ impl App {
             background: scenery.background.clone(),
             layout,
             system_audio: s.system_audio,
+            sound_from: s.sound_from,
             webcam: s.webcam.clone(),
             label_dark: scenery.dark,
             label_shadow: matches!(s.wallpaper, Wallpaper::File(_)),
@@ -991,6 +1006,10 @@ impl App {
             self.microphone_picker(ui, width);
             ui.add_space(4.0);
             self.dirty |= switch_row(ui, &mut self.settings.system_audio, "PC sound");
+            if self.settings.system_audio {
+                self.dirty |= segmented(ui, &SoundFrom::ALL.map(|s| (s, s.label().to_string())), &mut self.settings.sound_from, 13.0);
+                ui.add_space(4.0);
+            }
         }
         self.wallpaper_picker(ui);
         ui.add_space(4.0);
@@ -1286,17 +1305,17 @@ impl App {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 24.0;
                     self.quality_picker(ui);
+                    self.webcam_picker(ui, 160.0);
                     self.webcam_size(ui);
                 });
             }
             ui.add_space(6.0);
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 24.0;
-                let width = if wide { 200.0 } else { 160.0 };
-                self.microphone_picker(ui, width);
-                self.pc_sound_switch(ui);
-                self.webcam_picker(ui, width);
+                self.microphone_picker(ui, 168.0);
+                self.pc_sound_picker(ui, 180.0);
                 if wide {
+                    self.webcam_picker(ui, 168.0);
                     self.webcam_size(ui);
                 }
             });

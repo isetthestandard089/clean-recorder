@@ -368,6 +368,7 @@ mod tests {
             cursor: false,
             audio: None,
             system_audio: false,
+            sound_from: SoundFrom::default(),
             webcam: Webcam::default(),
             layout: FrameLayout::new(size, size, Fit::Whole, 0.5),
             background: None,

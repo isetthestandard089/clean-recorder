@@ -1,18 +1,22 @@
 //! Audio capture from the microphone and of the sound the PC plays (WASAPI, 48 kHz stereo).
 
 use super::clock::Clock;
+use super::filter::Program;
 use crate::model::Device;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_NOT_FOUND};
+use windows::Win32::Foundation::{E_ACCESSDENIED, E_POINTER, ERROR_NOT_FOUND, ERROR_TIMEOUT};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
-use windows::core::HSTRING;
+use windows::Win32::System::Com::StructuredStorage::*;
+use windows::Win32::System::Variant::VT_BLOB;
+use windows::core::{HRESULT, HSTRING, Interface, Ref, implement};
 
 pub const RATE: u32 = 48_000;
 /// Bytes per frame: two channels of 16 bits each.
@@ -33,9 +37,15 @@ pub struct Packet {
     pub pcm: Vec<u8>,
 }
 
-struct ComMta;
+impl Packet {
+    pub fn end(&self) -> u64 {
+        self.start + (self.pcm.len() / BLOCK) as u64
+    }
+}
+
+pub struct ComMta;
 impl ComMta {
-    fn new() -> Self {
+    pub fn new() -> Self {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -85,6 +95,8 @@ pub enum Input {
     Microphone(Device),
     /// Everything the PC plays on its default output.
     System,
+    /// Only what this process and its child processes play.
+    App(Program),
 }
 
 impl Input {
@@ -92,6 +104,7 @@ impl Input {
         match self {
             Input::Microphone(d) => &d.name,
             Input::System => "PC sound",
+            Input::App(p) => &p.name,
         }
     }
 }
@@ -138,6 +151,12 @@ impl Recorder {
         }
     }
 
+    /// Without a device, for tests.
+    #[cfg(test)]
+    pub fn fake(packets: Receiver<Packet>) -> Self {
+        Self { packets, stop: Arc::default(), thread: None }
+    }
+
     pub fn finish(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
@@ -161,18 +180,25 @@ struct Connection {
 impl Connection {
     fn open(input: &Input) -> windows::core::Result<Self> {
         unsafe {
-            let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            let (dev, loopback) = match input {
-                Input::Microphone(d) => (en.GetDevice(&HSTRING::from(&d.id))?, 0),
-                Input::System => (en.GetDefaultAudioEndpoint(eRender, eConsole)?, AUDCLNT_STREAMFLAGS_LOOPBACK),
+            let devices = || CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL);
+            let (client, id, loopback) = match input {
+                Input::Microphone(d) => {
+                    let dev = devices()?.GetDevice(&HSTRING::from(&d.id))?;
+                    (dev.Activate(CLSCTX_ALL, None)?, d.id.clone(), 0)
+                }
+                Input::System => {
+                    let dev = devices()?.GetDefaultAudioEndpoint(eRender, eConsole)?;
+                    (dev.Activate(CLSCTX_ALL, None)?, id_of(&dev).unwrap_or_default(), AUDCLNT_STREAMFLAGS_LOOPBACK)
+                }
+                Input::App(p) => (process_client(p.pid)?, String::new(), AUDCLNT_STREAMFLAGS_LOOPBACK),
             };
-            let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+            let client: IAudioClient = client;
             // Windows converts the device's sample rate and channels for us.
             let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY | loopback;
             client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &FORMAT, None)?;
             let capture = client.GetService()?;
             client.Start()?;
-            Ok(Self { client, capture, id: id_of(&dev).unwrap_or_default() })
+            Ok(Self { client, capture, id })
         }
     }
 
@@ -205,6 +231,57 @@ impl Drop for Connection {
     fn drop(&mut self) {
         let _ = unsafe { self.client.Stop() };
     }
+}
+
+#[implement(IActivateAudioInterfaceCompletionHandler)]
+struct Activated(Sender<()>);
+impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
+    fn ActivateCompleted(&self, _: Ref<IActivateAudioInterfaceAsyncOperation>) -> windows::core::Result<()> {
+        let _ = self.0.send(());
+        Ok(())
+    }
+}
+
+/// Client for the sound of a process and its child processes (needs Windows build 20348 or later).
+fn process_client(pid: u32) -> windows::core::Result<IAudioClient> {
+    let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: pid,
+                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+            },
+        },
+    };
+    let blob = BLOB { cbSize: size_of_val(&params) as u32, pBlobData: &mut params as *mut _ as *mut u8 };
+    // Never dropped: Windows would try to free the parameters, which live on the stack.
+    let variant = ManuallyDrop::new(PROPVARIANT {
+        Anonymous: PROPVARIANT_0 {
+            Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+                vt: VT_BLOB,
+                Anonymous: PROPVARIANT_0_0_0 { blob },
+                ..Default::default()
+            }),
+        },
+    });
+    let (tx, done) = channel();
+    let handler: IActivateAudioInterfaceCompletionHandler = Activated(tx).into();
+    unsafe {
+        let path = VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK;
+        let operation = ActivateAudioInterfaceAsync(path, &IAudioClient::IID, Some(&*variant), &handler)?;
+        done.recv_timeout(Duration::from_secs(5)).map_err(|_| windows::core::Error::from(ERROR_TIMEOUT))?;
+        let (mut result, mut client) = (HRESULT(0), None);
+        operation.GetActivateResult(&mut result, &mut client)?;
+        result.ok()?;
+        client.ok_or_else(|| windows::core::Error::from(E_POINTER))?.cast()
+    }
+}
+
+/// Whether Windows can record the sound of single apps.
+pub fn can_separate_apps() -> bool {
+    let own = Program { pid: std::process::id(), created: None, name: String::new() };
+    let _com = ComMta::new();
+    Connection::open(&Input::App(own)).is_ok()
 }
 
 fn id_of(d: &IMMDevice) -> Option<String> {
@@ -268,31 +345,66 @@ impl Aligner {
     }
 }
 
+/// Keeps the sum of several sources within the range of the format. Turns loud parts down for a moment
+/// instead of cutting them off, which would crackle. Everything else stays exactly as it is.
+struct Limiter {
+    gain: f32,
+}
+
+impl Limiter {
+    const MAX: f32 = i16::MAX as f32;
+    /// Per frame: 2 ms from full volume to silence, 300 ms back.
+    const DOWN: f32 = 1.0 / (0.002 * RATE as f32);
+    const UP: f32 = 1.0 / (0.3 * RATE as f32);
+
+    /// `sum`: left and right in turn.
+    fn run(&mut self, sum: &[i32]) -> Vec<i16> {
+        let mut gains: Vec<f32> = sum
+            .chunks(2)
+            .map(|f| Self::MAX / f.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0).max(i16::MAX as u32) as f32)
+            .collect();
+        // Backwards: start turning down shortly before a loud part.
+        for i in (1..gains.len()).rev() {
+            gains[i - 1] = gains[i - 1].min(gains[i] + Self::DOWN);
+        }
+        let mut out = Vec::with_capacity(sum.len());
+        for (frame, limit) in sum.chunks(2).zip(gains) {
+            self.gain = limit.min(self.gain + Self::UP);
+            out.extend(frame.iter().map(|v| {
+                let v = if self.gain < 1.0 { (*v as f32 * self.gain) as i32 } else { *v };
+                v.clamp(-(i16::MAX as i32), i16::MAX as i32) as i16
+            }));
+        }
+        out
+    }
+}
+
 /// Adds up several sources to one track without gaps. Sources come and go while recording;
 /// without any source the track is silent.
 pub struct Mixer {
-    /// `None` while the source is off.
-    waiting: Vec<Option<VecDeque<i16>>>,
+    /// Sound of each source that has not been written yet.
+    waiting: BTreeMap<usize, VecDeque<i16>>,
+    limiter: Limiter,
     /// Length of the track so far, in frames.
     pub written: u64,
 }
 
 impl Mixer {
-    pub fn new(sources: usize) -> Self {
-        Self { waiting: vec![None; sources], written: 0 }
+    pub fn new() -> Self {
+        Self { waiting: BTreeMap::new(), limiter: Limiter { gain: 1.0 }, written: 0 }
     }
 
     /// From now on the track waits for sound from this source.
     pub fn start(&mut self, source: usize) {
-        self.waiting[source] = Some(VecDeque::new());
+        self.waiting.insert(source, VecDeque::new());
     }
 
     pub fn stop(&mut self, source: usize) {
-        self.waiting[source] = None;
+        self.waiting.remove(&source);
     }
 
     pub fn add(&mut self, source: usize, p: &Packet) {
-        let Some(w) = &mut self.waiting[source] else { return };
+        let Some(w) = self.waiting.get_mut(&source) else { return };
         // A source that joins later does not fit exactly: cut off what is too early, fill what is missing.
         let next = self.written + (w.len() * 2 / BLOCK) as u64;
         w.extend(std::iter::repeat_n(0, p.start.saturating_sub(next) as usize * BLOCK / 2));
@@ -303,20 +415,20 @@ impl Mixer {
     /// Everything that has arrived from all sources; with `rest` also what only some of them have.
     /// Without sources: silence up to `now`, the position in the video in frames.
     pub fn take(&mut self, rest: bool, now: u64) -> Option<Packet> {
-        let lengths = self.waiting.iter().flatten().map(|w| w.len());
+        let lengths = self.waiting.values().map(|w| w.len());
         let n = if rest { lengths.max() } else { lengths.min() };
         let n = n.unwrap_or(now.saturating_sub(self.written) as usize * BLOCK / 2);
         if n == 0 {
             return None;
         }
         let mut sum = vec![0i32; n];
-        for w in self.waiting.iter_mut().flatten() {
+        for w in self.waiting.values_mut() {
             let have = w.len().min(n);
             for (s, v) in sum.iter_mut().zip(w.drain(..have)) {
                 *s += v as i32;
             }
         }
-        let pcm = sum.iter().flat_map(|v| ((*v).clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes()).collect();
+        let pcm = self.limiter.run(&sum).iter().flat_map(|v| v.to_le_bytes()).collect();
         let start = self.written;
         self.written += (n * 2 / BLOCK) as u64;
         Some(Packet { start, pcm })
@@ -387,10 +499,16 @@ fn qpc_now() -> u64 {
 pub mod tests {
     use super::*;
 
-    /// Plays 1000 Hz at -54 dB on the default output until dropped.
+    /// Plays a tone, by default 1000 Hz at -54 dB, on the default output until dropped.
     pub struct Tone(Arc<AtomicBool>, Option<JoinHandle<()>>);
     impl Tone {
         pub fn play() -> Self {
+            Self::new(1000.0)
+        }
+        pub fn new(hz: f32) -> Self {
+            Self::with(hz, 65.0)
+        }
+        fn with(hz: f32, level: f32) -> Self {
             let stop = Arc::new(AtomicBool::new(false));
             let s = stop.clone();
             let thread = std::thread::spawn(move || unsafe {
@@ -408,7 +526,7 @@ pub mod tests {
                     if free > 0 {
                         let out = std::slice::from_raw_parts_mut(render.GetBuffer(free).unwrap() as *mut [i16; 2], free as usize);
                         for o in out {
-                            let v = (n as f32 / RATE as f32 * 1000.0 * std::f32::consts::TAU).sin() * 65.0;
+                            let v = (n as f32 / RATE as f32 * hz * std::f32::consts::TAU).sin() * level;
                             *o = [v as i16; 2];
                             n = (n + 1) % RATE;
                         }
@@ -425,6 +543,105 @@ pub mod tests {
         fn drop(&mut self) {
             self.0.store(true, Ordering::Relaxed);
             let _ = self.1.take().unwrap().join();
+        }
+    }
+
+    /// Not a test by itself: other tests start this program again to have an app that plays a tone.
+    #[test]
+    #[ignore]
+    fn helper_plays_a_tone() {
+        if let Ok(hz) = std::env::var("CLEAN_RECORDER_TONE") {
+            let _tone = Tone::new(hz.parse().unwrap());
+            // Path and tone of a program to start from here.
+            let child = std::env::var("CLEAN_RECORDER_CHILD").ok();
+            let _child = child.as_deref().and_then(|c| c.split_once('|')).map(|(exe, hz)| Player::run(exe.as_ref(), hz, None));
+            // Until the test ends, even if it fails.
+            let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0]);
+        }
+    }
+
+    /// Another program that plays a tone. Quits when dropped.
+    pub struct Player(std::process::Child);
+    impl Player {
+        /// `folder`: the filter recognizes apps by where they are.
+        pub fn start(folder: &str, hz: u32, child: Option<(&str, u32)>) -> Self {
+            let child = child.map(|(folder, hz)| format!("{}|{hz}", Self::copy(folder).display()));
+            Self::run(&Self::copy(folder), &hz.to_string(), child)
+        }
+        fn copy(folder: &str) -> std::path::PathBuf {
+            let exe = Self::exe(folder);
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+            exe
+        }
+        fn run(exe: &std::path::Path, hz: &str, child: Option<String>) -> Self {
+            use std::process::{Command, Stdio};
+            let mut c = Command::new(exe);
+            c.args(["--ignored", "--exact", "platform::windows::audio::tests::helper_plays_a_tone"]);
+            c.env("CLEAN_RECORDER_TONE", hz).env_remove("CLEAN_RECORDER_CHILD").envs(child.map(|c| ("CLEAN_RECORDER_CHILD", c)));
+            Self(c.stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap())
+        }
+        pub fn exe(folder: &str) -> std::path::PathBuf {
+            std::env::temp_dir().join("clean-recorder-test").join(folder).join("player.exe")
+        }
+    }
+    impl Drop for Player {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            let _ = self.0.wait();
+        }
+    }
+
+    /// How loud one frequency is (0 to 32767).
+    pub fn level(pcm: &[u8], hz: f32) -> f32 {
+        let (mut re, mut im) = (0.0f32, 0.0f32);
+        for (i, b) in pcm.chunks_exact(BLOCK).enumerate() {
+            let phase = (i as f32 * hz / RATE as f32).fract() * std::f32::consts::TAU;
+            let v = i16::from_le_bytes([b[0], b[1]]) as f32;
+            (re, im) = (re + v * phase.cos(), im + v * phase.sin());
+        }
+        re.hypot(im) * 2.0 / (pcm.len() / BLOCK).max(1) as f32
+    }
+
+    /// Sound per app must carry the same time as the sound of the whole PC, otherwise it drifts from the picture.
+    #[test]
+    #[ignore]
+    fn sound_per_app_is_in_sync() {
+        let _com = ComMta::new();
+        assert!(can_separate_apps());
+        let own = Program { pid: std::process::id(), created: None, name: String::new() };
+        // Keeps the output running; its start would take a moment.
+        let _idle = Tone::play();
+        let sources = [Connection::open(&Input::App(own)).unwrap(), Connection::open(&Input::System).unwrap()];
+        let begin = Instant::now();
+        let mut starts = [const { Vec::<Instant>::new() }; 2];
+        let mut last = [begin; 2];
+        let mut tone = None;
+        while begin.elapsed() < Duration::from_secs(5) {
+            // Three parts at a pitch that nothing else plays.
+            let on = begin.elapsed().as_millis() % 1500 > 1000;
+            if on != tone.is_some() {
+                tone = on.then(|| Tone::with(4000.0, 600.0));
+            }
+            for (i, c) in sources.iter().enumerate() {
+                while let Some((at, pcm)) = c.next().unwrap() {
+                    // In steps of 5 ms.
+                    for n in pcm.chunks(240 * BLOCK).enumerate().filter(|(_, b)| level(b, 4000.0) > 200.0).map(|(n, _)| n) {
+                        let t = at + Duration::from_millis(n as u64 * 5);
+                        if t.saturating_duration_since(last[i]) > Duration::from_millis(200) {
+                            starts[i].push(t);
+                        }
+                        last[i] = t;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert!(starts[0].len() == 3 && starts[1].len() == 3, "{} {}", starts[0].len(), starts[1].len());
+        for (app, system) in starts[0].iter().zip(&starts[1]) {
+            let late = app.saturating_duration_since(*system).max(system.saturating_duration_since(*app));
+            println!("Difference: {:.1} ms", late.as_secs_f64() * 1000.0);
+            assert!(late < Duration::from_millis(50), "{late:?}");
         }
     }
 
@@ -462,15 +679,15 @@ pub mod tests {
     }
 
     #[test]
-    fn sources_are_mixed_and_never_wrap() {
-        let mut m = Mixer::new(2);
+    fn sources_are_mixed() {
+        let mut m = Mixer::new();
         m.start(0);
         m.start(1);
-        m.add(0, &packet(&[100, -100, 30_000, -30_000, 7, 7]));
+        m.add(0, &packet(&[100, -100, 20_000, -20_000, 7, 7]));
         assert!(m.take(false, 99).is_none());
-        m.add(1, &packet(&[1, 1, 30_000, -30_000]));
+        m.add(1, &packet(&[1, 1, 12_000, -12_000]));
         let p = m.take(false, 99).unwrap();
-        assert_eq!((p.start, p.pcm), (0, packet(&[101, -99, i16::MAX, i16::MIN]).pcm));
+        assert_eq!((p.start, p.pcm), (0, packet(&[101, -99, 32_000, -32_000]).pcm));
         // At the end the longer source is kept.
         let p = m.take(true, 99).unwrap();
         assert_eq!((p.start, p.pcm), (2, packet(&[7, 7]).pcm));
@@ -478,9 +695,38 @@ pub mod tests {
     }
 
     #[test]
+    fn loud_sources_are_turned_down_together() {
+        // Three loud tones for 50 ms, then a quiet one, in packets of 10 ms.
+        let tone = |n: usize| (n as f32 * 1000.0 / RATE as f32 * std::f32::consts::TAU).sin();
+        let mut m = Mixer::new();
+        (0..3).for_each(|i| m.start(i));
+        let mut out = Vec::new();
+        for start in (0..48_000).step_by(480) {
+            for i in 0..3 {
+                let level = if start < 2400 { 30_000.0 } else { 1000.0 };
+                let pcm: Vec<i16> = (start..start + 480).flat_map(|n| [(tone(n) * level) as i16, (tone(n) * level / 2.0) as i16]).collect();
+                m.add(i, &Packet { start: start as u64, ..packet(&pcm) });
+            }
+            let p = m.take(false, 0).unwrap();
+            assert_eq!(p.start, start as u64);
+            out.extend(p.pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+        }
+        // Loud: only the peaks are at the limit. Cutting off would leave more than a third of the samples there.
+        let loud = &out[960..4800];
+        let at_limit = loud.iter().filter(|v| v.unsigned_abs() > 32_700).count();
+        assert!(loud.iter().max().unwrap() > &32_000 && at_limit < loud.len() / 20, "{at_limit}");
+        // Left and right keep their relation.
+        assert!(loud.chunks(2).all(|f| (f[0] as i32 - 2 * f[1] as i32).abs() <= 3));
+        // Afterwards exactly the plain sum again.
+        for n in 24_000..48_000 {
+            assert_eq!(out[n * 2] as i32, 3 * (tone(n) * 1000.0) as i16 as i32);
+        }
+    }
+
+    #[test]
     fn sources_join_and_leave_while_recording() {
         let at = |start, values: &[i16]| Packet { start, ..packet(values) };
-        let mut m = Mixer::new(2);
+        let mut m = Mixer::new();
         // Silence as long as nothing is switched on.
         let p = m.take(false, 3).unwrap();
         assert_eq!((p.start, p.pcm), (0, packet(&[0; 6]).pcm));

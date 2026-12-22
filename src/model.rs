@@ -160,6 +160,29 @@ pub struct Device {
     pub name: String,
 }
 
+/// Which PC sound is recorded.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum SoundFrom {
+    /// Everything Windows plays.
+    All,
+    /// Only apps set to "Open" or "On launch".
+    #[default]
+    Apps,
+}
+
+impl SoundFrom {
+    pub const ALL: [SoundFrom; 2] = [SoundFrom::All, SoundFrom::Apps];
+    pub fn label(self) -> &'static str {
+        match self {
+            SoundFrom::All => "All sound",
+            SoundFrom::Apps => "Only apps in the video",
+        }
+    }
+}
+
+/// Shown while recording if Windows is too old for `SoundFrom::Apps`.
+pub const ALL_SOUND_HINT: &str = "Windows cannot separate sound by app. All PC sound is recorded.";
+
 /// Target platform. Sets the size of the video; `Display` keeps the shape of the display.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum Format {
@@ -417,6 +440,8 @@ pub struct Template {
     #[serde(default)]
     pub system_audio: bool,
     #[serde(default)]
+    pub sound_from: SoundFrom,
+    #[serde(default)]
     pub webcam: Webcam,
     #[serde(default)]
     pub format: Format,
@@ -450,6 +475,7 @@ pub struct Settings {
     pub mic: bool,
     /// Sound the PC plays.
     pub system_audio: bool,
+    pub sound_from: SoundFrom,
     pub webcam: Webcam,
     pub format: Format,
     pub fit: Fit,
@@ -480,6 +506,7 @@ impl Default for Settings {
             audio: None,
             mic: on(),
             system_audio: false,
+            sound_from: SoundFrom::default(),
             webcam: Webcam::default(),
             format: Format::Display,
             fit: Fit::Whole,
@@ -510,6 +537,7 @@ impl Settings {
             audio: self.audio.clone(),
             mic: self.mic,
             system_audio: self.system_audio,
+            sound_from: self.sound_from,
             webcam: self.webcam.clone(),
             format: self.format,
             fit: self.fit,
@@ -529,6 +557,7 @@ impl Settings {
         self.audio = t.audio.clone();
         self.mic = t.mic;
         self.system_audio = t.system_audio;
+        self.sound_from = t.sound_from;
         self.webcam = t.webcam.clone();
         self.format = t.format;
         self.fit = t.fit;
@@ -621,6 +650,7 @@ pub struct SessionConfig {
     /// `None` = without microphone.
     pub audio: Option<Device>,
     pub system_audio: bool,
+    pub sound_from: SoundFrom,
     pub webcam: Webcam,
     pub layout: FrameLayout,
     /// Visible around the display if it does not fill the video.
@@ -721,6 +751,7 @@ mod tests {
             file_name: "Mine".into(),
             mic: false,
             system_audio: true,
+            sound_from: SoundFrom::All,
             format: Format::TikTok,
             fit: Fit::Fill,
             section: 0.3,
@@ -744,6 +775,7 @@ mod tests {
         s.apply_template(&t);
         assert_eq!(s.microphone().unwrap().name, "Mic");
         assert!(!s.system_audio && !s.webcam.on);
+        assert_eq!(s.sound_from, SoundFrom::Apps);
         assert_eq!(s.output_size(1920, 1080), (1920, 1080));
     }
 

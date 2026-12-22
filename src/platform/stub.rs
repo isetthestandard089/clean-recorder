@@ -113,10 +113,17 @@ pub struct Session {
     paused_at: Option<Instant>,
     paused: Duration,
     webcam: Webcam,
+    hint: Option<String>,
+}
+/// Behaves like a Windows without sound per app, so the hint can be viewed.
+fn sound_hint(cfg: &SessionConfig) -> Option<String> {
+    (cfg.system_audio && cfg.sound_from == SoundFrom::Apps).then(|| ALL_SOUND_HINT.into())
 }
 impl Session {
     pub fn start(cfg: SessionConfig, _ctx: eframe::egui::Context) -> Self {
-        Self { start: Instant::now(), stopped: false, record: cfg.output.is_some(), paused_at: None, paused: Duration::ZERO, webcam: cfg.webcam }
+        let record = cfg.output.is_some();
+        let hint = sound_hint(&cfg);
+        Self { start: Instant::now(), stopped: false, record, paused_at: None, paused: Duration::ZERO, webcam: cfg.webcam, hint }
     }
     pub fn stop(&mut self) {
         self.stopped = true;
@@ -127,7 +134,9 @@ impl Session {
             None => self.paused_at = Some(Instant::now()),
         }
     }
-    pub fn update(&mut self, _cfg: SessionConfig) {}
+    pub fn update(&mut self, cfg: SessionConfig) {
+        self.hint = sound_hint(&cfg);
+    }
     pub fn webcam(&self) -> Webcam {
         self.webcam.clone()
     }
@@ -141,7 +150,11 @@ impl Session {
         let pause = self.paused + self.paused_at.map_or(Duration::ZERO, |t| t.elapsed());
         match (self.start.elapsed() - pause).as_secs() {
             s @ 0..3 => SessionState::Countdown(3 - s as u32),
-            s => SessionState::Running { seconds: s - 3, paused: self.paused_at.is_some(), note: None },
+            s => SessionState::Running {
+                seconds: s - 3,
+                paused: self.paused_at.is_some(),
+                note: self.hint.clone().filter(|_| self.record),
+            },
         }
     }
 }

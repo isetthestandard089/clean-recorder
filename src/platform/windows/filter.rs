@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::PropertiesSystem::*;
@@ -25,6 +26,7 @@ pub enum Verdict {
 }
 
 struct Known {
+    name: String,
     /// Position in `WindowMode::ALL`; changes while recording.
     mode: AtomicU8,
     folder: bool,
@@ -57,6 +59,91 @@ struct Learned {
 struct Proc {
     path: String,
     aumid: String,
+    /// Start time; `None` if Windows does not tell.
+    created: Option<u64>,
+}
+
+/// A process that is heard in the video together with all its child processes.
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub pid: u32,
+    pub created: Option<u64>,
+    /// Name of the app it belongs to.
+    pub name: String,
+}
+
+impl PartialEq for Program {
+    fn eq(&self, other: &Self) -> bool {
+        (self.pid, self.created) == (other.pid, other.created)
+    }
+}
+
+/// Whose sound a process plays.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Owner {
+    App(usize),
+    /// Not known by itself: belongs to the app of its parent process.
+    Parent,
+    /// Must not be heard and passes nothing on to its child processes.
+    Nobody,
+}
+
+struct Running {
+    pid: u32,
+    parent: u32,
+    created: Option<u64>,
+    owner: Owner,
+}
+
+/// Windows records a process only together with its whole tree. Finds the largest trees in which every
+/// process may be heard. If an allowed app has started a hidden one, only the other branches are left.
+fn audible_trees(list: &[Running], allowed: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
+    let index: HashMap<u32, usize> = list.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
+    let parent = |i: usize| index.get(&list[i].parent).copied().filter(|&p| p != i);
+    // Process ids are reused: a parent that started later is a stranger.
+    let real_parent = |i: usize| {
+        parent(i).filter(|&p| !matches!((list[p].created, list[i].created), (Some(p), Some(c)) if p > c))
+    };
+    let app = |mut i: usize| {
+        for _ in 0..list.len() {
+            match list[i].owner {
+                Owner::App(a) => return Some(a).filter(|a| allowed(*a)),
+                Owner::Nobody => return None,
+                Owner::Parent => i = real_parent(i)?,
+            }
+        }
+        None
+    };
+    let apps: Vec<Option<usize>> = (0..list.len()).map(app).collect();
+    // Strangers count here as well, because Windows might take them for child processes.
+    let mut mixed = vec![false; list.len()];
+    for i in (0..list.len()).filter(|&i| apps[i].is_none()) {
+        let mut next = parent(i);
+        while let Some(p) = next.filter(|&p| !mixed[p]) {
+            mixed[p] = true;
+            next = parent(p);
+        }
+    }
+    let clean = |i: usize| apps[i].filter(|_| !mixed[i]);
+    (0..list.len()).filter(|&i| parent(i).and_then(clean).is_none()).filter_map(|i| Some((i, clean(i)?))).collect()
+}
+
+/// Process id and parent process id of everything that is running.
+fn running_processes() -> Vec<(u32, u32)> {
+    let mut out = Vec::with_capacity(400);
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+        let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snapshot, &mut e).is_ok();
+        while more {
+            if e.th32ProcessID != 0 {
+                out.push((e.th32ProcessID, e.th32ParentProcessID));
+            }
+            more = Process32NextW(snapshot, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    out
 }
 
 pub struct Filter {
@@ -153,6 +240,11 @@ fn query_process(pid: u32) -> Proc {
             {
                 out.aumid = String::from_utf16_lossy(&id[..n as usize - 1]).to_lowercase();
             }
+            let mut t = [FILETIME::default(); 4];
+            let [created, exit, kernel, user] = &mut t;
+            if GetProcessTimes(h, created, exit, kernel, user).is_ok() {
+                out.created = Some((created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64);
+            }
             let _ = CloseHandle(h);
         }
     }
@@ -208,6 +300,11 @@ fn is_app_window(w: HWND) -> bool {
     }
 }
 
+fn see_through(w: HWND) -> bool {
+    let ex = unsafe { GetWindowLongW(w, GWL_EXSTYLE) } as u32;
+    ex & WS_EX_TRANSPARENT.0 != 0 && ex & WS_EX_LAYERED.0 != 0
+}
+
 impl Filter {
     pub fn new(apps: &[AppEntry]) -> Self {
         let windows_dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()).to_lowercase();
@@ -220,6 +317,7 @@ impl Filter {
                 // Shared folders are no use for matching.
                 let generic = dir.starts_with(&windows_dir) || dir.matches('\\').count() < 2;
                 Known {
+                    name: a.name.clone(),
                     mode: AtomicU8::new(index(a.choice.window)),
                     folder: a.is_folder,
                     aumid: if a.on_desktop && a.id.contains('\\') { String::new() } else { a.id.to_lowercase() },
@@ -311,8 +409,7 @@ impl Filter {
         if SYSTEM_CLASSES.contains(&class.as_str()) || unsafe { IsIconic(w) }.as_bool() || frame_rect(w).is_none() {
             return Verdict::Show;
         }
-        let ex = unsafe { GetWindowLongW(w, GWL_EXSTYLE) } as u32;
-        if ex & WS_EX_TRANSPARENT.0 != 0 && ex & WS_EX_LAYERED.0 != 0 {
+        if see_through(w) {
             return Verdict::Show; // Invisible overlays of graphics drivers and the like.
         }
         let proc = self.process(pid);
@@ -349,6 +446,54 @@ impl Filter {
         }
     }
 
+    /// `windows`: app of each main window of this process, `None` for a window that is not allowed.
+    fn owner(&self, proc: &Proc, windows: &[Option<usize>]) -> Owner {
+        // Nearly every program is a child process of Explorer.
+        if proc.path == format!("{}\\explorer.exe", self.windows_dir) {
+            return Owner::Nobody;
+        }
+        if let Some(i) = self.identify("", "", proc) {
+            return Owner::App(i);
+        }
+        if SYSTEM_EXES.contains(&file_name(&proc.path)) {
+            return Owner::Parent;
+        }
+        let hidden = |w: &&Option<usize>| w.is_none_or(|i| self.apps[i].mode() == WindowMode::Off);
+        match windows.iter().find(hidden).or(windows.first()) {
+            Some(Some(i)) => Owner::App(*i),
+            Some(None) => Owner::Nobody,
+            None => Owner::Parent,
+        }
+    }
+
+    /// The processes to record so that only apps set to "Open" or "On launch" are heard.
+    pub fn audible(&self) -> Vec<Program> {
+        let running = running_processes();
+        {
+            // The id of a process that has ended can be used by another one right away.
+            let pids: HashSet<u32> = running.iter().map(|r| r.0).collect();
+            self.learned.lock().unwrap().processes.retain(|pid, _| pids.contains(pid));
+        }
+        let mut windows: HashMap<u32, Vec<Option<usize>>> = HashMap::new();
+        for w in app_windows().into_iter().filter(|w| !see_through(*w)) {
+            windows.entry(pid_of(w)).or_default().push(self.app_of(w));
+        }
+        let own = unsafe { GetCurrentProcessId() };
+        let list: Vec<Running> = running
+            .into_iter()
+            .map(|(pid, parent)| {
+                let proc = self.process(pid);
+                let windows = windows.get(&pid).map_or(&[][..], |w| w);
+                let owner = if pid == own { Owner::Nobody } else { self.owner(&proc, windows) };
+                Running { pid, parent, created: proc.created, owner }
+            })
+            .collect();
+        audible_trees(&list, |i| self.apps[i].mode() != WindowMode::Off)
+            .into_iter()
+            .map(|(i, app)| Program { pid: list[i].pid, created: list[i].created, name: self.apps[app].name.clone() })
+            .collect()
+    }
+
     /// Title of the first window on the display that must not be in the video.
     pub fn offender(&self, area: &RECT) -> Option<String> {
         visible_windows().into_iter().find_map(|w| {
@@ -383,7 +528,7 @@ mod tests {
         }
     }
     fn proc(path: &str) -> Proc {
-        Proc { path: path.to_lowercase(), aumid: String::new() }
+        Proc { path: path.to_lowercase(), ..Default::default() }
     }
 
     #[test]
@@ -431,5 +576,86 @@ mod tests {
     fn explorer_windows() {
         let f = Filter::new(&[app("Microsoft.Windows.Explorer", "", WindowMode::Open)]);
         assert_eq!(f.identify("CabinetWClass", "", &proc("C:\\Windows\\explorer.exe")), Some(0));
+    }
+
+    /// Process id, parent process id and owner; the start time follows the process id.
+    fn trees(list: &[(u32, u32, Owner)], allowed: &[usize]) -> Vec<(u32, usize)> {
+        let list: Vec<Running> =
+            list.iter().map(|&(pid, parent, owner)| Running { pid, parent, created: Some(pid as u64), owner }).collect();
+        audible_trees(&list, |a| allowed.contains(&a)).into_iter().map(|(i, a)| (list[i].pid, a)).collect()
+    }
+
+    use Owner::{App, Nobody, Parent};
+
+    #[test]
+    fn child_processes_are_heard_with_their_app() {
+        // Explorer, a browser with two tabs, a second app with a helper of a helper, a service.
+        let list = [
+            (10, 4, Nobody),
+            (20, 10, App(0)),
+            (21, 20, App(0)),
+            (22, 20, Parent),
+            (30, 10, App(1)),
+            (31, 30, Parent),
+            (32, 31, Parent),
+            (40, 10, Parent),
+        ];
+        assert_eq!(trees(&list, &[0, 1]), [(20, 0), (30, 1)]);
+        assert_eq!(trees(&list, &[1]), [(30, 1)]);
+        assert!(trees(&list, &[]).is_empty());
+    }
+
+    #[test]
+    fn hidden_child_processes_are_never_heard() {
+        // The allowed app 0 has started the hidden app 1; its other branches stay.
+        let list = [(20, 10, App(0)), (21, 20, Parent), (22, 21, Parent), (23, 20, Parent), (24, 23, App(1)), (25, 24, Parent)];
+        assert_eq!(trees(&list, &[0]), [(21, 0)]);
+        // Once it is allowed, one recording is enough for everything.
+        assert_eq!(trees(&list, &[0, 1]), [(20, 0)]);
+        // An allowed app that was started by a hidden one.
+        assert_eq!(trees(&list, &[1]), [(24, 1)]);
+        // A window that is not allowed silences its process.
+        assert_eq!(trees(&[(20, 10, App(0)), (21, 20, Nobody), (22, 21, Parent)], &[0]), []);
+    }
+
+    #[test]
+    fn reused_process_ids_are_no_relatives() {
+        // 20 started long before 30, which has the id of its former parent process.
+        assert_eq!(trees(&[(30, 1, App(0)), (20, 30, Parent)], &[0]), []);
+        assert_eq!(trees(&[(30, 1, App(0)), (40, 30, Parent)], &[0]), [(30, 0)]);
+        // Such ids can even form a circle.
+        assert_eq!(trees(&[(30, 20, Parent), (20, 30, App(0)), (40, 40, App(0))], &[0]), [(40, 0)]);
+    }
+
+    #[test]
+    fn owner_follows_the_window_filter() {
+        let mut apps = [
+            app("Browser", "C:\\Program Files\\Browser\\browser.exe", WindowMode::Launchable),
+            app("Microsoft.Windows.Explorer", "C:\\Windows\\explorer.exe", WindowMode::Open),
+            app("Store.App!App", "", WindowMode::Off),
+        ];
+        let f = Filter::new(&apps);
+        let windows = f.windows_dir.clone();
+        assert_eq!(f.owner(&proc("C:\\Program Files\\Browser\\browser.exe"), &[None]), App(0));
+        assert_eq!(f.owner(&proc(&format!("{windows}\\explorer.exe")), &[Some(1)]), Nobody);
+        // Unknown programs: their windows decide, otherwise their parent process.
+        let other = proc("C:\\Tools\\Other\\other.exe");
+        assert_eq!(f.owner(&other, &[]), Parent);
+        assert_eq!(f.owner(&other, &[Some(0)]), App(0));
+        assert_eq!(f.owner(&other, &[Some(0), Some(2)]), App(2));
+        assert_eq!(f.owner(&other, &[Some(0), None]), Nobody);
+        // Follows changes in the control window.
+        apps[2].choice.window = WindowMode::Open;
+        f.set_modes(&apps);
+        assert_eq!(f.owner(&other, &[Some(0), Some(2)]), App(0));
+    }
+
+    #[test]
+    fn running_processes_are_found() {
+        let own = std::process::id();
+        assert!(running_processes().iter().any(|p| p.0 == own));
+        assert!(query_process(own).created.is_some());
+        // Nothing is allowed, so nothing is heard.
+        assert!(Filter::new(&[]).audible().is_empty());
     }
 }

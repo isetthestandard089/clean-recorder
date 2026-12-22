@@ -5,14 +5,15 @@
 
 use super::audio::{self, Input, Mixer, Packet, Recorder};
 use super::clock::Clock;
-use super::filter::Filter;
+use super::filter::{Filter, Program};
 use super::webcam::{CameraFrame, LiveWebcam};
-use crate::model::{AUDIO_BITRATE, SessionConfig, Webcam};
+use crate::model::{ALL_SOUND_HINT, AUDIO_BITRATE, SessionConfig, SoundFrom, Webcam};
 use image::RgbaImage;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 use windows::Foundation::Metadata::ApiInformation;
 use windows::Graphics::Capture::*;
@@ -36,6 +37,8 @@ pub struct Progress {
     pub seconds: u64,
     pub paused: bool,
     pub note: Option<String>,
+    /// Less important than any note.
+    pub hint: Option<&'static str>,
 }
 
 type Res<T> = std::result::Result<T, String>;
@@ -565,79 +568,240 @@ enum Sounding {
     Failed(String),
 }
 
+/// Result of a check which processes may be heard.
+#[derive(Clone)]
+struct Check {
+    /// Position in the video when the check began, in frames. Sound up to here is confirmed.
+    until: u64,
+    /// `None`: Windows cannot separate sound by app.
+    programs: Option<Vec<Program>>,
+}
+
+/// Checks again and again in the background which processes may be heard. Ends when dropped.
+struct Watch {
+    latest: Arc<Mutex<Option<Check>>>,
+    _stop: Sender<()>,
+}
+
+impl Watch {
+    const PAUSE: Duration = Duration::from_millis(200);
+
+    fn start(filter: Arc<Filter>, clock: Arc<Clock>) -> Self {
+        let latest = Arc::new(Mutex::new(None));
+        let (stop, stopped) = channel();
+        let out = latest.clone();
+        std::thread::spawn(move || {
+            let _com = audio::ComMta::new();
+            let separate = audio::can_separate_apps();
+            loop {
+                // First the time, then the check: later sound is not confirmed yet.
+                let until = frames(&clock);
+                let programs = separate.then(|| filter.audible());
+                *out.lock().unwrap() = Some(Check { until, programs });
+                if !separate || stopped.recv_timeout(Self::PAUSE) != Err(RecvTimeoutError::Timeout) {
+                    return;
+                }
+            }
+        });
+        Self { latest, _stop: stop }
+    }
+}
+
+/// Current position in the video, in frames of the audio track.
+fn frames(clock: &Clock) -> u64 {
+    clock.position(Instant::now()).map_or(0, |p| (p * audio::RATE as f64) as u64)
+}
+
+/// One sound source of the recording.
+struct Track {
+    id: usize,
+    input: Input,
+    state: Sounding,
+    /// Sound of an app that no check has confirmed yet.
+    held: VecDeque<Packet>,
+}
+
 /// All sound sources, mixed to one track. Players and platforms use only the first track.
 struct Sound {
-    /// Microphone and PC sound.
-    sources: [(Option<Input>, Sounding); 2],
+    tracks: Vec<Track>,
+    next_id: usize,
     mixer: Mixer,
     clock: Arc<Clock>,
+    filter: Arc<Filter>,
+    microphone: Option<Input>,
+    /// Record everything the PC plays.
+    everything: bool,
+    /// Record only the apps in the video.
+    watch: Option<Watch>,
+    check: Option<Check>,
 }
 
 impl Sound {
-    fn inputs(cfg: &SessionConfig) -> [Option<Input>; 2] {
-        [cfg.audio.clone().map(Input::Microphone), cfg.system_audio.then_some(Input::System)]
-    }
-
     /// Before the recording: waits for the devices and reports errors.
-    fn open(cfg: &SessionConfig, clock: &Arc<Clock>) -> Res<Self> {
-        let mut s = Self { sources: [(None, Sounding::Off), (None, Sounding::Off)], mixer: Mixer::new(2), clock: clock.clone() };
-        for (i, input) in Self::inputs(cfg).into_iter().enumerate() {
-            if let Some(input) = input {
-                s.sources[i] = (Some(input.clone()), Sounding::On(Recorder::open(input, clock.clone())?));
-                s.mixer.start(i);
+    fn open(cfg: &SessionConfig, clock: &Arc<Clock>, filter: &Arc<Filter>) -> Res<Self> {
+        let mut s = Self {
+            tracks: Vec::new(),
+            next_id: 0,
+            mixer: Mixer::new(),
+            clock: clock.clone(),
+            filter: filter.clone(),
+            microphone: None,
+            everything: false,
+            watch: None,
+            check: None,
+        };
+        s.change(cfg);
+        let begin = Instant::now();
+        loop {
+            s.follow();
+            s.poll();
+            let app = |t: &Track| matches!(t.input, Input::App(_));
+            // A single app is no reason to give up or to wait for long.
+            if let Some(e) = s.tracks.iter().filter(|t| !app(t)).find_map(|t| t.error()) {
+                return Err(e);
             }
+            let late = begin.elapsed() > Duration::from_secs(5);
+            let opening = s.tracks.iter().any(|t| matches!(t.state, Sounding::Opening(_)) && !(app(t) && late));
+            if !opening && (s.watch.is_none() || s.check.is_some() || late) {
+                return Ok(s);
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
-        Ok(s)
     }
 
-    /// While recording: switches sources on and off.
+    /// Takes over the settings, also while recording.
     fn change(&mut self, cfg: &SessionConfig) {
-        for (i, input) in Self::inputs(cfg).into_iter().enumerate() {
-            if self.sources[i].0 == input {
+        self.microphone = cfg.audio.clone().map(Input::Microphone);
+        self.everything = cfg.system_audio && cfg.sound_from == SoundFrom::All;
+        let by_app = cfg.system_audio && cfg.sound_from == SoundFrom::Apps;
+        if by_app != self.watch.is_some() {
+            self.watch = by_app.then(|| Watch::start(self.filter.clone(), self.clock.clone()));
+            self.check = None;
+        }
+        self.update_tracks(true);
+    }
+
+    /// Takes over the latest check: apps that were started or closed.
+    fn follow(&mut self) {
+        if let Some(w) = &self.watch {
+            let latest = w.latest.lock().unwrap().clone();
+            self.check = latest;
+        }
+        self.update_tracks(true);
+    }
+
+    fn wanted(&self) -> Vec<Input> {
+        let mut out: Vec<Input> = self.microphone.iter().cloned().collect();
+        match &self.check {
+            Some(Check { programs: Some(list), .. }) => out.extend(list.iter().cloned().map(Input::App)),
+            Some(Check { programs: None, .. }) => out.push(Input::System),
+            None if self.everything => out.push(Input::System),
+            None => {}
+        }
+        out
+    }
+
+    /// Opens and closes sources until they match the settings.
+    fn update_tracks(&mut self, open: bool) {
+        let wanted = self.wanted();
+        let mixer = &mut self.mixer;
+        for t in self.tracks.extract_if(.., |t| !wanted.contains(&t.input)) {
+            mixer.stop(t.id);
+            // Closing takes a moment; the picture must not wait for it.
+            std::thread::spawn(move || drop(t));
+        }
+        for input in wanted.into_iter().filter(|_| open) {
+            if self.tracks.iter().any(|t| t.input == input) {
                 continue;
             }
-            self.mixer.stop(i);
-            let state = input.clone().map_or(Sounding::Off, |input| {
-                let (tx, rx) = channel();
-                let clock = self.clock.clone();
-                std::thread::spawn(move || tx.send(Recorder::open(input, clock)));
-                Sounding::Opening(rx)
+            let (tx, rx) = channel();
+            let (clock, i) = (self.clock.clone(), input.clone());
+            std::thread::spawn(move || {
+                let mut result = Recorder::open(i.clone(), clock.clone());
+                // An app that is just starting or closing may need another try.
+                for _ in 0..2 {
+                    if result.is_ok() || !matches!(i, Input::App(_)) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(400));
+                    result = Recorder::open(i.clone(), clock.clone());
+                }
+                tx.send(result)
             });
-            self.sources[i] = (input, state);
+            self.tracks.push(Track { id: self.next_id, input, state: Sounding::Opening(rx), held: VecDeque::new() });
+            self.next_id += 1;
+        }
+    }
+
+    /// Fetches devices that are ready by now.
+    fn poll(&mut self) {
+        for t in &mut self.tracks {
+            if let Sounding::Opening(rx) = &t.state {
+                match rx.try_recv() {
+                    Ok(Ok(r)) => {
+                        self.mixer.start(t.id);
+                        t.state = Sounding::On(r);
+                    }
+                    Ok(Err(e)) => t.state = Sounding::Failed(e),
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => t.state = Sounding::Failed("Cannot open the audio device.".into()),
+                }
+            }
         }
     }
 
     fn error(&self) -> Option<String> {
-        self.sources.iter().find_map(|s| if let Sounding::Failed(e) = &s.1 { Some(e.clone()) } else { None })
+        self.tracks.iter().find_map(Track::error)
+    }
+
+    fn hint(&self) -> Option<&'static str> {
+        matches!(self.check, Some(Check { programs: None, .. })).then_some(ALL_SOUND_HINT)
+    }
+
+    /// The next part of the mixed track; with `rest` everything that is left.
+    fn next(&mut self, rest: bool) -> Option<Packet> {
+        if !rest {
+            self.follow();
+            self.poll();
+        }
+        let confirmed = self.check.as_ref().map_or(0, |c| c.until);
+        for t in &mut self.tracks {
+            let Sounding::On(r) = &t.state else { continue };
+            t.held.extend(r.packets.try_iter());
+            let until = if matches!(t.input, Input::App(_)) { confirmed } else { u64::MAX };
+            while let Some(p) = t.held.pop_front_if(|p| p.end() <= until) {
+                self.mixer.add(t.id, &p);
+            }
+        }
+        self.mixer.take(rest, frames(&self.clock))
     }
 
     fn write(&mut self, writer: &Writer, rest: bool) -> Res<()> {
-        for (i, (_, state)) in self.sources.iter_mut().enumerate() {
-            if let Sounding::Opening(rx) = state {
-                match rx.try_recv() {
-                    Ok(Ok(r)) => {
-                        self.mixer.start(i);
-                        *state = Sounding::On(r);
-                    }
-                    Ok(Err(e)) => *state = Sounding::Failed(e),
-                    Err(TryRecvError::Empty) => {}
-                    Err(TryRecvError::Disconnected) => *state = Sounding::Failed("Cannot open the audio device.".into()),
-                }
-            }
-            if let Sounding::On(r) = state {
-                r.packets.try_iter().for_each(|p| self.mixer.add(i, &p));
-            }
-        }
-        let now = self.clock.position(Instant::now()).map_or(0, |p| (p * audio::RATE as f64) as u64);
-        self.mixer.take(rest, now).map_or(Ok(()), |p| writer.write_audio(&p))
+        self.next(rest).map_or(Ok(()), |p| writer.write_audio(&p))
     }
 
     fn finish(&mut self) {
-        for (_, state) in &mut self.sources {
-            match state {
+        for t in &mut self.tracks {
+            match &mut t.state {
                 Sounding::On(r) => r.finish(),
-                _ => *state = Sounding::Off,
+                state => *state = Sounding::Off,
             }
+        }
+        // One last check confirms the end of the recording.
+        self.watch = None;
+        if let Some(Check { until, programs: Some(list) }) = &mut self.check {
+            (*until, *list) = (u64::MAX, self.filter.audible());
+            self.update_tracks(false);
+        }
+    }
+}
+
+impl Track {
+    fn error(&self) -> Option<String> {
+        match (&self.state, &self.input) {
+            (Sounding::Failed(_), Input::App(p)) => Some(format!("Cannot record the sound of {}", p.name)),
+            (Sounding::Failed(e), _) => Some(e.clone()),
+            _ => None,
         }
     }
 }
@@ -645,7 +809,7 @@ impl Sound {
 pub fn record(
     cfg: &SessionConfig,
     path: &Path,
-    filter: &Filter,
+    filter: &Arc<Filter>,
     webcam: &LiveWebcam,
     control: &Control,
     progress: &Mutex<Progress>,
@@ -667,7 +831,7 @@ pub fn record(
         None => Converter::new(&gpu, &clean, source.size, cfg.layout.src, cfg.out_size, cfg.fps, Colors::Video)?,
     };
     let clock = Arc::new(Clock::default());
-    let mut sound = Sound::open(&cfg, &clock)?;
+    let mut sound = Sound::open(&cfg, &clock, filter)?;
     let writer = match Writer::new(&gpu, path, &cfg, true) {
         Ok(w) => w,
         // Some graphics cards reject the size or format; the processor does the work then.
@@ -779,7 +943,7 @@ pub fn record(
             break;
         }
         let position = clock.position(Instant::now()).unwrap_or(0.0);
-        *progress.lock().unwrap() = Progress { seconds: position as u64, paused, note: note.or_else(|| sound.error()) };
+        *progress.lock().unwrap() = Progress { seconds: position as u64, paused, note: note.or_else(|| sound.error()), hint: sound.hint() };
         if paused {
             std::thread::sleep(Duration::from_millis(10));
             continue;
@@ -815,6 +979,7 @@ pub fn record(
 /// These tests need a graphics card and an audio output: `cargo test -- --ignored`
 #[cfg(test)]
 mod tests {
+    use super::audio::tests::Player;
     use super::*;
     use crate::model::*;
 
@@ -831,6 +996,7 @@ mod tests {
             cursor: false,
             audio: None,
             system_audio: true,
+            sound_from: SoundFrom::All,
             webcam: Webcam::default(),
             layout: FrameLayout::new(display, out_size, fit, 0.0),
             background: Some(Arc::new(image::RgbaImage::from_pixel(out_size.0, out_size.1, image::Rgba([0, 0, 200, 255])))),
@@ -942,7 +1108,7 @@ mod tests {
         let path = dir.join("Sound.mp4");
         let writer = Writer::new(&gpu, &path, &cfg, true).or_else(|_| Writer::new(&gpu, &path, &cfg, false)).unwrap();
         let clock = Arc::new(Clock::default());
-        let mut sound = Sound::open(&cfg, &clock).unwrap();
+        let mut sound = Sound::open(&cfg, &clock, &Arc::new(Filter::new(&[]))).unwrap();
         let _tone = audio::tests::Tone::play();
         let mut seen = Vec::new();
         for n in 0..240u64 {
@@ -955,7 +1121,7 @@ mod tests {
             writer.write_frame(&conv, n, 60).unwrap();
             sound.write(&writer, false).unwrap();
             assert_eq!(sound.error(), None);
-            seen.push(matches!(sound.sources[1].1, Sounding::On(_)));
+            seen.push(sound.tracks.iter().any(|t| matches!(t.state, Sounding::On(_))));
             let due = clock.due((n + 1) as f64 / 60.0).unwrap();
             std::thread::sleep(due.saturating_duration_since(Instant::now()));
         }
@@ -968,6 +1134,126 @@ mod tests {
         let end = clock.position(Instant::now()).unwrap();
         let written = sound.mixer.written as f64 / audio::RATE as f64;
         assert!((end - written).abs() < 0.05, "{end} {written}");
+    }
+
+    fn player(folder: &str, window: WindowMode) -> AppEntry {
+        let target = Some(Player::exe(folder).display().to_string());
+        AppEntry { id: folder.into(), name: folder.into(), target, choice: Choice { icon: false, window }, ..Default::default() }
+    }
+
+    /// Two other programs play different tones; only the allowed one is heard, also after changes.
+    #[test]
+    #[ignore]
+    fn only_allowed_apps_are_heard() {
+        let _rt = Runtime::new().unwrap();
+        let mut cfg = config(Format::Square, Fit::Whole);
+        cfg.sound_from = SoundFrom::Apps;
+        cfg.apps = vec![player("first", WindowMode::Open), player("second", WindowMode::Off)];
+        let _first = Player::start("first", 700, None);
+        let filter = Arc::new(Filter::new(&cfg.apps));
+        let clock = Arc::new(Clock::default());
+        let mut sound = Sound::open(&cfg, &clock, &filter).unwrap();
+        clock.run(Instant::now());
+        let mut pcm = Vec::new();
+        let mut second = None;
+        while clock.position(Instant::now()).unwrap() < 8.0 {
+            let at = clock.position(Instant::now()).unwrap();
+            // Starts while recording, is allowed for a while, then hidden again.
+            if at > 1.0 && second.is_none() {
+                second = Some(Player::start("second", 1300, None));
+            }
+            let window = if (4.0..6.0).contains(&at) { WindowMode::Launchable } else { WindowMode::Off };
+            if cfg.apps[1].choice.window != window {
+                cfg.apps[1].choice.window = window;
+                filter.set_modes(&cfg.apps);
+                sound.change(&cfg);
+            }
+            if let Some(p) = sound.next(false) {
+                assert_eq!(p.start as usize, pcm.len() / audio::BLOCK);
+                pcm.extend(p.pcm);
+            }
+            assert_eq!((sound.error(), sound.hint()), (None, None));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        clock.pause(Instant::now());
+        sound.finish();
+        pcm.extend(sound.next(true).into_iter().flat_map(|p| p.pcm));
+        let end = clock.position(Instant::now()).unwrap();
+        assert!((end - (pcm.len() / audio::BLOCK) as f64 / audio::RATE as f64).abs() < 0.05);
+        let level = |from: f64, to: f64, hz: f32| {
+            let byte = |s: f64| (s * audio::RATE as f64) as usize * audio::BLOCK;
+            audio::tests::level(&pcm[byte(from)..byte(to).min(pcm.len())], hz)
+        };
+        let list: Vec<_> = (0..16).map(|i| i as f64 / 2.0).map(|s| (s, level(s, s + 0.5, 700.0), level(s, s + 0.5, 1300.0))).collect();
+        println!("{list:.1?}");
+        // A tone has level 65.
+        assert!(level(0.5, 8.0, 700.0) > 50.0);
+        assert!(level(1.0, 4.0, 1300.0) < 1.0, "hidden app is heard");
+        assert!(level(5.0, 6.0, 1300.0) > 50.0, "added app is not heard");
+        assert!(level(6.3, 8.0, 1300.0) < 1.0, "removed app is heard");
+    }
+
+    /// An allowed app starts another program. It is heard as well, unless it belongs to a hidden app.
+    #[test]
+    #[ignore]
+    fn child_processes_are_heard_unless_hidden() {
+        let _rt = Runtime::new().unwrap();
+        let mut cfg = config(Format::Square, Fit::Whole);
+        cfg.sound_from = SoundFrom::Apps;
+        cfg.apps = vec![player("parent", WindowMode::Open), player("child", WindowMode::Off)];
+        let _both = Player::start("parent", 850, Some(("child", 1550)));
+        std::thread::sleep(Duration::from_millis(1000));
+        // The hidden app is listed only in the second round.
+        let levels = [1, 2].map(|known| {
+            let clock = Arc::new(Clock::default());
+            let filter = Arc::new(Filter::new(&cfg.apps[..known]));
+            let begin = Instant::now();
+            println!("{} trees, checked in {:?}", filter.audible().len(), begin.elapsed());
+            let mut sound = Sound::open(&cfg, &clock, &filter).unwrap();
+            clock.run(Instant::now());
+            let mut pcm = Vec::new();
+            while clock.position(Instant::now()).unwrap() < 1.5 {
+                pcm.extend(sound.next(false).into_iter().flat_map(|p| p.pcm));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            clock.pause(Instant::now());
+            sound.finish();
+            pcm.extend(sound.next(true).into_iter().flat_map(|p| p.pcm));
+            [850.0, 1550.0].map(|hz| audio::tests::level(&pcm, hz))
+        });
+        println!("{levels:.1?}");
+        assert!(levels[0].iter().all(|l| *l > 50.0));
+        // Windows cannot leave out a child process, so both are silent.
+        assert!(levels[1].iter().all(|l| *l < 1.0));
+    }
+
+    /// Sound that arrived after the last check waits for the next one.
+    #[test]
+    fn unconfirmed_sound_is_held_back() {
+        let program = |pid| Program { pid, created: Some(1), name: "App".into() };
+        let clock = Arc::new(Clock::default());
+        let mut cfg = config(Format::Square, Fit::Whole);
+        cfg.system_audio = false;
+        let mut s = Sound::open(&cfg, &clock, &Arc::new(Filter::new(&[]))).unwrap();
+        let (tx, packets) = channel();
+        s.tracks.push(Track { id: 7, input: Input::App(program(5)), state: Sounding::On(Recorder::fake(packets)), held: VecDeque::new() });
+        s.mixer.start(7);
+        let packet = |start| Packet { start, pcm: vec![1; 100 * audio::BLOCK] };
+        let check = |until, pids: &[u32]| Some(Check { until, programs: Some(pids.iter().map(|p| program(*p)).collect()) });
+        tx.send(packet(0)).unwrap();
+        tx.send(packet(100)).unwrap();
+        // The check began before the end of the second packet.
+        s.check = check(150, &[5]);
+        let p = s.next(false).unwrap();
+        assert_eq!((p.start, p.end()), (0, 100));
+        assert!(s.next(false).is_none());
+        // The next check no longer allows the process: the rest is never heard.
+        s.check = check(400, &[]);
+        assert!(s.next(false).is_none() && s.tracks.is_empty());
+        // Windows cannot separate sound by app: everything is recorded, with a hint.
+        assert_eq!(s.hint(), None);
+        s.check = Some(Check { until: 0, programs: None });
+        assert!(s.wanted() == [Input::System] && s.hint().is_some());
     }
 
     /// Writes one video per shape with a pause in the middle, to check with a player:
@@ -992,7 +1278,7 @@ mod tests {
             });
             let writer = writer.unwrap();
             let clock = Arc::new(Clock::default());
-            let mut sound = Sound::open(&cfg, &clock).unwrap();
+            let mut sound = Sound::open(&cfg, &clock, &Arc::new(Filter::new(&[]))).unwrap();
             let _tone = audio::tests::Tone::play();
             let mut written = 0;
             for n in 0..120u64 {

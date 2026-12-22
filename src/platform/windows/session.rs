@@ -599,7 +599,11 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
         set_state(
             shared,
             ctx,
-            SessionState::Running { seconds: p.seconds, paused: p.paused, note: p.note.or(note.as_ref().map(|n| n.0.clone())) },
+            SessionState::Running {
+                seconds: p.seconds,
+                paused: p.paused,
+                note: p.note.or(note.as_ref().map(|n| n.0.clone())).or(p.hint.map(Into::into)),
+            },
         );
     };
     result

@@ -10,6 +10,7 @@
 
 - Records a clean desktop: no private icons, no unexpected windows
 - Microphone, PC sound and webcam, each with its own switch
+- PC sound only from the apps in the video, so a chat in the background stays silent
 - Ready-made formats for TikTok, Instagram, YouTube and other platforms
 - Control window while recording: duration, pause, stop, add and remove apps, change settings
 - Move, resize, hide and show the webcam while recording
@@ -67,6 +68,9 @@ Choose the platform under **Format**, and the video gets the right size:
 ## Sound and webcam
 
 - **Microphone** and **PC sound** have their own switches. Both end up in one audio track, which is silent if both are off. Use headphones, otherwise the microphone picks up the PC sound again.
+- For PC sound, choose what is recorded:
+  - **Only apps in the video**: apps set to **Open** or **On launch**, even while their window is closed. Apps set to **Hidden**, File Explorer and the sounds of Windows itself stay silent. Apps you add or remove while recording are heard or silent from then on.
+  - **All sound**: everything Windows plays.
 - **Webcam** adds your camera to the video. Drag it in the preview to move it, drag its round handle to resize it.
 
 While recording, you see the webcam on your screen and can change it at any time; the video follows immediately:
@@ -77,6 +81,12 @@ While recording, you see the webcam on your screen and can change it at any time
 The webcam stays where you put it for the next recording. If the video has a background around the display, the edges of your screen stand for the edges of the video.
 
 Templates remember all of this.
+
+Good to know about **Only apps in the video**:
+
+- Web apps installed from a browser play their sound through the browser, so the setting of the browser counts.
+- If an app in the video starts a hidden app, for example a launcher and its game, the first one may be silent until the hidden app is closed.
+- It needs Windows build 20348 or later, which includes every Windows 11. Otherwise all PC sound is recorded and the control window tells you so.
 
 ## File size
 
@@ -90,7 +100,6 @@ Below the preview you see roughly how large the video gets per minute. The estim
 
 ## Known limits
 
-- PC sound includes everything Windows plays, also from apps that are not in the video.
 - If the webcam covers an open window in the preview, that window is shown as a placeholder.
 - Windows notifications are not hidden. Turn on Do not disturb first.
 - Programs running as administrator cannot be minimized. The video then freezes and the control window shows a message.
@@ -130,7 +139,7 @@ The program is then in `target\release\clean-recorder.exe`.
 | `src/model.rs` | Settings, templates, app name (`APP_NAME`) |
 | `src/wallpaper.rs` | Wallpapers |
 | `src/platform/windows/apps.rs` | Reads and starts installed apps |
-| `src/platform/windows/filter.rs` | Decides which windows are visible |
+| `src/platform/windows/filter.rs` | Decides which windows are visible and which apps are heard |
 | `src/platform/windows/stage.rs` | The clean desktop |
 | `src/platform/windows/session.rs` | Course of a recording |
 | `src/platform/windows/capture.rs` | Captures the display, writes the MP4 |
