@@ -68,6 +68,13 @@ pub fn exclude_from_capture(on: bool) {
     }
 }
 
+/// Whether "Animation effects" is on in the Windows settings.
+pub fn animations() -> bool {
+    let mut on = BOOL(1);
+    let r = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+    r.is_err() || on.as_bool()
+}
+
 pub fn show_file(path: &std::path::Path) {
     let args = HSTRING::from(format!("/select,\"{}\"", path.display()));
     unsafe {

@@ -2,28 +2,27 @@
 
 use crate::model::*;
 use crate::platform::{self, AppEvent, Camera, Session, Thumbnails};
+use crate::theme::{self, Height, Icon, bold, caption, heading, heavy, line, muted, palette, pill, regular, round, segmented, switch, video};
 use crate::wallpaper;
 use eframe::egui::{
-    self, Align, Align2, Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame,
-    Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
-    ViewportCommand, pos2, vec2,
+    self, Align, Align2, Color32, ColorImage, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, StrokeKind, TextureHandle,
+    TextureOptions, Ui, UiBuilder, Vec2, ViewportCommand, pos2, vec2,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-const GROUND: Color32 = Color32::from_rgb(0xF1, 0xF3, 0xF5);
-const INK: Color32 = Color32::from_rgb(0x16, 0x20, 0x2B);
-const MUTED: Color32 = Color32::from_rgb(0x55, 0x61, 0x6E);
-const LINE: Color32 = Color32::from_rgb(0xDC, 0xE1, 0xE6);
-const TRACK: Color32 = Color32::from_rgb(0xE2, 0xE7, 0xEB);
-const RED: Color32 = Color32::from_rgb(0xC4, 0x2F, 0x1D);
-
 const ROW: f32 = 46.0;
 /// Size of the control window while recording, and the smallest size of the main window.
 const CONTROL: Vec2 = vec2(440.0, 640.0);
 const MAIN: Vec2 = vec2(1060.0, 700.0);
+/// Height of the header, width of the right card, room between the cards and at the edge of the window.
+const HEADER: f32 = 66.0;
+const SIDE: f32 = 380.0;
+const GAP: f32 = 16.0;
+/// How long the check mark is shown after saving.
+const SAVED: f32 = 1.6;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -122,161 +121,17 @@ pub struct App {
     control_at: Option<(usize, egui::Pos2)>,
     msg: Message,
     dirty: bool,
-}
-
-fn line(width: f32, color: Color32) -> Stroke {
-    Stroke::new(width, color)
-}
-
-fn bold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("bold".into()))
-}
-
-fn setup_style(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
-    let base = fonts.families[&FontFamily::Proportional].clone();
-    let mut load = |key: &str, paths: &[&str]| -> bool {
-        for p in paths {
-            if let Ok(bytes) = std::fs::read(p) {
-                fonts.font_data.insert(key.into(), Arc::new(FontData::from_owned(bytes)));
-                return true;
-            }
-        }
-        false
-    };
-    let win = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-    let reg = load("ui", &[&format!("{win}\\Fonts\\segoeui.ttf"), "/usr/share/fonts/truetype/open-sans/OpenSans-Regular.ttf"]);
-    let semi = load("ui-bold", &[&format!("{win}\\Fonts\\seguisb.ttf"), "/usr/share/fonts/truetype/open-sans/OpenSans-Semibold.ttf"]);
-    let mut normal = base.clone();
-    if reg {
-        normal.insert(0, "ui".into());
-    }
-    let mut strong = normal.clone();
-    if semi {
-        strong.insert(0, "ui-bold".into());
-    }
-    fonts.families.insert(FontFamily::Proportional, normal);
-    fonts.families.insert(FontFamily::Name("bold".into()), strong);
-    ctx.set_fonts(fonts);
-
-    ctx.set_theme(egui::Theme::Light);
-    ctx.all_styles_mut(|s| {
-        use egui::TextStyle::*;
-        s.text_styles = [
-            (Small, FontId::proportional(12.5)),
-            (Body, FontId::proportional(14.5)),
-            (Button, FontId::proportional(14.5)),
-            (Heading, bold(19.0)),
-            (Monospace, FontId::monospace(13.0)),
-        ]
-        .into();
-        s.spacing.item_spacing = vec2(8.0, 8.0);
-        s.spacing.button_padding = vec2(12.0, 7.0);
-        s.spacing.interact_size.y = 34.0;
-        s.spacing.icon_width = 19.0;
-        s.spacing.icon_width_inner = 11.0;
-        let v = &mut s.visuals;
-        v.override_text_color = Some(INK);
-        v.panel_fill = GROUND;
-        v.window_fill = Color32::WHITE;
-        v.extreme_bg_color = Color32::WHITE;
-        v.selection.bg_fill = Color32::from_rgb(0xCF, 0xDD, 0xF3);
-        v.selection.stroke = line(1.5, INK);
-        let r = CornerRadius::same(8);
-        for (w, fill, border) in [
-            (&mut v.widgets.inactive, Color32::WHITE, Color32::from_rgb(0xB4, 0xBE, 0xC8)),
-            (&mut v.widgets.hovered, Color32::from_rgb(0xF4, 0xF6, 0xF8), Color32::from_rgb(0x7E, 0x8A, 0x96)),
-            (&mut v.widgets.active, TRACK, INK),
-            (&mut v.widgets.open, Color32::WHITE, INK),
-        ] {
-            w.corner_radius = r;
-            w.bg_fill = fill;
-            w.weak_bg_fill = fill;
-            w.bg_stroke = line(1.0, border);
-            w.fg_stroke = line(1.8, INK);
-            w.expansion = 0.0;
-        }
-        v.widgets.noninteractive.bg_stroke = line(1.0, LINE);
-    });
+    /// Height of the card with the video settings; it depends on the width of the window.
+    video_height: f32,
+    /// Countdown as last seen, to move the ring evenly between two seconds.
+    countdown: Option<(u32, Instant)>,
+    /// A video was just saved, the check mark is shown.
+    saved: Option<Instant>,
 }
 
 fn texture(ctx: &egui::Context, name: &str, img: &image::RgbaImage) -> TextureHandle {
     let size = [img.width() as usize, img.height() as usize];
     ctx.load_texture(name, ColorImage::from_rgba_unmultiplied(size, img.as_raw()), TextureOptions::LINEAR)
-}
-
-fn heading(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).font(bold(15.5)));
-}
-
-/// On/off switch.
-fn switch(ui: &mut Ui, on: &mut bool, name: &str) -> bool {
-    let (rect, mut resp) = ui.allocate_exact_size(vec2(44.0, 32.0), Sense::click());
-    if resp.clicked() {
-        *on = !*on;
-        resp.mark_changed();
-    }
-    let state = *on;
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, state, name));
-    let track = Rect::from_center_size(rect.center(), vec2(44.0, 24.0));
-    let p = ui.painter();
-    p.rect_filled(track, CornerRadius::same(12), if state { INK } else { Color32::from_rgb(0x7E, 0x8A, 0x96) });
-    let t = ui.ctx().animate_bool(resp.id, state);
-    p.circle_filled(pos2(egui::lerp(track.left() + 12.0..=track.right() - 12.0, t), track.center().y), 9.0, Color32::WHITE);
-    if resp.has_focus() {
-        p.rect_stroke(track.expand(2.0), CornerRadius::same(14), line(2.0, INK), StrokeKind::Outside);
-    }
-    resp.changed()
-}
-
-/// Name on the left, switch on the right.
-fn switch_row(ui: &mut Ui, on: &mut bool, name: &str) -> bool {
-    ui.horizontal(|ui| {
-        heading(ui, name);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, on, name)).inner
-    })
-    .inner
-}
-
-/// Checkbox.
-fn check(ui: &mut Ui, on: &mut bool, name: &str) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 32.0), Sense::click());
-    if resp.clicked() {
-        *on = !*on;
-    }
-    let state = *on;
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, state, name));
-    let b = Rect::from_center_size(rect.center(), vec2(19.0, 19.0));
-    let border = if state || resp.hovered() || resp.has_focus() { INK } else { Color32::from_rgb(0x7E, 0x8A, 0x96) };
-    ui.painter().rect(b, CornerRadius::same(4), if state { INK } else { Color32::WHITE }, line(1.3, border), StrokeKind::Inside);
-    if state {
-        let c = b.center();
-        ui.painter().line(vec![c + vec2(-4.5, 0.2), c + vec2(-1.3, 3.4), c + vec2(4.6, -3.2)], line(2.0, Color32::WHITE));
-    }
-}
-
-/// Segmented buttons.
-fn segmented<T: PartialEq + Copy>(ui: &mut Ui, options: &[(T, String)], value: &mut T, pad: f32) -> bool {
-    let before = *value;
-    Frame::new().fill(TRACK).corner_radius(CornerRadius::same(9)).inner_margin(Margin::same(3)).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.spacing_mut().button_padding = vec2(pad, 5.0);
-        ui.horizontal(|ui| {
-            for (v, label) in options {
-                let on = *v == *value;
-                let text = RichText::new(label).font(bold(13.5)).color(if on { Color32::WHITE } else { Color32::from_rgb(0x3C, 0x48, 0x55) });
-                let b = egui::Button::new(text)
-                    .fill(if on { INK } else { Color32::TRANSPARENT })
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(7))
-                    .selected(false);
-                if ui.add(b).clicked() {
-                    *value = *v;
-                }
-            }
-        });
-    });
-    before != *value
 }
 
 /// Menu to choose a device. The list is refreshed on opening in case something was just plugged in.
@@ -287,20 +142,21 @@ fn device_menu(ui: &mut Ui, name: &str, width: f32, chosen: &mut Option<Device>,
         Some(d) => d.name.clone(),
     };
     let mut changed = false;
-    let r = egui::ComboBox::from_id_salt(name).width(width).truncate().selected_text(text).show_ui(ui, |ui| {
-        ui.set_min_width(260.0);
+    let r = theme::select(ui, name, width, 270.0, &text, |ui| {
         for d in list.iter() {
             // Also counts if the device was already chosen but switched off.
-            changed |= ui.selectable_value(chosen, Some(d.clone()), &d.name).clicked();
+            if theme::option(ui, chosen.as_ref() == Some(d), &d.name).clicked() {
+                *chosen = Some(d.clone());
+                changed = true;
+            }
         }
         if list.is_empty() {
-            ui.label(RichText::new("No device found").color(MUTED));
+            ui.label(muted(ui, "No device found"));
         }
     });
-    if r.response.clicked() {
+    if r.clicked() {
         *list = refresh();
     }
-    r.response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, name));
     changed
 }
 
@@ -318,11 +174,28 @@ fn time_text(s: u64) -> String {
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{:02}:{:02}", s / 60, s % 60) }
 }
 
+fn palette_of(ctx: &egui::Context) -> &'static theme::Palette {
+    theme::of(ctx.style().visuals.dark_mode)
+}
+
+/// Light or dark, also for the title bar.
+fn apply_look(ctx: &egui::Context, look: Look) {
+    let (theme, bar) = match look {
+        Look::System => (egui::ThemePreference::System, egui::SystemTheme::SystemDefault),
+        Look::Light => (egui::ThemePreference::Light, egui::SystemTheme::Light),
+        Look::Dark => (egui::ThemePreference::Dark, egui::SystemTheme::Dark),
+    };
+    ctx.set_theme(theme);
+    ctx.send_viewport_cmd(ViewportCommand::SetTheme(bar));
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        setup_style(&cc.egui_ctx);
+        theme::setup(&cc.egui_ctx);
+        theme::animate(&cc.egui_ctx, platform::animations());
         platform::attach(cc);
         let mut settings = Settings::load();
+        apply_look(&cc.egui_ctx, settings.look);
         if let Wallpaper::File(p) = &settings.wallpaper
             && !p.exists()
         {
@@ -370,6 +243,9 @@ impl App {
             control_at: None,
             msg: Message::info("Double-click an icon to start the app in your video."),
             dirty: false,
+            video_height: 220.0,
+            countdown: None,
+            saved: None,
         }
     }
 
@@ -426,73 +302,64 @@ impl App {
             Some(n) => format!("Template: {n}"),
             None => "Templates".to_string(),
         };
-        let menu = ui.menu_button(RichText::new(title).font(bold(14.5)), |ui| {
-            ui.set_min_width(240.0);
+        let button = ui.add(pill(&title).menu().limit(ui.available_width() - 420.0));
+        let open = theme::menu(&button, 250.0, |ui| {
             if self.settings.templates.is_empty() {
-                ui.label(RichText::new("No templates saved yet").color(MUTED));
+                ui.label(muted(ui, "No templates saved yet"));
             }
             let names: Vec<String> = self.settings.templates.keys().cloned().collect();
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                for n in names {
-                    if ui.selectable_label(current.as_deref() == Some(&n), &n).clicked() {
-                        self.load_template(&n);
-                        ui.close();
-                    }
+            for n in names {
+                if theme::option(ui, current.as_deref() == Some(&n), &n).clicked() {
+                    self.load_template(&n);
                 }
-            });
+            }
             ui.separator();
             if let Some(n) = &current
                 && changed
-                && ui.button(format!("Save changes to “{n}”")).clicked()
+                && theme::option(ui, false, &format!("Save changes to “{n}”")).clicked()
             {
                 self.save_template(n.clone());
-                ui.close();
             }
-            if ui.button("Save as new template").clicked() {
+            if theme::option(ui, false, "Save as new template").clicked() {
                 self.save_as = Some(String::new());
                 self.focus_name = true;
-                ui.close();
             }
             if let Some(n) = &current
-                && ui.button(format!("Delete “{n}”")).clicked()
+                && theme::option(ui, false, &format!("Delete “{n}”")).clicked()
             {
                 self.confirm_delete = true;
-                ui.close();
             }
         });
-        self.overlay = menu.inner.is_some() || self.save_as.is_some() || self.confirm_delete;
+        self.overlay = open || self.save_as.is_some() || self.confirm_delete;
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        let style = Frame::popup(&ctx.style()).inner_margin(Margin::same(20)).corner_radius(CornerRadius::same(12));
+        let style = Frame::popup(&ctx.style()).inner_margin(Margin::same(24)).corner_radius(CornerRadius::same(theme::CARD as u8));
         if let Some(mut name) = self.save_as.take() {
             let (mut keep, mut save) = (true, false);
             let modal = egui::Modal::new("save-template".into()).frame(style).show(ctx, |ui| {
                 ui.set_width(340.0);
-                let l = ui.label(RichText::new("Template name").font(bold(16.0)));
-                let r = ui
-                    .add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY).char_limit(60).margin(Margin::symmetric(10, 8)))
-                    .labelled_by(l.id);
+                let r = theme::text_field(ui, Icon::File, "Template name", "", ui.available_width(), &mut name);
+                if let Some((end, _)) = name.char_indices().nth(60) {
+                    name.truncate(end);
+                }
                 if std::mem::take(&mut self.focus_name) {
                     r.request_focus();
                 }
                 let trimmed = name.trim().to_string();
                 let exists = self.settings.templates.contains_key(&trimmed);
-                ui.label(
-                    RichText::new(if exists {
-                        "This template already exists and will be replaced."
-                    } else {
-                        "Saves everything except file name and save location."
-                    })
-                    .size(13.0)
-                    .color(if exists { RED } else { MUTED }),
-                );
+                if exists {
+                    theme::warning(ui, "This template already exists and will be replaced.");
+                } else {
+                    ui.label(muted(ui, "Saves everything except file name and save location."));
+                }
+                ui.add_space(4.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let text = RichText::new(if exists { "Replace" } else { "Save" }).font(bold(14.5)).color(Color32::WHITE);
-                    let ok = ui.add_enabled(!trimmed.is_empty(), egui::Button::new(text).fill(INK).stroke(Stroke::NONE)).clicked();
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let ok = ui.add_enabled(!trimmed.is_empty(), pill(if exists { "Replace" } else { "Save" })).clicked();
                     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !trimmed.is_empty();
                     save = ok || enter;
-                    if ui.button("Cancel").clicked() {
+                    if ui.add(pill("Cancel")).clicked() {
                         keep = false;
                     }
                 });
@@ -508,17 +375,18 @@ impl App {
             let modal = egui::Modal::new("delete-template".into()).frame(style).show(ctx, |ui| {
                 ui.set_width(340.0);
                 ui.label(RichText::new(format!("Delete template “{name}”?")).font(bold(16.0)));
-                ui.label(RichText::new("Your current setup stays as it is.").size(13.0).color(MUTED));
+                ui.label(muted(ui, "Your current setup stays as it is."));
+                ui.add_space(4.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let text = RichText::new("Delete").font(bold(14.5)).color(Color32::WHITE);
-                    if ui.add(egui::Button::new(text).fill(RED).stroke(Stroke::NONE)).clicked() {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    if ui.add(pill("Delete")).clicked() {
                         self.settings.templates.remove(&name);
                         self.settings.template = None;
                         self.msg = Message::info(format!("Template “{name}” deleted."));
                         self.dirty = true;
                         self.confirm_delete = false;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.add(pill("Cancel")).clicked() {
                         self.confirm_delete = false;
                     }
                 });
@@ -531,23 +399,28 @@ impl App {
 
     fn format_picker(&mut self, ui: &mut Ui) {
         ui.vertical(|ui| {
-            heading(ui, "Format");
+            caption(ui, "Format");
             let before = self.settings.format;
-            let r = egui::ComboBox::from_id_salt("format").width(170.0).height(420.0).selected_text(before.label()).show_ui(ui, |ui| {
-                ui.set_min_width(220.0);
-                ui.selectable_value(&mut self.settings.format, Format::Display, Format::Display.label());
-                for (name, list) in Format::GROUPS {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(name).size(12.5).color(MUTED));
-                    for f in list {
-                        let r = ui.selectable_value(&mut self.settings.format, *f, f.label());
-                        if let Some((w, h)) = f.size() {
-                            r.on_hover_text(format!("{w} × {h}"));
+            ui.horizontal(|ui| {
+                theme::select(ui, "Video format", 170.0, 230.0, before.label(), |ui| {
+                    if theme::option(ui, before == Format::Display, Format::Display.label()).clicked() {
+                        self.settings.format = Format::Display;
+                    }
+                    for (name, list) in Format::GROUPS {
+                        ui.add_space(8.0);
+                        caption(ui, name);
+                        for f in list {
+                            let mut r = theme::option(ui, before == *f, f.label());
+                            if let Some((w, h)) = f.size() {
+                                r = r.on_hover_text(format!("{w} × {h}"));
+                            }
+                            if r.clicked() {
+                                self.settings.format = *f;
+                            }
                         }
                     }
-                }
+                });
             });
-            r.response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Video format"));
             self.dirty |= self.settings.format != before;
         });
     }
@@ -556,10 +429,10 @@ impl App {
     fn size_picker(&mut self, ui: &mut Ui) {
         ui.vertical(|ui| {
             if self.settings.format == Format::Display {
-                heading(ui, "Resolution");
+                caption(ui, "Resolution");
                 self.dirty |= segmented(ui, &Resolution::ALL.map(|r| (r, r.label().to_string())), &mut self.settings.resolution, 13.0);
             } else {
-                heading(ui, "Picture");
+                caption(ui, "Picture");
                 let options = [(Fit::Whole, "Whole display".to_string()), (Fit::Fill, "Fill video".to_string())];
                 self.dirty |= segmented(ui, &options, &mut self.settings.fit, 13.0);
             }
@@ -568,14 +441,14 @@ impl App {
 
     fn quality_picker(&mut self, ui: &mut Ui) {
         ui.vertical(|ui| {
-            heading(ui, "Quality");
+            caption(ui, "Quality");
             self.dirty |= segmented(ui, &Quality::ALL.map(|q| (q, q.label().to_string())), &mut self.settings.quality, 13.0);
         });
     }
 
     fn microphone_picker(&mut self, ui: &mut Ui, width: f32) {
         ui.vertical(|ui| {
-            heading(ui, "Microphone");
+            caption(ui, "Microphone");
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let mut on = self.settings.microphone().is_some();
@@ -600,28 +473,28 @@ impl App {
 
     fn pc_sound_picker(&mut self, ui: &mut Ui, width: f32) {
         ui.vertical(|ui| {
-            heading(ui, "PC sound");
+            caption(ui, "PC sound");
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let s = &mut self.settings;
                 self.dirty |= switch(ui, &mut s.system_audio, "Record PC sound");
-                let r = egui::ComboBox::from_id_salt("pc-sound").width(width).truncate().selected_text(s.sound_from.label()).show_ui(ui, |ui| {
+                theme::select(ui, "Which PC sound", width, 230.0, s.sound_from.label(), |ui| {
                     for from in SoundFrom::ALL {
                         // Choosing something also switches it on, as with the microphone.
-                        if ui.selectable_value(&mut s.sound_from, from, from.label()).clicked() {
+                        if theme::option(ui, s.sound_from == from, from.label()).clicked() {
+                            s.sound_from = from;
                             s.system_audio = true;
                             self.dirty = true;
                         }
                     }
                 });
-                r.response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Which PC sound"));
             });
         });
     }
 
     fn webcam_picker(&mut self, ui: &mut Ui, width: f32) {
         ui.vertical(|ui| {
-            heading(ui, "Webcam");
+            caption(ui, "Webcam");
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let w = &mut self.settings.webcam;
@@ -649,15 +522,9 @@ impl App {
             return;
         }
         ui.vertical(|ui| {
-            heading(ui, "Webcam size");
-            ui.spacing_mut().slider_width = 120.0;
-            // Visible on white as well.
-            ui.visuals_mut().widgets.inactive.bg_fill = TRACK;
+            caption(ui, "Webcam size");
             let mut percent = self.settings.webcam.size * 100.0;
-            let slider = egui::Slider::new(&mut percent, Webcam::MIN * 100.0..=100.0).show_value(false);
-            let r = ui.add(slider);
-            r.widget_info(|| egui::WidgetInfo::slider(true, percent as f64, "Webcam size in percent"));
-            if r.changed() {
+            if theme::slider(ui, &mut percent, Webcam::MIN * 100.0..=100.0, 120.0, "Webcam size in percent").changed() {
                 self.settings.webcam.size = percent / 100.0;
                 self.dirty = true;
             }
@@ -837,7 +704,7 @@ impl App {
         for c in [
             ViewportCommand::Maximized(false),
             ViewportCommand::EnableButtons { close: true, minimized: true, maximize: false },
-            ViewportCommand::MinInnerSize(vec2(CONTROL.x, 360.0)),
+            ViewportCommand::MinInnerSize(vec2(CONTROL.x, 440.0)),
             ViewportCommand::MaxInnerSize(vec2(640.0, 1200.0)),
             ViewportCommand::InnerSize(vec2(CONTROL.x, control_height(other.unwrap_or(&m)))),
             ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop),
@@ -876,6 +743,8 @@ impl App {
             Ok(None) => Message::info("Test run finished. Nothing was recorded."),
             Err(e) => Message::error(e),
         };
+        self.saved = self.msg.file.is_some().then(Instant::now);
+        self.countdown = None;
         platform::exclude_from_capture(false);
         let ppp = ctx.pixels_per_point();
         if let Some(r) = ctx.input(|i| i.viewport().outer_rect.filter(|_| i.viewport().minimized != Some(true))) {
@@ -927,71 +796,117 @@ impl App {
         }
     }
 
+    /// Share of the countdown that has passed.
+    fn counted(&mut self, ctx: &egui::Context, left: u32) -> f32 {
+        let since = match self.countdown {
+            Some((n, t)) if n == left => t,
+            _ => {
+                let now = Instant::now();
+                self.countdown = Some((left, now));
+                now
+            }
+        };
+        let mut done = 3.0 - left as f32;
+        if theme::animated(ctx) {
+            done += since.elapsed().as_secs_f32().min(1.0);
+            ctx.request_repaint();
+        }
+        done / 3.0
+    }
+
     /// The window while recording: duration, pause, stop, apps and settings.
     fn control(&mut self, ctx: &egui::Context, state: &SessionState) {
-        let frame = Frame::new().fill(Color32::WHITE).inner_margin(Margin::symmetric(16, 12));
-        let (big, note) = match state {
-            SessionState::Countdown(n) => (format!("Starting in {n}"), None),
-            SessionState::Running { seconds, paused, note } => {
-                (if *paused { format!("{} paused", time_text(*seconds)) } else { time_text(*seconds) }, note.clone())
-            }
-            _ => ("Saving".into(), None),
-        };
         let busy = !matches!(state, SessionState::Countdown(_) | SessionState::Running { .. });
-        egui::TopBottomPanel::top("control-state").frame(frame).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if self.recording && let SessionState::Running { paused, .. } = state {
-                    let (r, _) = ui.allocate_exact_size(vec2(14.0, 34.0), Sense::hover());
-                    if *paused {
-                        for x in [-3.5, 3.5] {
-                            ui.painter().rect_filled(Rect::from_center_size(r.center() + vec2(x, 0.0), vec2(4.0, 14.0)), 1, INK);
-                        }
-                    } else {
-                        ui.painter().circle_filled(r.center(), 6.5, RED);
-                    }
+        let ground = palette_of(ctx).ground;
+        let frame = Frame::new().fill(ground).inner_margin(Margin { left: 20, right: 20, top: 14, bottom: 2 });
+        egui::TopBottomPanel::top("control-state").frame(frame).show_separator_line(false).show(ctx, |ui| {
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::hover());
+            let c = palette(ui);
+            // The buttons first, the rest gets what they leave free.
+            let mut buttons = ui.new_child(UiBuilder::new().max_rect(row).id_salt("buttons").layout(Layout::right_to_left(Align::Center)));
+            buttons.spacing_mut().item_spacing.x = 14.0;
+            let stop = round(Icon::Stop, if self.recording { "Stop" } else { "End test run" }, 52.0).below();
+            let stop = if self.recording { stop.red() } else { stop };
+            if buttons.add_enabled(!busy, stop).on_hover_text(STOP_HOTKEY).clicked()
+                && let Some(s) = &mut self.session
+            {
+                s.stop();
+            }
+            if self.recording && let SessionState::Running { paused, .. } = state {
+                let (icon, text) = if *paused { (Icon::Play, "Resume") } else { (Icon::Pause, "Pause") };
+                if buttons.add(round(icon, text, 52.0).below()).on_hover_text(PAUSE_HOTKEY).clicked()
+                    && let Some(s) = &mut self.session
+                {
+                    s.toggle_pause();
                 }
-                ui.label(RichText::new(big).font(bold(21.0)));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let stop = egui::Button::new(RichText::new(if self.recording { "Stop" } else { "End test run" }).font(bold(14.5)).color(Color32::WHITE))
-                        .fill(if self.recording { RED } else { INK })
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(17));
-                    if ui.add_enabled(!busy, stop).on_hover_text(STOP_HOTKEY).clicked()
-                        && let Some(s) = &mut self.session
-                    {
-                        s.stop();
-                    }
-                    if self.recording && let SessionState::Running { paused, .. } = state {
-                        let text = RichText::new(if *paused { "Resume" } else { "Pause" }).font(bold(14.5));
-                        let b = ui.add(egui::Button::new(text).corner_radius(CornerRadius::same(17))).on_hover_text(PAUSE_HOTKEY);
-                        if b.clicked()
-                            && let Some(s) = &mut self.session
-                        {
-                            s.toggle_pause();
-                        }
-                    }
-                });
-            });
+            }
+
+            let center = pos2(row.left() + 46.0, row.center().y);
+            // One turn is the countdown or a minute of the video.
+            let (share, sign, color) = match state {
+                SessionState::Countdown(n) => (self.counted(ctx, *n), Icon::Record, if self.recording { c.accent } else { c.ink }),
+                SessionState::Running { .. } if !self.recording => (0.0, Icon::Play, c.ink),
+                SessionState::Running { seconds, paused: false, .. } => ((seconds % 60) as f32 / 60.0, Icon::Record, c.accent),
+                SessionState::Running { seconds, .. } => ((seconds % 60) as f32 / 60.0, Icon::Pause, c.ink),
+                _ => (1.0, Icon::Record, c.muted),
+            };
+            let middle = theme::dial(ui.painter(), center, 44.0, share, self.recording && matches!(state, SessionState::Running { .. }));
+            theme::icon(ui.painter(), sign, middle.center(), 26.0, color);
+
+            let left = center.x + 44.0 + 16.0;
+            let place = Rect::from_min_max(pos2(left, row.top()), pos2(buttons.min_rect().left().max(left + 60.0), row.bottom()));
+            // Small text above or below the large one; together they are one line for screen readers.
+            let (above, big, size, below) = match state {
+                SessionState::Countdown(n) => ("Starting in", n.to_string(), 44.0, ""),
+                SessionState::Running { seconds, paused, .. } => {
+                    let size = if *seconds >= 3600 { 33.0 } else { 42.0 };
+                    ("", time_text(*seconds), size, if *paused { "paused" } else { "" })
+                }
+                _ => ("", "Saving".into(), 28.0, ""),
+            };
+            let mut text = ui.new_child(UiBuilder::new().max_rect(place).id_salt("time").layout(Layout::top_down(Align::Min)));
+            text.spacing_mut().item_spacing.y = 0.0;
+            let big = text.painter().layout_no_wrap(big, heavy(size), c.ink);
+            let small = 17.0 * (!above.is_empty() || !below.is_empty()) as u8 as f32;
+            text.add_space((row.height() - big.size().y - small) / 2.0);
+            if !above.is_empty() {
+                text.label(muted(&text, above));
+            }
+            text.label(big);
+            if !below.is_empty() {
+                text.label(muted(&text, below));
+            }
+
+            let note = if let SessionState::Running { note, .. } = state { note.clone() } else { None };
             let error = Some(&self.msg.text).filter(|_| self.msg.error).cloned();
             if let Some(text) = note.or(error) {
-                ui.add(egui::Label::new(RichText::new(text).size(13.0).color(RED)).wrap());
+                theme::warning(ui, &text);
             }
         });
-        egui::TopBottomPanel::bottom("control-hint").frame(frame).show(ctx, |ui| {
+        let frame = Frame::new().fill(ground).inner_margin(Margin { left: 24, right: 24, top: 0, bottom: 10 });
+        egui::TopBottomPanel::bottom("control-hint").frame(frame).show_separator_line(false).show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
             let run = if self.recording { "recording" } else { "test run" };
-            ui.label(RichText::new(format!("This window is not in the video. Changes apply to this {run} only.")).size(12.5).color(MUTED));
-            ui.label(RichText::new(format!("Hide or show it: {WINDOW_HOTKEY}")).size(12.5).color(MUTED));
+            caption(ui, &format!("This window is not in the video. Changes apply to this {run} only."));
+            caption(ui, &format!("Hide or show it: {WINDOW_HOTKEY}"));
         });
-        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(Frame::new().fill(ground)).show(ctx, |ui| {
+            let card = ui.max_rect().shrink2(vec2(14.0, 16.0));
+            theme::raised(ui.painter(), card, theme::CARD, Height::Card, ground);
+            let ui = &mut theme::inside(ui, card, vec2(16.0, 14.0), "control");
+            ui.set_clip_rect(card);
             if busy {
                 ui.disable();
             }
             segmented(ui, &[(Page::Apps, "Apps".to_string()), (Page::Settings, "Settings".to_string())], &mut self.page, 18.0);
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             match self.page {
                 Page::Apps => self.app_list(ui, ctx),
                 Page::Settings => {
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.control_settings(ui));
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        // Room for the shadows, the list cuts them off otherwise.
+                        Frame::new().inner_margin(Margin { left: 6, right: 14, top: 4, bottom: 10 }).show(ui, |ui| self.control_settings(ui));
+                    });
                 }
             }
         });
@@ -1005,7 +920,7 @@ impl App {
         if self.recording {
             self.microphone_picker(ui, width);
             ui.add_space(4.0);
-            self.dirty |= switch_row(ui, &mut self.settings.system_audio, "PC sound");
+            self.dirty |= theme::switch_row(ui, &mut self.settings.system_audio, "PC sound");
             if self.settings.system_audio {
                 self.dirty |= segmented(ui, &SoundFrom::ALL.map(|s| (s, s.label().to_string())), &mut self.settings.sound_from, 13.0);
                 ui.add_space(4.0);
@@ -1016,76 +931,89 @@ impl App {
         self.desktop_switches(ui);
     }
 
-    fn header(&mut self, ctx: &egui::Context) {
-        let frame = Frame::new().fill(Color32::WHITE).inner_margin(Margin::symmetric(24, 12));
-        egui::TopBottomPanel::top("header").frame(frame).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Set up recording");
-                ui.add_space(16.0);
-                self.template_menu(ui);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().button_padding = vec2(20.0, 10.0);
-                    let ready = self.listed;
-                    let rec = egui::Button::new(RichText::new("Start recording").font(bold(15.0)).color(Color32::WHITE))
-                        .fill(RED)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(21));
-                    if ui.add_enabled(ready, rec).clicked() {
-                        self.start(ctx, true);
-                    }
-                    let test = egui::Button::new(RichText::new("Test run").font(bold(15.0))).corner_radius(CornerRadius::same(21));
-                    if ui
-                        .add_enabled(ready, test)
-                        .on_hover_text("Shows the clean desktop without recording")
-                        .clicked()
-                    {
-                        self.start(ctx, false);
-                    }
-                });
-            });
-        });
+    /// Header and three cards: preview, video settings, and on the right display, wallpaper and apps.
+    fn main_window(&mut self, ui: &mut Ui) {
+        let all = ui.max_rect();
+        let header = Rect::from_min_size(all.min, vec2(all.width(), HEADER)).shrink2(vec2(24.0, 0.0));
+        self.header(ui, header);
+        if self.session.is_some() {
+            return;
+        }
+        let area = Rect::from_min_max(pos2(all.left() + GAP, header.bottom()), all.max - Vec2::splat(GAP));
+        let side = Rect::from_min_max(pos2(area.right() - SIDE, area.top()), area.max);
+        let left = Rect::from_min_max(area.min, pos2(side.left() - GAP, area.bottom()));
+        let video = Rect::from_min_max(pos2(left.left(), left.bottom() - self.video_height), left.max);
+        let preview = Rect::from_min_max(left.min, pos2(left.right(), video.top() - GAP));
+        let ground = palette(ui).ground;
+        for card in [preview, video, side] {
+            theme::raised(ui.painter(), card, theme::CARD, Height::Card, ground);
+        }
+        let margin = vec2(18.0, 14.0);
+        let mut inner = theme::inside(ui, video, margin, "video");
+        self.video_settings(&mut inner);
+        let height = (inner.min_rect().height() + 2.0 * margin.y).ceil();
+        if height != self.video_height {
+            self.video_height = height;
+            ui.ctx().request_discard("height of the video settings");
+        }
+        let mut inner = theme::inside(ui, preview, vec2(12.0, 14.0), "preview");
+        inner.set_clip_rect(preview);
+        self.center(&mut inner);
+        self.side(&mut theme::inside(ui, side, vec2(16.0, 14.0), "side"));
     }
 
-    fn side(&mut self, ctx: &egui::Context) {
-        let frame = Frame::new().fill(Color32::WHITE).inner_margin(Margin { left: 20, right: 20, top: 18, bottom: 14 });
-        egui::SidePanel::right("selection").resizable(false).exact_width(404.0).frame(frame).show(ctx, |ui| {
-            heading(ui, "Display");
-            ui.columns(self.monitors.len().clamp(1, 3), |cols| {
-                for (i, m) in self.monitors.iter().enumerate().take(3) {
-                    let on = i == self.settings.monitor;
-                    let ui = &mut cols[i];
-                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
-                    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, &m.name));
-                    let stroke = if on { line(2.0, INK) } else { line(1.0, LINE) };
-                    ui.painter().rect(rect, CornerRadius::same(9), GROUND, stroke, StrokeKind::Inside);
-                    ui.painter().text(rect.left_top() + vec2(12.0, 8.0), Align2::LEFT_TOP, &m.name, bold(14.0), INK);
-                    ui.painter().text(
-                        rect.left_bottom() + vec2(12.0, -8.0),
-                        Align2::LEFT_BOTTOM,
-                        format!("{} × {}", m.w, m.h),
-                        FontId::proportional(12.5),
-                        MUTED,
-                    );
-                    if resp.clicked() && !on {
-                        self.settings.monitor = i;
-                        self.preview = None;
-                        self.live_at = None;
-                        self.dirty = true;
-                    }
-                }
-            });
+    fn header(&mut self, ui: &mut Ui, rect: Rect) {
+        let ctx = ui.ctx().clone();
+        let mut left = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("header").layout(Layout::left_to_right(Align::Center)));
+        theme::title(&mut left, "Set up recording");
+        left.add_space(12.0);
+        self.template_menu(&mut left);
+        let ui = &mut ui.new_child(UiBuilder::new().max_rect(rect).id_salt("start").layout(Layout::right_to_left(Align::Center)));
+        ui.spacing_mut().item_spacing.x = 18.0;
+        let mut dark = ui.visuals().dark_mode;
+        if theme::theme_switch(ui, &mut dark) {
+            self.settings.look = if dark { Look::Dark } else { Look::Light };
+            apply_look(&ctx, self.settings.look);
+            self.dirty = true;
+        }
+        if ui.add_enabled(self.listed, round(Icon::Record, "Start recording", 44.0).red()).clicked() {
+            self.start(&ctx, true);
+        }
+        let test = ui.add_enabled(self.listed, pill("Test run")).on_hover_text("Shows the clean desktop without recording");
+        if test.clicked() {
+            self.start(&ctx, false);
+        }
+    }
 
-            ui.add_space(6.0);
-            self.wallpaper_picker(ui);
-            ui.add_space(2.0);
-            self.desktop_switches(ui);
-            ui.separator();
-            self.app_list(ui, ctx);
+    fn side(&mut self, ui: &mut Ui) {
+        caption(ui, "Display");
+        ui.columns(self.monitors.len().clamp(1, 3), |cols| {
+            for (i, m) in self.monitors.iter().enumerate().take(3) {
+                let on = i == self.settings.monitor;
+                let ui = &mut cols[i];
+                let r = theme::tile(ui, vec2(ui.available_width(), 52.0), on, &m.name);
+                let c = palette(ui);
+                let (name, size) = (r.rect.left_top() + vec2(14.0, 8.0), r.rect.left_bottom() + vec2(14.0, -8.0));
+                ui.painter().text(name, Align2::LEFT_TOP, &m.name, bold(14.0), c.ink);
+                ui.painter().text(size, Align2::LEFT_BOTTOM, format!("{} × {}", m.w, m.h), regular(12.5), c.muted);
+                if r.clicked() && !on {
+                    self.settings.monitor = i;
+                    self.preview = None;
+                    self.live_at = None;
+                    self.dirty = true;
+                }
+            }
         });
+        ui.add_space(2.0);
+        self.wallpaper_picker(ui);
+        self.desktop_switches(ui);
+        ui.separator();
+        let ctx = ui.ctx().clone();
+        self.app_list(ui, &ctx);
     }
 
     fn wallpaper_picker(&mut self, ui: &mut Ui) {
-        heading(ui, "Wallpaper");
+        caption(ui, "Wallpaper");
         // While recording there is no file dialog, it would be in the video. Only the own image from before is offered.
         let kept = self.before.as_ref().map(|(s, _)| s.wallpaper.clone());
         let own_button = kept.as_ref().is_none_or(|w| matches!(w, Wallpaper::File(_)));
@@ -1094,22 +1022,15 @@ impl App {
             let w = (ui.available_width() - 3.0 * 8.0 - if own_button { 108.0 + 8.0 } else { 0.0 }) / 4.0;
             for i in 0..self.wall_thumbs.len() {
                 let on = self.settings.wallpaper == Wallpaper::BuiltIn(i);
-                let (rect, resp) = ui.allocate_exact_size(vec2(w, 42.0), Sense::click());
-                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, wallpaper::name(i)));
-                egui::Image::new(&self.wall_thumbs[i]).corner_radius(CornerRadius::same(7)).paint_at(ui, rect);
-                let s = if on { line(3.0, INK) } else { line(1.0, Color32::from_rgb(0xC9, 0xD0, 0xD7)) };
-                ui.painter().rect_stroke(rect, CornerRadius::same(7), s, StrokeKind::Outside);
-                if resp.on_hover_text(wallpaper::name(i)).clicked() {
+                let r = theme::picture(ui, vec2(w, 44.0), on, wallpaper::name(i), &self.wall_thumbs[i]);
+                if r.on_hover_text(wallpaper::name(i)).clicked() {
                     self.set_wallpaper(Wallpaper::BuiltIn(i));
                 }
             }
             if !own_button {
                 return;
             }
-            let b = egui::Button::new(RichText::new("Your image").font(bold(13.5)))
-                .stroke(if own { line(2.0, INK) } else { line(1.0, Color32::from_rgb(0xB4, 0xBE, 0xC8)) })
-                .min_size(vec2(108.0, 42.0));
-            if ui.add(b).clicked() {
+            if ui.add(pill("Your image").small().chosen(own).width(108.0)).clicked() {
                 let chosen = kept.or_else(|| {
                     let dialog = rfd::FileDialog::new().set_title("Choose wallpaper").add_filter("Images", &["jpg", "jpeg", "png", "webp", "bmp"]);
                     dialog.pick_file().map(Wallpaper::File)
@@ -1123,7 +1044,7 @@ impl App {
 
     fn desktop_switches(&mut self, ui: &mut Ui) {
         for (name, on) in [("Show taskbar", &mut self.settings.taskbar), ("Show mouse pointer", &mut self.settings.cursor)] {
-            self.dirty |= switch_row(ui, on, name);
+            self.dirty |= theme::switch_row(ui, on, name);
         }
     }
 
@@ -1133,11 +1054,10 @@ impl App {
             ui.horizontal(|ui| {
                 heading(ui, "Apps");
                 if self.loading {
-                    ui.spinner();
+                    theme::busy(ui);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().button_padding = vec2(10.0, 4.0);
-                    if ui.button("Add program").on_hover_text("For programs that are not in the Start menu").clicked()
+                    if ui.add(pill("Add program").small()).on_hover_text("For programs that are not in the Start menu").clicked()
                         && let Some(p) = rfd::FileDialog::new().set_title("Choose program").add_filter("Programs", &["exe"]).pick_file()
                         && !self.settings.extra.contains(&p)
                     {
@@ -1148,12 +1068,7 @@ impl App {
                 });
             });
         }
-        ui.add(
-            egui::TextEdit::singleline(&mut self.search)
-                .hint_text(RichText::new("Search apps").color(MUTED))
-                .desired_width(f32::INFINITY)
-                .margin(Margin::symmetric(10, 8)),
-        );
+        theme::text_field(ui, Icon::Search, "Search apps", "", ui.available_width(), &mut self.search);
 
         let n_desk = self.apps.iter().filter(|a| a.on_desktop).count();
         let n_sel = self.apps.iter().filter(|a| a.selected()).count();
@@ -1187,16 +1102,15 @@ impl App {
 
         // Column header with bulk change
         ui.horizontal(|ui| {
-            ui.spacing_mut().button_padding = vec2(8.0, 3.0);
-            ui.menu_button(RichText::new(if needle.is_empty() { "Change all" } else { "Change results" }).size(13.0), |ui| {
-                ui.set_min_width(170.0);
+            let button = ui.add(pill(if needle.is_empty() { "Change all" } else { "Change results" }).small().menu());
+            theme::menu(&button, 190.0, |ui| {
                 let mut apply: Option<Box<dyn Fn(&mut Choice)>> = None;
                 for m in [WindowMode::Launchable, WindowMode::Off] {
-                    if ui.button(format!("Window: {}", m.label())).clicked() {
+                    if theme::option(ui, false, &format!("Window: {}", m.label())).clicked() {
                         apply = Some(Box::new(move |c| c.window = m));
                     }
                 }
-                if ui.button("Hide icons").clicked() {
+                if theme::option(ui, false, "Hide icons").clicked() {
                     apply = Some(Box::new(|c| c.icon = false));
                 }
                 if let Some(f) = apply {
@@ -1204,21 +1118,22 @@ impl App {
                         f(&mut self.apps[i].choice);
                     }
                     self.dirty = true;
-                    ui.close();
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(12.0);
                 ui.allocate_ui_with_layout(vec2(112.0, 20.0), Layout::left_to_right(Align::Center), |ui| {
                     ui.set_min_width(112.0);
-                    ui.label(RichText::new("Window").size(13.0).color(MUTED));
+                    ui.label(muted(ui, "Window"));
                 });
-                ui.add_sized([40.0, 20.0], egui::Label::new(RichText::new("Icon").size(13.0).color(MUTED)));
+                let icon = egui::Label::new(muted(ui, "Icon"));
+                ui.add_sized([40.0, 20.0], icon);
             });
         });
 
         if visible.is_empty() {
             ui.add_space(12.0);
+            let color = palette(ui).muted;
             ui.label(
                 RichText::new(if self.loading {
                     "Reading installed apps."
@@ -1229,7 +1144,7 @@ impl App {
                 } else {
                     "No app with this name found."
                 })
-                .color(MUTED),
+                .color(color),
             );
             return;
         }
@@ -1237,34 +1152,30 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, ROW - 8.0, visible.len(), |ui, range| {
             for &i in &visible[range] {
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW - 8.0), Sense::hover());
-                ui.painter().hline(rect.x_range(), rect.bottom() + 4.0, line(1.0, Color32::from_rgb(0xEB, 0xEE, 0xF1)));
+                ui.painter().hline(rect.x_range(), rect.bottom() + 4.0, line(1.0, palette(ui).muted.gamma_multiply(0.18)));
                 let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("row", i)).layout(Layout::left_to_right(Align::Center)));
                 let ui = &mut row;
                 let (ir, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
                 match &self.icons[i] {
                     Some(t) => egui::Image::new(t).paint_at(ui, ir),
                     None => {
-                        ui.painter().rect_filled(ir, CornerRadius::same(6), TRACK);
+                        ui.painter().rect_filled(ir, CornerRadius::same(6), palette(ui).groove);
                     }
                 }
                 let a = &mut self.apps[i];
                 let before = a.choice;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(12.0);
-                    ui.spacing_mut().button_padding = vec2(9.0, 4.0);
-                    ui.spacing_mut().interact_size.y = 32.0;
-                    egui::ComboBox::from_id_salt(("mode", i))
-                        .width(112.0)
-                        .selected_text(a.choice.window.label())
-                        .show_ui(ui, |ui| {
-                            for m in WindowMode::ALL {
-                                ui.selectable_value(&mut a.choice.window, m, m.label());
+                    let window = a.choice.window;
+                    theme::select(ui, &format!("{}: window", a.name), 112.0, 150.0, window.label(), |ui| {
+                        for m in WindowMode::ALL {
+                            if theme::option(ui, window == m, m.label()).clicked() {
+                                a.choice.window = m;
                             }
-                        })
-                        .response
-                        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, format!("{}: window", a.name)));
+                        }
+                    });
                     ui.allocate_ui_with_layout(vec2(40.0, 32.0), Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                        check(ui, &mut a.choice.icon, &format!("{}: desktop icon", a.name));
+                        theme::check(ui, &mut a.choice.icon, &format!("{}: desktop icon", a.name));
                     });
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(egui::Label::new(&a.name).truncate()).on_hover_text(&a.name);
@@ -1282,150 +1193,151 @@ impl App {
         });
     }
 
-    fn center(&mut self, ctx: &egui::Context) {
-        let video = Frame::new().fill(GROUND).inner_margin(Margin { left: 24, right: 24, top: 10, bottom: 18 });
-        egui::TopBottomPanel::bottom("video").frame(video).show(ctx, |ui| {
-            self.target_row(ui);
-            ui.add_space(8.0);
-            let wide = ui.available_width() > 880.0;
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 24.0;
-                self.format_picker(ui);
-                self.size_picker(ui);
-                ui.vertical(|ui| {
-                    heading(ui, "Frames per second");
-                    self.dirty |= segmented(ui, &[30u32, 60].map(|f| (f, format!("  {f}  "))), &mut self.settings.fps, 18.0);
-                });
-                if wide {
-                    self.quality_picker(ui);
-                }
+    /// Everything about the finished video.
+    fn video_settings(&mut self, ui: &mut Ui) {
+        self.target_row(ui);
+        ui.add_space(4.0);
+        let wide = ui.available_width() > 888.0;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 24.0;
+            self.format_picker(ui);
+            self.size_picker(ui);
+            ui.vertical(|ui| {
+                caption(ui, "Frames per second");
+                self.dirty |= segmented(ui, &[30u32, 60].map(|f| (f, format!("  {f}  "))), &mut self.settings.fps, 18.0);
             });
-            if !wide {
-                ui.add_space(6.0);
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 24.0;
-                    self.quality_picker(ui);
-                    self.webcam_picker(ui, 160.0);
-                    self.webcam_size(ui);
-                });
+            if wide {
+                self.quality_picker(ui);
             }
-            ui.add_space(6.0);
+        });
+        if !wide {
+            ui.add_space(4.0);
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 24.0;
-                self.microphone_picker(ui, 168.0);
-                self.pc_sound_picker(ui, 180.0);
-                if wide {
-                    self.webcam_picker(ui, 168.0);
-                    self.webcam_size(ui);
-                }
+                self.quality_picker(ui);
+                self.webcam_picker(ui, 160.0);
+                self.webcam_size(ui);
             });
-        });
-
-        egui::CentralPanel::default().frame(Frame::new().fill(GROUND).inner_margin(Margin::same(24))).show(ctx, |ui| {
-            let Some(m) = self.monitor().cloned() else {
-                ui.label("No display found.");
-                return;
-            };
-            let avail = ui.available_size() - vec2(0.0, 92.0);
-            let (ow, oh) = self.settings.output_size(m.w as u32, m.h as u32);
-            let aspect = ow as f32 / oh as f32;
-            let w = avail.x.min(avail.y * aspect);
-            let size = vec2(w, w / aspect);
-            let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), size.y), Sense::hover());
-            let rect = Rect::from_center_size(outer.center(), size);
-            self.paint_preview(ui, rect, &m);
-
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                let missing: Vec<&str> = self
-                    .apps
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, a)| a.choice.window == WindowMode::Open && !self.live.iter().any(|l| l.app == *i))
-                    .map(|(_, a)| a.name.as_str())
-                    .take(3)
-                    .collect();
-                if self.msg.error {
-                    ui.label(RichText::new(&self.msg.text).color(RED));
-                } else {
-                    ui.label(&self.msg.text);
-                }
-                if let Some(p) = self.msg.file.clone()
-                    && ui.button("Show in folder").clicked()
-                {
-                    platform::show_file(&p);
-                }
-                if !missing.is_empty() {
-                    ui.label(RichText::new(format!("Opens when you start: {}", missing.join(", "))).color(MUTED));
-                }
-            });
-            let format = match self.settings.format {
-                Format::Display => String::new(),
-                f => format!("{}, ", f.label()),
-            };
-            let sound = match (self.settings.microphone().is_some(), self.settings.system_audio) {
-                (true, true) => "with microphone and PC sound",
-                (true, false) => "with microphone",
-                (false, true) => "with PC sound",
-                (false, false) => "without sound",
-            };
-            ui.horizontal(|ui| {
-                ui.spacing_mut().interact_size.y = 18.0;
-                ui.label(RichText::new(size_text(self.settings.megabytes_per_minute((ow, oh)))).font(bold(13.0)))
-                    .on_hover_text("Estimated for a lot of motion");
-                ui.label(RichText::new("Less with little motion").size(13.0).color(MUTED));
-            });
-            let details = format!("{}, {format}{ow} × {oh}, {} fps, MP4 {sound}", m.name, self.settings.fps);
-            ui.add(egui::Label::new(RichText::new(details).size(13.0).color(MUTED)).truncate());
+        }
+        ui.add_space(4.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 24.0;
+            self.microphone_picker(ui, 198.0);
+            self.pc_sound_picker(ui, 180.0);
+            if wide {
+                self.webcam_picker(ui, 150.0);
+                self.webcam_size(ui);
+            }
         });
     }
 
-    fn target_row(&mut self, ui: &mut Ui) {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 24.0;
-            ui.vertical(|ui| {
-                let l = ui.label(RichText::new("File name").font(bold(15.5)));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let r = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.settings.file_name)
-                                .hint_text(RichText::new("Recording with date and time").color(MUTED))
-                                .desired_width(250.0)
-                                .margin(Margin::symmetric(10, 8)),
-                        )
-                        .labelled_by(l.id);
-                    self.dirty |= r.changed();
-                    ui.label(RichText::new(".mp4").color(MUTED));
-                });
-            });
-            ui.vertical(|ui| {
-                heading(ui, "Save location");
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let folder = self.settings.output_dir();
-                    let text = folder.display().to_string();
-                    let w = (ui.available_width() - 90.0).max(120.0);
-                    Frame::new()
-                        .fill(Color32::WHITE)
-                        .stroke(line(1.0, LINE))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(10, 0))
-                        .show(ui, |ui| {
-                            ui.allocate_ui_with_layout(vec2(w - 22.0, 34.0), Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(egui::Label::new(&text).truncate()).on_hover_text(&text);
-                                ui.allocate_space(vec2(ui.available_width(), 0.0));
-                            });
-                        });
-                    if ui.button("Change").clicked()
-                        && let Some(p) = rfd::FileDialog::new().set_title("Choose save location").set_directory(&folder).pick_folder()
-                    {
-                        self.settings.folder = Some(p);
-                        self.dirty = true;
-                    }
-                });
-            });
+    /// Preview of the video with messages and details below.
+    fn center(&mut self, ui: &mut Ui) {
+        let Some(m) = self.monitor().cloned() else {
+            ui.label("No display found.");
+            return;
+        };
+        let avail = ui.available_size() - vec2(0.0, 84.0);
+        let (ow, oh) = self.settings.output_size(m.w as u32, m.h as u32);
+        let aspect = ow as f32 / oh as f32;
+        let w = avail.x.min(avail.y * aspect);
+        let size = vec2(w, w / aspect);
+        let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), size.y), Sense::hover());
+        let rect = Rect::from_center_size(outer.center(), size);
+        self.paint_preview(ui, rect, &m);
+        self.paint_saved(ui, rect.center());
+
+        // Set in a little, the corners of the card are round.
+        let below = Rect::from_min_max(pos2(ui.max_rect().left() + 10.0, outer.bottom() + 10.0), ui.max_rect().max);
+        let ui = &mut ui.new_child(UiBuilder::new().max_rect(below).id_salt("details").layout(Layout::top_down(Align::Min)));
+        ui.spacing_mut().item_spacing.y = 3.0;
+        // As high as the button, so that the text next to it is centered.
+        ui.spacing_mut().interact_size.y = if self.msg.file.is_some() { 30.0 } else { 18.0 };
+        ui.horizontal_wrapped(|ui| {
+            let missing: Vec<&str> = self
+                .apps
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| a.choice.window == WindowMode::Open && !self.live.iter().any(|l| l.app == *i))
+                .map(|(_, a)| a.name.as_str())
+                .take(3)
+                .collect();
+            if self.msg.error {
+                theme::warning_sign(ui);
+                ui.label(RichText::new(&self.msg.text).font(bold(14.5)));
+            } else {
+                ui.label(&self.msg.text);
+            }
+            if let Some(p) = self.msg.file.clone()
+                && ui.add(pill("Show in folder").small()).clicked()
+            {
+                platform::show_file(&p);
+            }
+            if !missing.is_empty() {
+                ui.label(muted(ui, format!("Opens when you start: {}", missing.join(", "))));
+            }
         });
+        let format = match self.settings.format {
+            Format::Display => String::new(),
+            f => format!("{}, ", f.label()),
+        };
+        let sound = match (self.settings.microphone().is_some(), self.settings.system_audio) {
+            (true, true) => "with microphone and PC sound",
+            (true, false) => "with microphone",
+            (false, true) => "with PC sound",
+            (false, false) => "without sound",
+        };
+        ui.spacing_mut().interact_size.y = 18.0;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(size_text(self.settings.megabytes_per_minute((ow, oh)))).font(bold(13.0)))
+                .on_hover_text("Estimated for a lot of motion");
+            ui.label(muted(ui, "Less with little motion"));
+        });
+        let details = format!("{}, {format}{ow} × {oh}, {} fps, MP4 {sound}", m.name, self.settings.fps);
+        let details = muted(ui, details);
+        ui.add(egui::Label::new(details).truncate());
+    }
+
+    fn target_row(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let r = theme::text_field(ui, Icon::File, "File name", "Recording with date and time", 266.0, &mut self.settings.file_name);
+            self.dirty |= r.changed();
+            ui.label(muted(ui, ".mp4"));
+            ui.add_space(8.0);
+            let folder = self.settings.output_dir();
+            let width = (ui.available_width() - 96.0).max(120.0);
+            theme::value_field(ui, Icon::Folder, "Save location", width, &folder.display().to_string());
+            ui.add_space(4.0);
+            if ui.add(pill("Change").small()).clicked()
+                && let Some(p) = rfd::FileDialog::new().set_title("Choose save location").set_directory(&folder).pick_folder()
+            {
+                self.settings.folder = Some(p);
+                self.dirty = true;
+            }
+        });
+    }
+
+    /// Red check mark in a ring for a moment after saving.
+    fn paint_saved(&mut self, ui: &mut Ui, center: egui::Pos2) {
+        let Some(since) = self.saved else { return };
+        let t = since.elapsed().as_secs_f32();
+        if t >= SAVED {
+            self.saved = None;
+            return;
+        }
+        let mut p = ui.painter().clone();
+        let mut share = 1.0;
+        if theme::animated(ui.ctx()) {
+            p.multiply_opacity((t / 0.15).min((SAVED - t) / 0.25).clamp(0.0, 1.0));
+            share = 1.0 - (1.0 - (t / 0.5).min(1.0)).powi(3);
+            ui.ctx().request_repaint();
+        } else {
+            ui.ctx().request_repaint_after(Duration::from_secs_f32(SAVED - t));
+        }
+        let c = palette(ui);
+        p.circle_filled(center, 70.0, c.ground);
+        let middle = theme::dial(&p, center, 60.0, share, false);
+        theme::icon(&p, Icon::Check, middle.center(), 42.0, c.accent);
     }
 
     /// Shows the finished video; `canvas` has its shape.
@@ -1472,7 +1384,7 @@ impl App {
         child.set_clip_rect(ui.clip_rect().intersect(canvas).intersect(rect));
         self.paint_display(&mut child, rect, canvas.intersect(rect), self.webcam_rect(canvas, out), m);
         self.paint_webcam(ui, canvas, out);
-        ui.painter().rect_stroke(canvas, CornerRadius::ZERO, line(1.0, Color32::from_rgb(0xC9, 0xD0, 0xD7)), StrokeKind::Outside);
+        ui.painter().rect_stroke(canvas, CornerRadius::ZERO, line(1.0, palette(ui).muted.gamma_multiply(0.5)), StrokeKind::Outside);
     }
 
     /// With "Fill", dragging the preview chooses which part of the display is visible.
@@ -1481,7 +1393,7 @@ impl App {
         if free.max_elem() < 1.0 {
             return;
         }
-        let r = ui.interact(canvas, ui.id().with("section"), Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
+        let r = ui.interact(canvas, ui.id().with("section"), Sense::DRAG).on_hover_cursor(egui::CursorIcon::Grab);
         let r = r.on_hover_text("Drag to choose the visible part");
         let moved = if free.x >= free.y { r.drag_delta().x / free.x } else { r.drag_delta().y / free.y };
         self.settings.section = (self.settings.section - moved).clamp(0.0, 1.0);
@@ -1498,15 +1410,16 @@ impl App {
         })
     }
 
+    /// Only for the mouse, so nothing here takes the keyboard focus; the size has a slider as well.
     fn paint_webcam(&mut self, ui: &mut Ui, canvas: Rect, out: (u32, u32)) {
         let Some(rect) = self.webcam_rect(canvas, out) else { return };
-        let body = ui.interact(rect, ui.id().with("webcam"), Sense::drag()).on_hover_cursor(egui::CursorIcon::Move);
+        let body = ui.interact(rect, ui.id().with("webcam"), Sense::DRAG).on_hover_cursor(egui::CursorIcon::Move);
         let w = &mut self.settings.webcam;
         // The handle sits at the corner facing the middle, the opposite corner stays in place.
         let (left, top) = (w.x > 0.5, w.y > 0.5);
         let corner = pos2(if left { rect.left() } else { rect.right() }, if top { rect.top() } else { rect.bottom() });
         let cursor = if left == top { egui::CursorIcon::ResizeNwSe } else { egui::CursorIcon::ResizeNeSw };
-        let handle = ui.interact(Rect::from_center_size(corner, Vec2::splat(24.0)), ui.id().with("webcam-size"), Sense::drag()).on_hover_cursor(cursor);
+        let handle = ui.interact(Rect::from_center_size(corner, Vec2::splat(24.0)), ui.id().with("webcam-size"), Sense::DRAG).on_hover_cursor(cursor);
 
         let free = canvas.size() - rect.size();
         let moved = |pos: f32, delta: f32, free: f32| if free > 0.5 { (pos + delta / free).clamp(0.0, 1.0) } else { pos };
@@ -1523,14 +1436,14 @@ impl App {
         match self.camera.as_ref().and_then(|c| c.tex.as_ref()) {
             Some(t) => egui::Image::new(t).paint_at(ui, rect),
             None => {
-                ui.painter().rect_filled(rect, CornerRadius::ZERO, INK);
-                ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Webcam", bold(13.0), Color32::WHITE);
+                ui.painter().rect_filled(rect, CornerRadius::ZERO, video::INK);
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Webcam", bold(13.0), video::PAPER);
             }
         }
         if body.hovered() || body.dragged() || handle.hovered() || handle.dragged() {
-            ui.painter().rect_stroke(rect, CornerRadius::ZERO, line(2.0, Color32::WHITE), StrokeKind::Outside);
+            ui.painter().rect_stroke(rect, CornerRadius::ZERO, line(2.0, video::PAPER), StrokeKind::Outside);
         }
-        ui.painter().circle(corner, 6.0, Color32::WHITE, line(1.5, INK));
+        ui.painter().circle(corner, 6.0, video::PAPER, line(1.5, video::INK));
     }
 
     fn paint_display(&mut self, ui: &mut Ui, rect: Rect, visible: Rect, webcam: Option<Rect>, m: &MonitorInfo) {
@@ -1539,7 +1452,7 @@ impl App {
         let p = ui.painter().clone();
         let k = rect.width() / m.w as f32;
         let bar_h = if self.settings.taskbar { 48.0 * m.scale } else { 0.0 };
-        let ink = if preview.dark { INK } else { Color32::WHITE };
+        let ink = if preview.dark { video::INK } else { video::PAPER };
 
         let shown: Vec<usize> = (0..self.apps.len()).filter(|&i| self.apps[i].choice.icon).collect();
         for (c, &i) in icon_cells(shown.len(), m.w as f32, m.h as f32, m.scale, bar_h).iter().zip(&shown) {
@@ -1550,10 +1463,10 @@ impl App {
             match &self.icons[i] {
                 Some(t) => egui::Image::new(t).paint_at(ui, icon),
                 None => {
-                    p.rect_filled(icon, CornerRadius::same(4), TRACK);
+                    p.rect_filled(icon, CornerRadius::same(4), video::EMPTY);
                 }
             }
-            let mut job = egui::text::LayoutJob::simple(self.apps[i].name.clone(), FontId::proportional((12.0 * m.scale * k).max(5.0)), ink, (c.w - 4.0 * m.scale) * k);
+            let mut job = egui::text::LayoutJob::simple(self.apps[i].name.clone(), regular((12.0 * m.scale * k).max(5.0)), ink, (c.w - 4.0 * m.scale) * k);
             job.halign = Align::Center;
             job.wrap.max_rows = 2;
             let g = ui.fonts_mut(|f| f.layout_job(job));
@@ -1566,6 +1479,7 @@ impl App {
         }
         // Windows draws live thumbnails on top of everything, so they must not touch the webcam.
         let blocked = self.overlay
+            || self.saved.is_some()
             || egui::Popup::is_any_open(ui.ctx())
             || webcam.is_some_and(|w| {
                 self.live.iter().any(|l| {
@@ -1582,14 +1496,14 @@ impl App {
                     rect.lerp_inside(vec2(l.rect[0], l.rect[1])),
                     rect.lerp_inside(vec2(l.rect[0] + l.rect[2], l.rect[1] + l.rect[3])),
                 );
-                p.rect(r, CornerRadius::same(5), Color32::WHITE, line(1.0, Color32::from_rgb(0x9A, 0xA5, 0xB0)), StrokeKind::Outside);
-                p.text(r.center(), Align2::CENTER_CENTER, &self.apps[l.app].name, bold(15.0), MUTED);
+                p.rect(r, CornerRadius::same(5), video::PAPER, line(1.0, video::WINDOW_EDGE), StrokeKind::Outside);
+                p.text(r.center(), Align2::CENTER_CENTER, &self.apps[l.app].name, bold(15.0), video::WINDOW_NAME);
             }
         }
 
         if self.settings.taskbar {
             let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - bar_h * k), rect.max);
-            p.rect_filled(bar, CornerRadius::ZERO, Color32::from_rgb(0xF3, 0xF5, 0xF7));
+            p.rect_filled(bar, CornerRadius::ZERO, video::TASKBAR);
             let items: Vec<usize> = bar_items(&self.apps, m.w as f32, m.scale);
             let step = 44.0 * m.scale * k;
             let mut x = bar.center().x - step * items.len() as f32 / 2.0;
@@ -1643,6 +1557,10 @@ pub fn bar_items(apps: &[AppEntry], monitor_w: f32, scale: f32) -> Vec<usize> {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events(ctx);
+        if ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+            // Perhaps changed in the Windows settings meanwhile.
+            theme::animate(ctx, platform::animations());
+        }
 
         if let Some(state) = self.session.as_ref().map(|s| s.state()) {
             if ctx.input(|i| i.viewport().close_requested()) {
@@ -1668,19 +1586,19 @@ impl eframe::App for App {
         // The full layout does not fit in there, egui panics on negative sizes.
         if ctx.viewport_rect().width() < 700.0 {
             egui::CentralPanel::default().show(ctx, |_| {});
+            self.saved = self.saved.map(|_| Instant::now());
             ctx.request_repaint();
             return;
         }
 
         self.update_camera(ctx);
-        self.header(ctx);
+        let frame = Frame::new().fill(palette_of(ctx).ground);
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| self.main_window(ui));
         // "Start" was just clicked.
         if self.session.is_some() {
             ctx.request_repaint();
             return;
         }
-        self.side(ctx);
-        self.center(ctx);
         self.dialogs(ctx);
 
         if self.dirty {

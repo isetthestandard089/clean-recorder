@@ -2,6 +2,7 @@
 
 mod model;
 mod platform;
+mod theme;
 mod ui;
 mod wallpaper;
 

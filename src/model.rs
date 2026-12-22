@@ -460,9 +460,20 @@ fn middle() -> f32 {
     0.5
 }
 
+/// Light or dark user interface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Look {
+    /// As set in Windows.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub look: Look,
     pub monitor: usize,
     pub wallpaper: Wallpaper,
     pub taskbar: bool,
@@ -496,6 +507,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            look: Look::System,
             monitor: 0,
             wallpaper: Wallpaper::BuiltIn(0),
             taskbar: false,

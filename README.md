@@ -15,11 +15,12 @@
 - Control window while recording: duration, pause, stop, add and remove apps, change settings
 - Move, resize, hide and show the webcam while recording
 - Pause and continue
+- Light and dark look
 - Templates for setups you use often
 
 | Set up | Vertical for TikTok | Result |
 | --- | --- | --- |
-| ![Main window with webcam](docs/screenshot.png) | ![Main window with the TikTok format](docs/formats.png) | ![Frame of a finished video](docs/result.png) |
+| ![Main window with webcam](docs/screenshot.png) | ![Main window with the TikTok format, dark look](docs/formats.png) | ![Frame of a finished video](docs/result.png) |
 
 ## Start
 
@@ -51,6 +52,10 @@ Press **Ctrl+Shift+F6** to hide the control window and to show it again. The rec
 Changes apply to the current recording only. Afterwards your setup is as it was before, except for the place and size of the webcam. Format, resolution, frames per second and quality cannot change during a recording.
 
 Save a setup as a **template** to load it again later.
+
+## Light and dark
+
+The program follows the Windows setting. The switch with sun and moon at the top right changes the look, and your choice is kept. If **Animation effects** are off in Windows, nothing moves here either.
 
 ## Format
 
@@ -136,6 +141,7 @@ The program is then in `target\release\clean-recorder.exe`.
 | File | Content |
 | --- | --- |
 | `src/ui.rs` | User interface |
+| `src/theme.rs` | Colors, distances, fonts and controls of the user interface |
 | `src/model.rs` | Settings, templates, app name (`APP_NAME`) |
 | `src/wallpaper.rs` | Wallpapers |
 | `src/platform/windows/apps.rs` | Reads and starts installed apps |
@@ -150,7 +156,7 @@ The program is then in `target\release\clean-recorder.exe`.
 | `src/platform/windows/thumbs.rs` | Live thumbnails in the preview |
 | `src/platform/stub.rs` | Sample data to view the user interface without Windows |
 
-To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.2.0`. GitHub then builds the program and prepares a draft release, which you check and publish.
+To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.3.0`. GitHub then builds the program and prepares a draft release, which you check and publish.
 
 Settings and templates are stored in `%APPDATA%\Clean Recorder\settings.json`.
 

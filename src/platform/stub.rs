@@ -12,6 +12,10 @@ pub enum AppEvent {
 pub fn startup() {}
 pub fn attach(_cc: &eframe::CreationContext<'_>) {}
 pub fn exclude_from_capture(_on: bool) {}
+/// Whether Windows shows animations.
+pub fn animations() -> bool {
+    true
+}
 pub fn show_file(_p: &std::path::Path) {}
 
 pub fn audio_devices() -> Vec<Device> {
