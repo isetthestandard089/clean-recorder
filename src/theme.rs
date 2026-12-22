@@ -587,8 +587,8 @@ impl Widget for Round<'_> {
         let half = self.size / 2.0;
         let center = if self.below { pos2(rect.center().x, rect.top() + half) } else { pos2(rect.left() + half, rect.center().y) };
         let circle = Rect::from_center_size(center, Vec2::splat(self.size));
-        // A name on the right is only text, so that a click on it does not start a recording.
-        let r = ui.interact(if self.below { rect } else { circle }, all.id.with("button"), Sense::click());
+        // The name is only text: a click on it must not start or stop a recording.
+        let r = ui.interact(circle, all.id.with("button"), Sense::click());
         r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), self.text));
         body(ui, &r, circle, PILL, Height::Button);
         icon(ui.painter(), self.icon, center, self.size * 0.42, if self.red { c.accent } else { c.ink });
