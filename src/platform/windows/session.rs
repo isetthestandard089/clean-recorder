@@ -481,7 +481,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
         if let Some(new) = update {
             let old = std::mem::replace(&mut cfg, new);
             cfg.output = old.output.clone();
-            cfg.volumes = old.volumes.clone();
+            cfg.sound.volumes = old.sound.volumes.clone();
             // First the filter: a window that was just removed must not get into the next frame.
             filter.set_modes(&cfg.apps);
             if let Some(r) = &recorder {
@@ -516,7 +516,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
         }
 
         if let Some(v) = shared.volumes.lock().unwrap().take() {
-            cfg.volumes = v.clone();
+            cfg.sound.volumes = v.clone();
             if let Some(r) = &recorder {
                 *r.control.volumes.lock().unwrap() = Some(v);
             }

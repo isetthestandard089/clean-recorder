@@ -2,7 +2,7 @@
 
 use super::clock::Clock;
 use super::filter::Program;
-use crate::model::{Device, Level};
+use crate::model::{Device, Level, Volumes};
 use std::collections::{BTreeMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -228,6 +228,56 @@ impl Connection {
 }
 
 impl Drop for Connection {
+    fn drop(&mut self) {
+        let _ = unsafe { self.client.Stop() };
+    }
+}
+
+/// Plays sound on the default output, in the format of the mixer.
+pub struct Output {
+    client: IAudioClient,
+    render: IAudioRenderClient,
+    id: Option<String>,
+}
+
+impl Output {
+    pub fn open() -> windows::core::Result<Self> {
+        unsafe {
+            let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device = en.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1_000_000, 0, &FORMAT, None)?;
+            let render = client.GetService()?;
+            client.Start()?;
+            Ok(Self { client, render, id: id_of(&device) })
+        }
+    }
+
+    /// How many frames can be written so that no more than `ahead` are waiting.
+    pub fn room(&self, ahead: usize) -> windows::core::Result<usize> {
+        let (size, waiting) = unsafe { (self.client.GetBufferSize()?, self.client.GetCurrentPadding()?) };
+        Ok(ahead.min(size as usize).saturating_sub(waiting as usize))
+    }
+
+    /// Not more than `room`.
+    pub fn write(&self, pcm: &[u8]) -> windows::core::Result<()> {
+        unsafe {
+            let frames = (pcm.len() / BLOCK) as u32;
+            let to = self.render.GetBuffer(frames)?;
+            std::ptr::copy_nonoverlapping(pcm.as_ptr(), to, frames as usize * BLOCK);
+            self.render.ReleaseBuffer(frames, 0)
+        }
+    }
+
+    /// Windows uses another output by now, or this one is gone.
+    pub fn outdated(&self) -> bool {
+        let now = default_output();
+        self.room(1).is_err() || (now.is_some() && now != self.id)
+    }
+}
+
+impl Drop for Output {
     fn drop(&mut self) {
         let _ = unsafe { self.client.Stop() };
     }
@@ -480,6 +530,74 @@ impl Meter {
     }
 }
 
+/// A short recording in memory: every source by itself, before its volume, all of the same length.
+pub struct Tape {
+    frames: usize,
+    length: usize,
+    tracks: BTreeMap<usize, (Channel, Vec<i16>)>,
+}
+
+impl Tape {
+    fn add(&mut self, source: usize, channel: &Channel, raw: &[i16]) {
+        let track = self.tracks.entry(source).or_insert_with(|| (channel.clone(), Vec::new()));
+        // Perhaps it joined late, or belongs to another app by now.
+        track.0 = channel.clone();
+        track.1.resize(self.frames * 2, 0);
+        track.1.extend_from_slice(raw);
+    }
+
+    /// Same length for all, and soft ends, because it is played in a loop.
+    fn finish(mut self) -> Self {
+        const SOFT: usize = RATE as usize / 200;
+        self.frames = self.length;
+        for (_, pcm) in self.tracks.values_mut() {
+            pcm.resize(self.length * 2, 0);
+            let soft = SOFT.min(self.length / 2);
+            for i in 0..soft {
+                for at in [i, self.length - 1 - i] {
+                    for v in &mut pcm[at * 2..at * 2 + 2] {
+                        *v = (*v as i32 * i as i32 / soft as i32) as i16;
+                    }
+                }
+            }
+        }
+        self
+    }
+
+    #[cfg(test)]
+    pub fn tracks(&self) -> impl Iterator<Item = (&Channel, &[i16])> {
+        self.tracks.values().map(|(c, pcm)| (c, &pcm[..]))
+    }
+}
+
+/// Plays a tape again and again through a mixer like the one of a recording.
+pub struct Loop {
+    tape: Tape,
+    pub mixer: Mixer,
+}
+
+impl Loop {
+    pub fn new(tape: Tape) -> Self {
+        let mut mixer = Mixer::new();
+        for (source, (channel, _)) in &tape.tracks {
+            mixer.start(*source);
+            mixer.set_channel(*source, channel.clone());
+        }
+        Self { tape, mixer }
+    }
+
+    pub fn next(&mut self, frames: usize, volumes: &Volumes) -> Vec<u8> {
+        let start = self.mixer.written;
+        for (source, (_, pcm)) in &self.tape.tracks {
+            let at = (start as usize % self.tape.frames) * 2;
+            let part = pcm.iter().cycle().skip(at).take(frames * 2).flat_map(|v| v.to_le_bytes()).collect();
+            self.mixer.add(*source, &Packet { start, pcm: part });
+        }
+        self.mixer.set_volumes(volumes);
+        self.mixer.take(false, start + frames as u64).map_or(Vec::new(), |p| p.pcm)
+    }
+}
+
 /// Adds up several sources to one track without gaps. Sources come and go while recording;
 /// without any source the track is silent.
 pub struct Mixer {
@@ -488,6 +606,7 @@ pub struct Mixer {
     pc: Fader,
     limiter: Limiter,
     meters: BTreeMap<Channel, Meter>,
+    tape: Option<Tape>,
     /// Length of the track so far, in frames.
     pub written: u64,
 }
@@ -499,6 +618,7 @@ impl Mixer {
             pc: Fader::new(),
             limiter: Limiter { gain: 1.0 },
             meters: BTreeMap::new(),
+            tape: None,
             written: 0,
         }
     }
@@ -514,15 +634,35 @@ impl Mixer {
         }
     }
 
-    pub fn set_pc_volume(&mut self, factor: f32) {
-        self.pc.set(factor);
+    /// Only what is mixed from now on.
+    pub fn set_volumes(&mut self, v: &Volumes) {
+        self.pc.set(v.pc.factor());
+        for w in self.waiting.values_mut() {
+            w.volume.set(match &w.channel {
+                Channel::Microphone => v.microphone.factor(),
+                Channel::App(id) => v.app(id),
+                Channel::Pc | Channel::Mix => 1.0,
+            });
+        }
     }
 
-    /// 1 leaves the sound exactly as it is.
-    pub fn set_volume(&mut self, source: usize, factor: f32) {
-        if let Some(w) = self.waiting.get_mut(&source) {
-            w.volume.set(factor);
-        }
+    /// Keeps the next part of every source in memory, besides the track.
+    pub fn record(&mut self, frames: usize) {
+        self.tape = Some(Tape { frames: 0, length: frames, tracks: BTreeMap::new() });
+    }
+
+    pub fn discard(&mut self) {
+        self.tape = None;
+    }
+
+    /// Frames until the tape is full.
+    pub fn missing(&self) -> Option<usize> {
+        self.tape.as_ref().map(|t| t.length.saturating_sub(t.frames))
+    }
+
+    /// The tape, once it is full.
+    pub fn recorded(&mut self) -> Option<Tape> {
+        self.tape.take_if(|t| t.frames >= t.length).map(Tape::finish)
     }
 
     pub fn stop(&mut self, source: usize) {
@@ -550,8 +690,13 @@ impl Mixer {
         let start = self.written;
         let pc: Vec<f32> = (0..n / 2).map(|_| self.pc.next()).collect();
         let mut sums: BTreeMap<Channel, Vec<i32>> = BTreeMap::from([(Channel::Mix, vec![0; n])]);
-        for w in self.waiting.values_mut() {
+        for (source, w) in &mut self.waiting {
             let have = w.pcm.len().min(n);
+            if let Some(t) = &mut self.tape {
+                let (a, b) = w.pcm.as_slices();
+                let a = &a[..a.len().min(have)];
+                t.add(*source, &w.channel, &[a, &b[..have - a.len()]].concat());
+            }
             let mut last = None;
             let mut sound = Vec::with_capacity(have);
             let mut raw = w.pcm.drain(..have);
@@ -576,6 +721,9 @@ impl Mixer {
                     self.meters.entry(channel).or_default().heard = last;
                 }
             }
+        }
+        if let Some(t) = &mut self.tape {
+            t.frames += n / 2;
         }
         for (channel, sum) in &sums {
             self.meters.entry(channel.clone()).or_default().add(start, sum);
@@ -668,30 +816,22 @@ pub mod tests {
         fn with(hz: f32, level: f32) -> Self {
             let stop = Arc::new(AtomicBool::new(false));
             let s = stop.clone();
-            let thread = std::thread::spawn(move || unsafe {
+            let thread = std::thread::spawn(move || {
                 let _com = ComMta::new();
-                let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
-                let client: IAudioClient = en.GetDefaultAudioEndpoint(eRender, eConsole).unwrap().Activate(CLSCTX_ALL, None).unwrap();
-                let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-                client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1_000_000, 0, &FORMAT, None).unwrap();
-                let render: IAudioRenderClient = client.GetService().unwrap();
-                let size = client.GetBufferSize().unwrap();
-                client.Start().unwrap();
+                let output = Output::open().unwrap();
                 let mut n = 0u32;
                 while !s.load(Ordering::Relaxed) {
-                    let free = size - client.GetCurrentPadding().unwrap();
-                    if free > 0 {
-                        let out = std::slice::from_raw_parts_mut(render.GetBuffer(free).unwrap() as *mut [i16; 2], free as usize);
-                        for o in out {
-                            let v = (n as f32 / RATE as f32 * hz * std::f32::consts::TAU).sin() * level;
-                            *o = [v as i16; 2];
-                            n = (n + 1) % RATE;
-                        }
-                        render.ReleaseBuffer(free, 0).unwrap();
+                    let mut pcm = Vec::new();
+                    for _ in 0..output.room(usize::MAX).unwrap() {
+                        let v = (n as f32 / RATE as f32 * hz * std::f32::consts::TAU).sin() * level;
+                        pcm.extend([v as i16; 2].iter().flat_map(|v| v.to_le_bytes()));
+                        n = (n + 1) % RATE;
+                    }
+                    if !pcm.is_empty() {
+                        output.write(&pcm).unwrap();
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                let _ = client.Stop();
             });
             Self(stop, Some(thread))
         }
@@ -851,6 +991,57 @@ pub mod tests {
         assert!(m.take(true, 99).is_none());
     }
 
+    impl Mixer {
+        fn set_volume(&mut self, source: usize, factor: f32) {
+            self.waiting.get_mut(&source).unwrap().volume.set(factor);
+        }
+    }
+
+    /// The loop sounds exactly like the recording it was made during.
+    #[test]
+    fn test_sounds_like_the_recording() {
+        use crate::model::Volume;
+        let volume = |percent| Volume { percent, muted: false };
+        let volumes = Volumes { microphone: volume(140), pc: volume(60), apps: [("a".into(), volume(30))].into() };
+        let mut m = Mixer::new();
+        for (source, channel) in [Channel::Microphone, Channel::App("a".into()), Channel::App("b".into())].into_iter().enumerate() {
+            m.start(source);
+            m.set_channel(source, channel);
+        }
+        let sound = |source: usize, n: u64| ((n as f32 * (source as f32 + 1.0) * 0.05).sin() * 14_000.0) as i16;
+        let mut recording = Vec::new();
+        let mut tape = None;
+        for start in (0..12_000).step_by(480) {
+            if start == 960 {
+                m.record(9_600);
+                // Leaves during the test, the tape stays complete.
+            } else if start == 4_800 {
+                m.stop(2);
+            }
+            for source in 0..3 {
+                let pcm: Vec<i16> = (start..start + 480).flat_map(|n| [sound(source, n); 2]).collect();
+                m.add(source, &Packet { start, ..packet(&pcm) });
+            }
+            m.set_volumes(&volumes);
+            recording.extend(m.take(false, 0).unwrap().pcm);
+            tape = tape.or_else(|| m.recorded());
+        }
+        let tape = tape.unwrap();
+        assert!(m.missing().is_none() && tape.tracks().count() == 3);
+        assert!(tape.tracks().all(|(_, pcm)| pcm.len() == 19_200));
+        // Without the volumes.
+        assert_eq!(tape.tracks().next().unwrap().1[5_000], sound(0, 960 + 2_500));
+        let mut again = Loop::new(tape);
+        let played: Vec<u8> = (0..45).flat_map(|_| again.next(441, &volumes)).collect();
+        // Apart from the soft ends. The second round is the same as the first.
+        let range = 480 * BLOCK..9_100 * BLOCK;
+        assert!(played[range.clone()] == recording[960 * BLOCK..][range.clone()]);
+        assert!(played[9_600 * BLOCK..][range.clone()] == played[range]);
+        // Muted while playing: silent after the fade.
+        let muted = Volumes { microphone: Volume { percent: 100, muted: true }, pc: Volume { percent: 0, muted: false }, apps: BTreeMap::new() };
+        assert!(again.next(2_000, &muted)[960 * BLOCK..].iter().all(|b| *b == 0));
+    }
+
     #[test]
     fn volume_is_exact_and_changes_without_a_jump() {
         let mut m = Mixer::new();
@@ -899,7 +1090,7 @@ pub mod tests {
             m.start(source);
             m.set_channel(source, channel);
         }
-        m.set_pc_volume(0.5);
+        m.pc.set(0.5);
         m.set_volume(3, 0.0);
         // One second: the microphone is loud only in the first half, app b has its volume at 0.
         for start in (0..48_000).step_by(4_800) {

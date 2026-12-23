@@ -158,7 +158,7 @@ impl Session {
             paused: Duration::ZERO,
             webcam: cfg.webcam,
             apps: cfg.apps,
-            volumes: cfg.volumes,
+            volumes: cfg.sound.volumes,
         }
     }
     pub fn stop(&mut self) {
@@ -200,5 +200,38 @@ impl Session {
                 note: None,
             },
         }
+    }
+}
+
+/// Records and plays nothing, but behaves as if it did.
+pub struct SoundCheck {
+    start: Instant,
+    test: Option<Instant>,
+    apps: Vec<AppEntry>,
+    volumes: Volumes,
+}
+impl SoundCheck {
+    pub fn open(cfg: SoundConfig, apps: Vec<AppEntry>) -> Self {
+        Self { start: Instant::now(), test: None, apps, volumes: cfg.volumes }
+    }
+    pub fn update(&mut self, _cfg: SoundConfig) {}
+    pub fn set_volumes(&mut self, v: Volumes) {
+        self.volumes = v;
+    }
+    pub fn test(&mut self) {
+        self.test = Some(Instant::now());
+    }
+    pub fn stop(&mut self) {
+        self.test = None;
+    }
+    pub fn open_app(&mut self, _app: usize) {}
+    pub fn state(&self) -> CheckState {
+        let phase = match self.test.map(|t| t.elapsed().as_secs() as u32) {
+            None => CheckPhase::Live,
+            Some(s) if s < CHECK_SECONDS => CheckPhase::Recording(CHECK_SECONDS - s),
+            Some(_) => CheckPhase::Playing,
+        };
+        let levels = sample_levels(&self.apps, &self.volumes, self.start.elapsed().as_secs_f32());
+        CheckState { phase, levels: Some(levels), error: None }
     }
 }

@@ -7,6 +7,7 @@ mod clock;
 mod filter;
 mod overlay;
 mod session;
+mod soundcheck;
 mod stage;
 mod thumbs;
 mod webcam;
@@ -14,6 +15,7 @@ mod webcam;
 pub use apps::{AppEvent, load_apps};
 pub use audio::audio_devices;
 pub use session::Session;
+pub use soundcheck::SoundCheck;
 pub use thumbs::Thumbnails;
 pub use webcam::{Camera, webcams};
 

@@ -256,6 +256,42 @@ impl Volumes {
     }
 }
 
+/// What is recorded and how loud, for the sound check and for a recording.
+#[derive(Clone, PartialEq, Debug)]
+pub struct SoundConfig {
+    /// `None` = without microphone.
+    pub microphone: Option<Device>,
+    pub system_audio: bool,
+    pub sound_from: SoundFrom,
+    pub volumes: Volumes,
+}
+
+impl SoundConfig {
+    pub fn new(s: &Settings, apps: &[AppEntry]) -> Self {
+        Self { microphone: s.microphone().cloned(), system_audio: s.system_audio, sound_from: s.sound_from, volumes: Volumes::new(s, apps) }
+    }
+}
+
+/// Length of the test in the sound check.
+pub const CHECK_SECONDS: u32 = 10;
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum CheckPhase {
+    #[default]
+    Live,
+    /// Seconds that are left.
+    Recording(u32),
+    /// The test runs in a loop; nothing is recorded meanwhile.
+    Playing,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CheckState {
+    pub phase: CheckPhase,
+    pub levels: Option<Levels>,
+    pub error: Option<String>,
+}
+
 /// How loud something is right now, after its volume.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Level {
@@ -792,12 +828,8 @@ pub struct SessionConfig {
     pub apps: Vec<AppEntry>,
     pub taskbar: bool,
     pub cursor: bool,
-    /// `None` = without microphone.
-    pub audio: Option<Device>,
-    pub system_audio: bool,
-    pub sound_from: SoundFrom,
-    /// At the start; changes come through `Session::set_volumes`.
-    pub volumes: Volumes,
+    /// Volumes at the start; changes come through `Session::set_volumes`.
+    pub sound: SoundConfig,
     pub webcam: Webcam,
     pub layout: FrameLayout,
     /// Visible around the display if it does not fill the video.

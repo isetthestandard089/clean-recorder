@@ -7,13 +7,14 @@ use super::audio::{self, Channel, Input, Mixer, Packet, Recorder};
 use super::clock::Clock;
 use super::filter::{Filter, Program};
 use super::webcam::{CameraFrame, LiveWebcam};
-use crate::model::{ALL_SOUND_HINT, AUDIO_BITRATE, AppSound, Levels, SessionConfig, SoundFrom, Volumes, Webcam};
+use crate::model::{ALL_SOUND_HINT, AUDIO_BITRATE, AppSound, Levels, SessionConfig, SoundConfig, SoundFrom, Volumes, Webcam};
 use image::RgbaImage;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Foundation::Metadata::ApiInformation;
 use windows::Graphics::Capture::*;
@@ -642,10 +643,10 @@ struct Track {
 }
 
 /// All sound sources, mixed to one track. Players and platforms use only the first track.
-struct Sound {
+pub struct Sound {
     tracks: Vec<Track>,
     next_id: usize,
-    mixer: Mixer,
+    pub mixer: Mixer,
     clock: Arc<Clock>,
     filter: Arc<Filter>,
     volumes: Volumes,
@@ -655,11 +656,13 @@ struct Sound {
     /// Record only the apps in the video.
     watch: Option<Watch>,
     check: Option<Check>,
+    /// Sources that are just being closed.
+    closing: Vec<JoinHandle<()>>,
 }
 
 impl Sound {
-    /// Before the recording: waits for the devices and reports errors.
-    fn open(cfg: &SessionConfig, clock: &Arc<Clock>, filter: &Arc<Filter>) -> Res<Self> {
+    /// Does not wait for the devices; they join as soon as they are ready.
+    pub fn new(cfg: &SoundConfig, clock: &Arc<Clock>, filter: &Arc<Filter>) -> Self {
         let mut s = Self {
             tracks: Vec::new(),
             next_id: 0,
@@ -671,8 +674,15 @@ impl Sound {
             everything: false,
             watch: None,
             check: None,
+            closing: Vec::new(),
         };
         s.change(cfg);
+        s
+    }
+
+    /// Before the recording: waits for the devices and reports errors.
+    fn open(cfg: &SoundConfig, clock: &Arc<Clock>, filter: &Arc<Filter>) -> Res<Self> {
+        let mut s = Self::new(cfg, clock, filter);
         let begin = Instant::now();
         loop {
             s.follow();
@@ -692,13 +702,13 @@ impl Sound {
     }
 
     /// Only changes how loud the sources are mixed; none of them is opened again.
-    fn set_volumes(&mut self, volumes: Volumes) {
+    pub fn set_volumes(&mut self, volumes: Volumes) {
         self.volumes = volumes;
     }
 
     /// Takes over the settings, also while recording. The volumes come through `set_volumes`.
-    fn change(&mut self, cfg: &SessionConfig) {
-        self.microphone = cfg.audio.clone().map(Input::Microphone);
+    pub fn change(&mut self, cfg: &SoundConfig) {
+        self.microphone = cfg.microphone.clone().map(Input::Microphone);
         self.everything = cfg.system_audio && cfg.sound_from == SoundFrom::All;
         let by_app = cfg.system_audio && cfg.sound_from == SoundFrom::Apps;
         if by_app != self.watch.is_some() {
@@ -735,8 +745,9 @@ impl Sound {
         for t in self.tracks.extract_if(.., |t| !wanted.contains(&t.input)) {
             mixer.stop(t.id);
             // Closing takes a moment; the picture must not wait for it.
-            std::thread::spawn(move || drop(t));
+            self.closing.push(std::thread::spawn(move || t.close()));
         }
+        self.closing.retain(|t| !t.is_finished());
         for input in wanted.into_iter().filter(|_| open) {
             if let Some(t) = self.tracks.iter_mut().find(|t| t.input == input) {
                 // Perhaps the process belongs to another app by now.
@@ -779,7 +790,7 @@ impl Sound {
         }
     }
 
-    fn error(&self) -> Option<String> {
+    pub fn error(&self) -> Option<String> {
         self.tracks.iter().find_map(Track::error)
     }
 
@@ -788,44 +799,46 @@ impl Sound {
     }
 
     /// The next part of the mixed track; with `rest` everything that is left.
-    fn next(&mut self, rest: bool) -> Option<Packet> {
+    pub fn next(&mut self, rest: bool) -> Option<Packet> {
         if !rest {
             self.follow();
             self.poll();
         }
         let confirmed = self.check.as_ref().map_or(0, |c| c.until);
-        self.mixer.set_pc_volume(self.volumes.pc.factor());
         for t in &mut self.tracks {
             let Sounding::On(r) = &t.state else { continue };
-            let (channel, volume) = match &t.input {
-                Input::Microphone(_) => (Channel::Microphone, self.volumes.microphone.factor()),
-                Input::System => (Channel::Pc, 1.0),
-                Input::App(p) => (Channel::App(p.app.clone()), self.volumes.app(&p.app)),
+            let channel = match &t.input {
+                Input::Microphone(_) => Channel::Microphone,
+                Input::System => Channel::Pc,
+                Input::App(p) => Channel::App(p.app.clone()),
             };
             self.mixer.set_channel(t.id, channel);
-            self.mixer.set_volume(t.id, volume);
             t.held.extend(r.packets.try_iter());
             let until = if matches!(t.input, Input::App(_)) { confirmed } else { u64::MAX };
             while let Some(p) = t.held.pop_front_if(|p| p.end() <= until) {
                 self.mixer.add(t.id, &p);
             }
         }
+        self.mixer.set_volumes(&self.volumes);
         self.mixer.take(rest, frames(&self.clock))
     }
 
     /// How loud everything is right now. Sound that no check has confirmed is not part of it.
-    fn levels(&self) -> Levels {
+    pub fn levels(&self) -> Levels {
         // Long enough for the next check to be finished.
         const LATER: u64 = audio::RATE as u64 * 2 / 5;
         let at = frames(&self.clock).saturating_sub(LATER);
-        let level = |c: Channel| self.mixer.level(&c, at);
-        let apps = self.check.iter().flat_map(|c| &c.apps);
-        Levels {
-            mix: level(Channel::Mix),
-            microphone: level(Channel::Microphone),
-            pc: level(Channel::Pc),
-            apps: apps.map(|(id, state)| (id.clone(), (state.clone(), level(Channel::App(id.clone()))))).collect(),
-            all_sound: self.hint().is_some(),
+        levels_of(&self.mixer, self.check.iter().flat_map(|c| &c.apps), at, self.hint().is_some())
+    }
+
+    /// Returns only after every device is closed.
+    pub fn close(mut self) {
+        self.watch = None;
+        for t in self.tracks.drain(..) {
+            self.closing.push(std::thread::spawn(move || t.close()));
+        }
+        for t in self.closing {
+            let _ = t.join();
         }
     }
 
@@ -849,7 +862,26 @@ impl Sound {
     }
 }
 
+/// `at`: position in the track of the mixer.
+pub fn levels_of<'a>(mixer: &Mixer, apps: impl Iterator<Item = (&'a String, &'a AppSound)>, at: u64, all_sound: bool) -> Levels {
+    let level = |c: Channel| mixer.level(&c, at);
+    Levels {
+        mix: level(Channel::Mix),
+        microphone: level(Channel::Microphone),
+        pc: level(Channel::Pc),
+        apps: apps.map(|(id, state)| (id.clone(), (state.clone(), level(Channel::App(id.clone()))))).collect(),
+        all_sound,
+    }
+}
+
 impl Track {
+    /// Also waits for a device that is still being opened.
+    fn close(self) {
+        if let Sounding::Opening(rx) = &self.state {
+            drop(rx.recv());
+        }
+    }
+
     fn error(&self) -> Option<String> {
         match (&self.state, &self.input) {
             (Sounding::Failed(_), Input::App(p)) => Some(format!("Cannot record the sound of {}", p.name)),
@@ -884,7 +916,7 @@ pub fn record(
         None => Converter::new(&gpu, &clean, source.size, cfg.layout.src, cfg.out_size, cfg.fps, Colors::Video)?,
     };
     let clock = Arc::new(Clock::default());
-    let mut sound = Sound::open(&cfg, &clock, filter)?;
+    let mut sound = Sound::open(&cfg.sound, &clock, filter)?;
     let writer = match Writer::new(&gpu, path, &cfg, true, 1) {
         Ok(w) => w,
         // Some graphics cards reject the size or format; the processor does the work then.
@@ -905,7 +937,7 @@ pub fn record(
     while !control.stop.load(Ordering::Relaxed) {
         if let Some(new) = control.update.lock().unwrap().take() {
             source.show_cursor(new.cursor);
-            sound.change(&new);
+            sound.change(&new.sound);
             if let (Some(c), Some(img)) = (&composer, &new.background)
                 && !cfg.background.as_ref().is_some_and(|old| Arc::ptr_eq(old, img))
             {
@@ -1056,10 +1088,7 @@ mod tests {
             apps: Vec::new(),
             taskbar: false,
             cursor: false,
-            audio: None,
-            system_audio: true,
-            sound_from: SoundFrom::All,
-            volumes: Volumes::default(),
+            sound: SoundConfig { microphone: None, system_audio: true, sound_from: SoundFrom::All, volumes: Volumes::default() },
             webcam: Webcam::default(),
             layout: FrameLayout::new(display, out_size, fit, 0.0),
             background: Some(Arc::new(image::RgbaImage::from_pixel(out_size.0, out_size.1, image::Rgba([0, 0, 200, 255])))),
@@ -1165,19 +1194,19 @@ mod tests {
         let _rt = Runtime::new().unwrap();
         let gpu = Gpu::new().unwrap();
         let mut cfg = config(Format::Square, Fit::Whole);
-        cfg.system_audio = false;
+        cfg.sound.system_audio = false;
         let mut c = Composer::new(&gpu, &display(&gpu), (1920, 1080), &cfg).unwrap();
         let conv = c.converter(&gpu).unwrap();
         let path = dir.join("Sound.mp4");
         let writer = Writer::new(&gpu, &path, &cfg, true, 1).or_else(|_| Writer::new(&gpu, &path, &cfg, false, 1)).unwrap();
         let clock = Arc::new(Clock::default());
-        let mut sound = Sound::open(&cfg, &clock, &Arc::new(Filter::new(&[]))).unwrap();
+        let mut sound = Sound::open(&cfg.sound, &clock, &Arc::new(Filter::new(&[]))).unwrap();
         let _tone = audio::tests::Tone::play();
         let mut seen = Vec::new();
         for n in 0..240u64 {
             if n % 80 == 40 {
-                cfg.system_audio = !cfg.system_audio;
-                sound.change(&cfg);
+                cfg.sound.system_audio = !cfg.sound.system_audio;
+                sound.change(&cfg.sound);
             }
             clock.run(Instant::now());
             c.run(&gpu, None).unwrap();
@@ -1210,12 +1239,12 @@ mod tests {
     fn only_allowed_apps_are_heard() {
         let _rt = Runtime::new().unwrap();
         let mut cfg = config(Format::Square, Fit::Whole);
-        cfg.sound_from = SoundFrom::Apps;
+        cfg.sound.sound_from = SoundFrom::Apps;
         cfg.apps = vec![player("first", WindowMode::Open), player("second", WindowMode::Off)];
         let _first = Player::start("first", 700, None);
         let filter = Arc::new(Filter::new(&cfg.apps));
         let clock = Arc::new(Clock::default());
-        let mut sound = Sound::open(&cfg, &clock, &filter).unwrap();
+        let mut sound = Sound::open(&cfg.sound, &clock, &filter).unwrap();
         clock.run(Instant::now());
         let mut pcm = Vec::new();
         let mut seen = 0;
@@ -1230,7 +1259,7 @@ mod tests {
             if cfg.apps[1].choice.window != window {
                 cfg.apps[1].choice.window = window;
                 filter.set_modes(&cfg.apps);
-                sound.change(&cfg);
+                sound.change(&cfg.sound);
             }
             if let Some(p) = sound.next(false) {
                 assert_eq!(p.start as usize, pcm.len() / audio::BLOCK);
@@ -1276,7 +1305,7 @@ mod tests {
     fn child_processes_are_heard_unless_hidden() {
         let _rt = Runtime::new().unwrap();
         let mut cfg = config(Format::Square, Fit::Whole);
-        cfg.sound_from = SoundFrom::Apps;
+        cfg.sound.sound_from = SoundFrom::Apps;
         cfg.apps = vec![player("parent", WindowMode::Open), player("child", WindowMode::Off)];
         let _both = Player::start("parent", 850, Some(("child", 1550)));
         std::thread::sleep(Duration::from_millis(1000));
@@ -1286,7 +1315,7 @@ mod tests {
             let filter = Arc::new(Filter::new(&cfg.apps[..known]));
             let begin = Instant::now();
             println!("{} trees, checked in {:?}", filter.audible().len(), begin.elapsed());
-            let mut sound = Sound::open(&cfg, &clock, &filter).unwrap();
+            let mut sound = Sound::open(&cfg.sound, &clock, &filter).unwrap();
             clock.run(Instant::now());
             let mut pcm = Vec::new();
             while clock.position(Instant::now()).unwrap() < 1.5 {
@@ -1311,9 +1340,9 @@ mod tests {
         let program = |pid, app: &str| Program { pid, created: Some(1), app: app.into(), name: "Same name".into() };
         let clock = Arc::new(Clock::default());
         let mut cfg = config(Format::Square, Fit::Whole);
-        cfg.system_audio = false;
-        cfg.volumes = Volumes { microphone: volume(50), pc: volume(100), apps: [("b".into(), volume(20))].into() };
-        let mut s = Sound::open(&cfg, &clock, &Arc::new(Filter::new(&[]))).unwrap();
+        cfg.sound.system_audio = false;
+        cfg.sound.volumes = Volumes { microphone: volume(50), pc: volume(100), apps: [("b".into(), volume(20))].into() };
+        let mut s = Sound::open(&cfg.sound, &clock, &Arc::new(Filter::new(&[]))).unwrap();
         let microphone = Input::Microphone(Device { id: "m".into(), name: "Mic".into() });
         s.microphone = Some(microphone.clone());
         let inputs = [microphone, Input::App(program(1, "a")), Input::App(program(2, "a")), Input::App(program(3, "b"))];
@@ -1339,7 +1368,7 @@ mod tests {
             i16::from_le_bytes(p.pcm[p.pcm.len() - 2..].try_into().unwrap())
         };
         assert_eq!(play(&mut s), 500 + 5000 + 1000);
-        let mut volumes = cfg.volumes.clone();
+        let mut volumes = cfg.sound.volumes.clone();
         // One slider for both processes of the app.
         volumes.apps.insert("a".into(), volume(10));
         s.set_volumes(volumes.clone());
@@ -1363,8 +1392,8 @@ mod tests {
         let program = |pid| Program { pid, created: Some(1), app: "app".into(), name: "App".into() };
         let clock = Arc::new(Clock::default());
         let mut cfg = config(Format::Square, Fit::Whole);
-        cfg.system_audio = false;
-        let mut s = Sound::open(&cfg, &clock, &Arc::new(Filter::new(&[]))).unwrap();
+        cfg.sound.system_audio = false;
+        let mut s = Sound::open(&cfg.sound, &clock, &Arc::new(Filter::new(&[]))).unwrap();
         let (tx, packets) = channel();
         s.tracks.push(Track { id: 7, input: Input::App(program(5)), state: Sounding::On(Recorder::fake(packets)), held: VecDeque::new() });
         s.mixer.start(7);
@@ -1413,7 +1442,7 @@ mod tests {
             });
             let writer = writer.unwrap();
             let clock = Arc::new(Clock::default());
-            let mut sound = Sound::open(&cfg, &clock, &Arc::new(Filter::new(&[]))).unwrap();
+            let mut sound = Sound::open(&cfg.sound, &clock, &Arc::new(Filter::new(&[]))).unwrap();
             let _tone = audio::tests::Tone::play();
             let mut written = 0;
             for n in 0..120u64 {

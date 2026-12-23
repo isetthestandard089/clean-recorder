@@ -1,7 +1,7 @@
 //! The user interface.
 
 use crate::model::*;
-use crate::platform::{self, AppEvent, Camera, Session, Thumbnails};
+use crate::platform::{self, AppEvent, Camera, Session, SoundCheck, Thumbnails};
 use crate::theme::{self, Height, Icon, bold, caption, heading, heavy, line, muted, palette, pill, regular, round, segmented, switch, video};
 use crate::wallpaper;
 use eframe::egui::{
@@ -109,6 +109,8 @@ pub struct App {
     save_as: Option<String>,
     focus_name: bool,
     confirm_delete: bool,
+    /// Open sound check, and what it knows already.
+    check: Option<(SoundCheck, SoundConfig)>,
     /// A menu covers the preview; live thumbnails would be drawn on top of it.
     overlay: bool,
     /// Main window before the recording: size, position in desktop pixels, maximized.
@@ -254,6 +256,7 @@ impl App {
             save_as: None,
             focus_name: false,
             confirm_delete: false,
+            check: None,
             overlay: false,
             restore: None,
             before: None,
@@ -352,7 +355,7 @@ impl App {
                 self.confirm_delete = true;
             }
         });
-        self.overlay = open || self.save_as.is_some() || self.confirm_delete;
+        self.overlay = open || self.save_as.is_some() || self.confirm_delete || self.check.is_some();
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -415,6 +418,75 @@ impl App {
             });
             if modal.should_close() {
                 self.confirm_delete = false;
+            }
+        }
+    }
+
+    fn open_sound_check(&mut self) {
+        let cfg = SoundConfig::new(&self.settings, &self.apps);
+        self.opening.clear();
+        self.msg = Message::info("");
+        self.check = Some((SoundCheck::open(cfg.clone(), self.apps.clone()), cfg));
+    }
+
+    /// The same rows as in the control window, and a test that can be listened to.
+    fn sound_check(&mut self, ctx: &egui::Context) {
+        let Some((mut check, known)) = self.check.take() else { return };
+        let state = check.state();
+        let style = Frame::popup(&ctx.style()).inner_margin(Margin::same(24)).corner_radius(CornerRadius::same(theme::CARD as u8));
+        let mut done = false;
+        let modal = egui::Modal::new("sound-check".into()).frame(style).show(ctx, |ui| {
+            ui.set_width(420.0);
+            heading(ui, "Sound check");
+            let live = state.phase == CheckPhase::Live;
+            let what = match state.phase {
+                CheckPhase::Live => "Set the volumes, then record a test to hear how your video will sound.".to_string(),
+                CheckPhase::Recording(1) => "Recording the test, 1 second left. Talk and let your apps play.".into(),
+                CheckPhase::Recording(n) => format!("Recording the test, {n} seconds left. Talk and let your apps play."),
+                CheckPhase::Playing => "Your test plays in a loop. Move the sliders to hear the difference.".into(),
+            };
+            ui.add(egui::Label::new(muted(ui, what)).wrap());
+            if let Some(e) = state.error.as_ref().or(Some(&self.msg.text).filter(|_| self.msg.error)) {
+                theme::warning(ui, e);
+            }
+            ui.add_space(2.0);
+            let height = (ctx.content_rect().height() - 300.0).clamp(200.0, 560.0);
+            egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
+                Frame::new().inner_margin(Margin { left: 6, right: 14, top: 4, bottom: 10 }).show(ui, |ui| {
+                    if let Some(app) = self.sound_settings(ui, state.levels.as_ref(), live) {
+                        check.open_app(app);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let sound = self.settings.microphone().is_some() || self.settings.system_audio;
+                if live {
+                    let r = ui.add_enabled(sound, pill("Record test"));
+                    if r.on_hover_text(format!("{CHECK_SECONDS} seconds, only kept until you close this window")).clicked() {
+                        check.test();
+                    }
+                } else if ui.add(pill(if state.phase == CheckPhase::Playing { "Stop" } else { "Cancel" })).clicked() {
+                    check.stop();
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| done = ui.add(pill("Done")).clicked());
+            });
+        });
+        let cfg = SoundConfig::new(&self.settings, &self.apps);
+        if cfg != known {
+            self.dirty = true;
+            if cfg.volumes != known.volumes {
+                check.set_volumes(cfg.volumes.clone());
+            }
+            if (&cfg.microphone, cfg.system_audio, cfg.sound_from) != (&known.microphone, known.system_audio, known.sound_from) {
+                check.update(cfg.clone());
+            }
+        }
+        // Closing releases microphone and apps.
+        if !done && !modal.should_close() {
+            self.check = Some((check, cfg));
+            if ctx.input(|i| i.viewport().minimized != Some(true)) {
+                ctx.request_repaint_after(Duration::from_millis(33));
             }
         }
     }
@@ -657,9 +729,7 @@ impl App {
         Ok(SessionConfig {
             background: scenery.background.clone(),
             layout,
-            system_audio: s.system_audio,
-            sound_from: s.sound_from,
-            volumes: Volumes::new(s, &self.apps),
+            sound: SoundConfig::new(s, &self.apps),
             webcam: s.webcam.clone(),
             label_dark: scenery.dark,
             label_shadow: matches!(s.wallpaper, Wallpaper::File(_)),
@@ -667,7 +737,6 @@ impl App {
             apps: self.apps.clone(),
             taskbar: s.taskbar,
             cursor: s.cursor,
-            audio: s.microphone().cloned(),
             out_size,
             fps: s.fps,
             bitrate: s.quality.bitrate(out_size.0, out_size.1, s.fps),
@@ -694,11 +763,12 @@ impl App {
                 return;
             }
         };
-        // The recording needs the webcam for itself.
+        // The recording needs the webcam, the microphone and the apps for itself.
         self.camera = None;
+        self.check = None;
         self.thumbs.clear();
         self.recording = record;
-        self.volumes = cfg.volumes.clone();
+        self.volumes = cfg.sound.volumes.clone();
         self.before = Some((self.settings.clone(), self.apps.iter().map(|a| a.choice).collect()));
         self.page = Page::Apps;
         self.opening.clear();
@@ -943,7 +1013,7 @@ impl App {
                             Page::Sound => {
                                 let running = matches!(state, SessionState::Running { paused: false, .. });
                                 let levels = self.session.as_ref().filter(|_| running).and_then(|s| s.levels());
-                                if let Some(app) = self.sound_settings(ui, levels.as_ref())
+                                if let Some(app) = self.sound_settings(ui, levels.as_ref(), true)
                                     && let Some(s) = &mut self.session
                                 {
                                     s.open_app(app);
@@ -971,8 +1041,8 @@ impl App {
     }
 
     /// Volume and level of every sound source. `levels`: `None` while nothing is recorded.
-    /// Returns an app that is to be started.
-    fn sound_settings(&mut self, ui: &mut Ui, levels: Option<&Levels>) -> Option<usize> {
+    /// `free`: other sources can be chosen. Returns an app that is to be started.
+    fn sound_settings(&mut self, ui: &mut Ui, levels: Option<&Levels>, free: bool) -> Option<usize> {
         let meter = |ui: &mut Ui, name: &str, level: Option<Level>| {
             let l = level.unwrap_or_default();
             theme::meter(ui, l.peak, l.loud, name);
@@ -981,17 +1051,18 @@ impl App {
         caption(ui, "Everything together");
         meter(ui, "Everything together", levels.map(|l| l.mix));
         ui.add_space(4.0);
-        self.microphone_picker(ui, 230.0);
+        ui.add_enabled_ui(free, |ui| self.microphone_picker(ui, 230.0));
         if self.settings.microphone().is_some() {
             volume(ui, &mut self.settings.mic_volume, "Microphone");
             meter(ui, "Microphone", levels.map(|l| l.microphone));
         }
         ui.add_space(4.0);
-        self.dirty |= theme::switch_row(ui, &mut self.settings.system_audio, "PC sound");
+        ui.add_enabled_ui(free, |ui| self.dirty |= theme::switch_row(ui, &mut self.settings.system_audio, "PC sound"));
         if !self.settings.system_audio {
             return None;
         }
-        self.dirty |= segmented(ui, &SoundFrom::ALL.map(|s| (s, s.label().to_string())), &mut self.settings.sound_from, 13.0);
+        let from = SoundFrom::ALL.map(|s| (s, s.label().to_string()));
+        ui.add_enabled_ui(free, |ui| self.dirty |= segmented(ui, &from, &mut self.settings.sound_from, 13.0));
         volume(ui, &mut self.settings.pc_volume, "PC sound");
         meter(ui, "PC sound", levels.map(|l| l.pc));
 
@@ -1353,6 +1424,11 @@ impl App {
                 self.webcam_size(ui);
             }
         });
+        ui.add_space(4.0);
+        let ready = self.listed;
+        if ui.add_enabled(ready, pill("Sound check").small()).on_hover_text("Volume of every app, live levels and a test").clicked() {
+            self.open_sound_check();
+        }
     }
 
     /// Preview of the video with messages and details below.
@@ -1724,6 +1800,7 @@ impl eframe::App for App {
             return;
         }
         self.dialogs(ctx);
+        self.sound_check(ctx);
 
         if self.dirty {
             self.dirty = false;
@@ -1736,6 +1813,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.thumbs.clear();
         self.session = None;
+        self.check = None;
     }
 }
 
