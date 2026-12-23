@@ -446,6 +446,10 @@ impl App {
                 CheckPhase::Playing => "Your test plays in a loop. Move the sliders to hear the difference.".into(),
             };
             ui.add(egui::Label::new(muted(ui, what)).wrap());
+            if state.phase == CheckPhase::Playing {
+                // The apps go on playing, and nobody could tell them from the test.
+                ui.add(egui::Label::new(RichText::new("Pause the sound in your apps now, so that you hear only the test.").font(bold(14.0))).wrap());
+            }
             if let Some(e) = state.error.as_ref().or(Some(&self.msg.text).filter(|_| self.msg.error)) {
                 theme::warning(ui, e);
             }
