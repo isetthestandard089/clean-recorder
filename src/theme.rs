@@ -865,7 +865,7 @@ fn slider_in_steps(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive
 
 /// Loudspeaker, crossed out while muted.
 pub fn mute(ui: &mut Ui, muted: &mut bool, name: &str) -> bool {
-    let (rect, r) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(Vec2::splat(MUTE), Sense::click());
     if r.clicked() {
         *muted = !*muted;
     }
@@ -876,9 +876,34 @@ pub fn mute(ui: &mut Ui, muted: &mut bool, name: &str) -> bool {
     r.on_hover_text(if *muted { "Unmute" } else { "Mute" }).clicked()
 }
 
+/// Room on the right of a volume for its value, below it for the mark of a level that is too loud.
+const VALUE: f32 = 80.0;
+const MUTE: f32 = 32.0;
+
+/// Level below a volume, `peak` 1 is the limit. Too loud is a sign with text, not a color.
+pub fn meter(ui: &mut Ui, peak: f32, loud: bool, name: &str) {
+    let c = palette(ui);
+    // In decibels, like the ear: half the bar is still quite loud.
+    const LOWEST: f32 = -54.0;
+    let share = (1.0 - 20.0 * peak.max(1e-6).log10() / LOWEST).clamp(0.0, 1.0);
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+    let text = format!("{name}: level {:.0}%{}", share * 100.0, if loud { ", too loud" } else { "" });
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::ProgressIndicator, true, &text));
+    let bar = Rect::from_min_max(pos2(rect.left() + MUTE + 10.0, rect.center().y - 5.0), pos2(rect.right() - VALUE - 10.0, rect.center().y + 5.0));
+    inset(ui.painter(), bar, PILL);
+    let full = bar.shrink(3.0);
+    let level = Rect::from_min_size(full.min, vec2(full.width() * share, full.height()));
+    ui.painter().rect_filled(level, 2.0, c.ink);
+    if loud {
+        let text = ui.painter().layout_no_wrap("Too loud".into(), bold(13.0), c.ink);
+        let left = rect.right() - text.size().x;
+        icon(ui.painter(), Icon::Warning, pos2(left - 11.0, rect.center().y), 13.0, c.ink);
+        ui.painter().galley(pos2(left, rect.center().y - text.size().y / 2.0), text, c.ink);
+    }
+}
+
 /// Mute button, slider and value. Uses the whole width.
 pub fn volume(ui: &mut Ui, percent: &mut u8, max: u8, muted: &mut bool, name: &str) -> bool {
-    const VALUE: f32 = 50.0;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         let mut changed = mute(ui, muted, name);

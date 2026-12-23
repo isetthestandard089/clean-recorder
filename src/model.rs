@@ -227,10 +227,45 @@ impl Volumes {
         Self { microphone: s.mic_volume, pc: s.pc_volume, apps: changed.map(|a| (a.id.clone(), a.choice.volume)).collect() }
     }
 
-    /// Volume of an app in the mix.
+    /// Volume of an app; the one of all PC sound comes on top.
     pub fn app(&self, id: &str) -> f32 {
-        self.apps.get(id).copied().unwrap_or_default().factor() * self.pc.factor()
+        self.apps.get(id).copied().unwrap_or_default().factor()
     }
+}
+
+/// How loud something is right now, after its volume.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Level {
+    /// 1 is the most the video can hold.
+    pub peak: f32,
+    /// Reached that a moment ago.
+    pub loud: bool,
+    /// Has played nothing for a while, whatever its volume.
+    pub quiet: bool,
+}
+
+/// What is heard of an app in the video.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub enum AppSound {
+    #[default]
+    NotRunning,
+    Running,
+    /// Another app has started it. Windows records both as one, with the volume of the other one.
+    With(String),
+    /// Runs, but Windows cannot separate it from an app that must not be heard.
+    Blocked,
+}
+
+/// Everything the sound page shows about a running recording.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Levels {
+    pub mix: Level,
+    pub microphone: Level,
+    pub pc: Level,
+    /// By `AppEntry::id`; an app that was just added is missing until the next check.
+    pub apps: BTreeMap<String, (AppSound, Level)>,
+    /// Windows cannot record single apps.
+    pub all_sound: bool,
 }
 
 /// Shown while recording if Windows is too old for `SoundFrom::Apps`.
@@ -873,20 +908,18 @@ mod tests {
     }
 
     #[test]
-    fn volume_of_an_app_follows_the_volume_of_all_pc_sound() {
+    fn volumes_are_kept_by_app() {
         let app = |id: &str, window, percent| AppEntry {
             id: id.into(),
             name: "Same name".into(),
             choice: Choice { window, volume: Volume { percent, muted: false }, ..Default::default() },
             ..Default::default()
         };
-        let mut s = Settings { pc_volume: Volume { percent: 50, muted: false }, ..Default::default() };
+        let s = Settings { pc_volume: Volume { percent: 50, muted: true }, ..Default::default() };
         let apps = [app("a", WindowMode::Open, 80), app("b", WindowMode::Launchable, 150), app("c", WindowMode::Off, 10)];
         let v = Volumes::new(&s, &apps);
-        assert_eq!((v.app("a"), v.app("b"), v.app("other")), (0.4, 0.75, 0.5));
+        assert_eq!((v.app("a"), v.app("b"), v.app("other"), v.pc.factor()), (0.8, 1.5, 1.0, 0.0));
         assert!(!v.apps.contains_key("c"));
-        s.pc_volume.muted = true;
-        assert_eq!(Volumes::new(&s, &apps).app("b"), 0.0);
         // Too much, for example from a file changed by hand.
         assert_eq!(Volume { percent: 255, muted: false }.factor(), 1.5);
     }

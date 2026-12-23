@@ -1,7 +1,7 @@
 //! Maps windows to apps and decides what may be visible in the video.
 
-use crate::model::{AppEntry, WindowMode};
-use std::collections::{HashMap, HashSet};
+use crate::model::{AppEntry, AppSound, WindowMode};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -98,9 +98,26 @@ struct Running {
     owner: Owner,
 }
 
+#[derive(Default)]
+struct Trees {
+    /// First process of each tree and its app.
+    roots: Vec<(usize, usize)>,
+    /// What is heard of each allowed app that is running.
+    apps: BTreeMap<usize, Heard>,
+}
+
+/// The best comes first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Heard {
+    Itself,
+    /// In the tree of another app.
+    With(usize),
+    Not,
+}
+
 /// Windows records a process only together with its whole tree. Finds the largest trees in which every
 /// process may be heard. If an allowed app has started a hidden one, only the other branches are left.
-fn audible_trees(list: &[Running], allowed: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
+fn audible_trees(list: &[Running], allowed: impl Fn(usize) -> bool) -> Trees {
     let index: HashMap<u32, usize> = list.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
     let parent = |i: usize| index.get(&list[i].parent).copied().filter(|&p| p != i);
     // Process ids are reused: a parent that started later is a stranger.
@@ -128,7 +145,29 @@ fn audible_trees(list: &[Running], allowed: impl Fn(usize) -> bool) -> Vec<(usiz
         }
     }
     let clean = |i: usize| apps[i].filter(|_| !mixed[i]);
-    (0..list.len()).filter(|&i| parent(i).and_then(clean).is_none()).filter_map(|i| Some((i, clean(i)?))).collect()
+    let above = |i: usize| parent(i).filter(|&p| clean(p).is_some());
+    let mut out = Trees::default();
+    for (i, app) in (0..list.len()).filter_map(|i| Some((i, apps[i]?))) {
+        let heard = if clean(i).is_none() {
+            Heard::Not
+        } else {
+            let mut root = i;
+            // Reused process ids can form a circle.
+            for _ in 0..list.len() {
+                root = above(root).unwrap_or(root);
+            }
+            match clean(root) {
+                Some(other) if other != app => Heard::With(other),
+                _ => Heard::Itself,
+            }
+        };
+        let best = out.apps.entry(app).or_insert(heard);
+        *best = heard.min(*best);
+        if clean(i).is_some() && above(i).is_none() {
+            out.roots.push((i, app));
+        }
+    }
+    out
 }
 
 /// Process id and parent process id of everything that is running.
@@ -472,6 +511,11 @@ impl Filter {
 
     /// The processes to record so that only apps set to "Open" or "On launch" are heard.
     pub fn audible(&self) -> Vec<Program> {
+        self.listen().0
+    }
+
+    /// The same, and what is heard of each of these apps, by id.
+    pub fn listen(&self) -> (Vec<Program>, BTreeMap<String, AppSound>) {
         let running = running_processes();
         {
             // The id of a process that has ended can be used by another one right away.
@@ -492,13 +536,28 @@ impl Filter {
                 Running { pid, parent, created: proc.created, owner }
             })
             .collect();
-        audible_trees(&list, |i| self.apps[i].mode() != WindowMode::Off)
+        let allowed = |i: usize| self.apps[i].mode() != WindowMode::Off;
+        let trees = audible_trees(&list, allowed);
+        let state = |i: usize| match trees.apps.get(&i) {
+            Some(Heard::Itself) => AppSound::Running,
+            Some(Heard::With(other)) => AppSound::With(self.apps[*other].name.clone()),
+            Some(Heard::Not) => AppSound::Blocked,
+            None => {
+                // The same program can be in the list twice, but its processes count only for one entry.
+                let same = |k: &usize| *k != i && !self.apps[i].exe.is_empty() && self.apps[*k].exe == self.apps[i].exe;
+                trees.apps.keys().copied().find(same).map_or(AppSound::NotRunning, |k| AppSound::With(self.apps[k].name.clone()))
+            }
+        };
+        let states = (0..self.apps.len()).filter(|&i| allowed(i)).map(|i| (self.apps[i].id.clone(), state(i))).collect();
+        let programs = trees
+            .roots
             .into_iter()
             .map(|(i, app)| {
                 let Known { id, name, .. } = &self.apps[app];
                 Program { pid: list[i].pid, created: list[i].created, app: id.clone(), name: name.clone() }
             })
-            .collect()
+            .collect();
+        (programs, states)
     }
 
     /// Title of the first window on the display that must not be in the video.
@@ -587,9 +646,37 @@ mod tests {
 
     /// Process id, parent process id and owner; the start time follows the process id.
     fn trees(list: &[(u32, u32, Owner)], allowed: &[usize]) -> Vec<(u32, usize)> {
-        let list: Vec<Running> =
-            list.iter().map(|&(pid, parent, owner)| Running { pid, parent, created: Some(pid as u64), owner }).collect();
-        audible_trees(&list, |a| allowed.contains(&a)).into_iter().map(|(i, a)| (list[i].pid, a)).collect()
+        let list = running(list);
+        audible_trees(&list, |a| allowed.contains(&a)).roots.into_iter().map(|(i, a)| (list[i].pid, a)).collect()
+    }
+
+    fn running(list: &[(u32, u32, Owner)]) -> Vec<Running> {
+        list.iter().map(|&(pid, parent, owner)| Running { pid, parent, created: Some(pid as u64), owner }).collect()
+    }
+
+    #[test]
+    fn every_app_knows_how_it_is_heard() {
+        let heard = |list: &[(u32, u32, Owner)], allowed: &[usize]| {
+            audible_trees(&running(list), |a| allowed.contains(&a)).apps.into_iter().collect::<Vec<_>>()
+        };
+        // App 0 has started app 1, app 2 runs by itself.
+        let list = [(20, 10, App(0)), (21, 20, App(1)), (22, 21, Parent), (30, 10, App(2))];
+        assert_eq!(heard(&list, &[0, 1, 2]), [(0, Heard::Itself), (1, Heard::With(0)), (2, Heard::Itself)]);
+        // Hidden: app 0 is silent as well, because Windows cannot leave app 1 out.
+        assert_eq!(heard(&list, &[0, 2]), [(0, Heard::Not), (2, Heard::Itself)]);
+        assert_eq!(heard(&list, &[1]), [(1, Heard::Itself)]);
+        // With a second process of its own, the volume of app 1 has an effect.
+        let list = [(20, 10, App(0)), (21, 20, App(1)), (30, 10, App(1))];
+        assert_eq!(heard(&list, &[0, 1]), [(0, Heard::Itself), (1, Heard::Itself)]);
+    }
+
+    #[test]
+    fn apps_that_do_not_run_are_listed() {
+        let missing = |id: &str, m| app(id, "C:\\Program Files\\Missing\\a\\missing.exe", m);
+        let f = Filter::new(&[missing("a", WindowMode::Open), missing("b", WindowMode::Launchable), missing("c", WindowMode::Off)]);
+        let (programs, apps) = f.listen();
+        assert!(programs.is_empty());
+        assert_eq!(apps.into_iter().collect::<Vec<_>>(), [("a".to_string(), AppSound::NotRunning), ("b".to_string(), AppSound::NotRunning)]);
     }
 
     use Owner::{App, Nobody, Parent};

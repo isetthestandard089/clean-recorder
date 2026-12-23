@@ -3,13 +3,13 @@
 //! The picture runs at a constant frame rate. If a window shows up that must not be in the
 //! video, the last clean frame stays until the window is gone.
 
-use super::audio::{self, Input, Mixer, Packet, Recorder};
+use super::audio::{self, Channel, Input, Mixer, Packet, Recorder};
 use super::clock::Clock;
 use super::filter::{Filter, Program};
 use super::webcam::{CameraFrame, LiveWebcam};
-use crate::model::{ALL_SOUND_HINT, AUDIO_BITRATE, SessionConfig, SoundFrom, Volumes, Webcam};
+use crate::model::{ALL_SOUND_HINT, AUDIO_BITRATE, AppSound, Levels, SessionConfig, SoundFrom, Volumes, Webcam};
 use image::RgbaImage;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -574,6 +574,8 @@ pub struct Control {
     pub update: Mutex<Option<SessionConfig>>,
     /// Changed volumes, also until they are taken over.
     pub volumes: Mutex<Option<Volumes>>,
+    /// How loud everything is; `None` before the first frame.
+    pub levels: Arc<Mutex<Option<Levels>>>,
 }
 
 enum Sounding {
@@ -591,6 +593,8 @@ struct Check {
     until: u64,
     /// `None`: Windows cannot separate sound by app.
     programs: Option<Vec<Program>>,
+    /// What is heard of each app in the video.
+    apps: BTreeMap<String, AppSound>,
 }
 
 /// Checks again and again in the background which processes may be heard. Ends when dropped.
@@ -612,8 +616,8 @@ impl Watch {
             loop {
                 // First the time, then the check: later sound is not confirmed yet.
                 let until = frames(&clock);
-                let programs = separate.then(|| filter.audible());
-                *out.lock().unwrap() = Some(Check { until, programs });
+                let (programs, apps) = separate.then(|| filter.listen()).unzip();
+                *out.lock().unwrap() = Some(Check { until, programs, apps: apps.unwrap_or_default() });
                 if !separate || stopped.recv_timeout(Self::PAUSE) != Err(RecvTimeoutError::Timeout) {
                     return;
                 }
@@ -790,13 +794,15 @@ impl Sound {
             self.poll();
         }
         let confirmed = self.check.as_ref().map_or(0, |c| c.until);
+        self.mixer.set_pc_volume(self.volumes.pc.factor());
         for t in &mut self.tracks {
             let Sounding::On(r) = &t.state else { continue };
-            let volume = match &t.input {
-                Input::Microphone(_) => self.volumes.microphone.factor(),
-                Input::System => self.volumes.pc.factor(),
-                Input::App(p) => self.volumes.app(&p.app),
+            let (channel, volume) = match &t.input {
+                Input::Microphone(_) => (Channel::Microphone, self.volumes.microphone.factor()),
+                Input::System => (Channel::Pc, 1.0),
+                Input::App(p) => (Channel::App(p.app.clone()), self.volumes.app(&p.app)),
             };
+            self.mixer.set_channel(t.id, channel);
             self.mixer.set_volume(t.id, volume);
             t.held.extend(r.packets.try_iter());
             let until = if matches!(t.input, Input::App(_)) { confirmed } else { u64::MAX };
@@ -805,6 +811,22 @@ impl Sound {
             }
         }
         self.mixer.take(rest, frames(&self.clock))
+    }
+
+    /// How loud everything is right now. Sound that no check has confirmed is not part of it.
+    fn levels(&self) -> Levels {
+        // Long enough for the next check to be finished.
+        const LATER: u64 = audio::RATE as u64 * 2 / 5;
+        let at = frames(&self.clock).saturating_sub(LATER);
+        let level = |c: Channel| self.mixer.level(&c, at);
+        let apps = self.check.iter().flat_map(|c| &c.apps);
+        Levels {
+            mix: level(Channel::Mix),
+            microphone: level(Channel::Microphone),
+            pc: level(Channel::Pc),
+            apps: apps.map(|(id, state)| (id.clone(), (state.clone(), level(Channel::App(id.clone()))))).collect(),
+            all_sound: self.hint().is_some(),
+        }
     }
 
     fn write(&mut self, writer: &Writer, rest: bool) -> Res<()> {
@@ -820,7 +842,7 @@ impl Sound {
         }
         // One last check confirms the end of the recording.
         self.watch = None;
-        if let Some(Check { until, programs: Some(list) }) = &mut self.check {
+        if let Some(Check { until, programs: Some(list), .. }) = &mut self.check {
             (*until, *list) = (u64::MAX, self.filter.audible());
             self.update_tracks(false);
         }
@@ -876,6 +898,7 @@ pub fn record(
     let mut blocked_since: Option<Instant> = None;
     let opened = Instant::now();
     let mut started = false;
+    let mut measured = Instant::now();
     let mut n = 0u64;
     let mut result = Ok(());
 
@@ -975,6 +998,11 @@ pub fn record(
         if let Err(e) = sound.write(&writer, false) {
             result = Err(e);
             break;
+        }
+        // The control window does not show them more often.
+        if measured.elapsed() > Duration::from_millis(30) {
+            measured = Instant::now();
+            *control.levels.lock().unwrap() = Some(sound.levels());
         }
         let position = clock.position(Instant::now()).unwrap_or(0.0);
         *progress.lock().unwrap() = Progress { seconds: position as u64, paused, note: note.or_else(|| sound.error()), hint: sound.hint() };
@@ -1190,6 +1218,7 @@ mod tests {
         let mut sound = Sound::open(&cfg, &clock, &filter).unwrap();
         clock.run(Instant::now());
         let mut pcm = Vec::new();
+        let mut seen = 0;
         let mut second = None;
         while clock.position(Instant::now()).unwrap() < 8.0 {
             let at = clock.position(Instant::now()).unwrap();
@@ -1208,8 +1237,21 @@ mod tests {
                 pcm.extend(p.pcm);
             }
             assert_eq!((sound.error(), sound.hint()), (None, None));
+            // The levels do not flicker, although the sound arrives in portions, and tell nothing about hidden apps.
+            let levels = sound.levels();
+            let app = |id: &str| levels.apps.get(id).map(|(state, l)| (state.clone(), l.peak > 0.001, l.quiet));
+            if at > 1.5 {
+                assert_eq!(app("first"), Some((AppSound::Running, true, false)), "at {at:.2} s");
+                seen += 1;
+            }
+            if at < 4.0 || at > 6.5 {
+                assert_eq!(app("second"), None);
+            } else if (5.3..6.0).contains(&at) {
+                assert_eq!(app("second"), Some((AppSound::Running, true, false)), "at {at:.2} s");
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(seen > 100);
         clock.pause(Instant::now());
         sound.finish();
         pcm.extend(sound.next(true).into_iter().flat_map(|p| p.pcm));
@@ -1283,7 +1325,7 @@ mod tests {
             s.mixer.start(id);
         }
         s.next_id = 4;
-        let check = |third: &str| Some(Check { until: u64::MAX, programs: Some(vec![program(1, "a"), program(2, "a"), program(3, third)]) });
+        let check = |third: &str| Some(Check { until: u64::MAX, programs: Some(vec![program(1, "a"), program(2, "a"), program(3, third)]), apps: BTreeMap::new() });
         s.check = check("b");
         let mut start = 0;
         // 50 ms, then the last value: any change has faded in by then.
@@ -1327,20 +1369,25 @@ mod tests {
         s.tracks.push(Track { id: 7, input: Input::App(program(5)), state: Sounding::On(Recorder::fake(packets)), held: VecDeque::new() });
         s.mixer.start(7);
         let packet = |start| Packet { start, pcm: vec![1; 100 * audio::BLOCK] };
-        let check = |until, pids: &[u32]| Some(Check { until, programs: Some(pids.iter().map(|p| program(*p)).collect()) });
+        // Nor may the unconfirmed part show up in a level.
+        let quiet = |s: &Sound, at| [Channel::Mix, Channel::Pc, Channel::App("app".into())].iter().all(|c| s.mixer.level(c, at).quiet);
+        let check = |until, pids: &[u32]| Some(Check { until, programs: Some(pids.iter().map(|p| program(*p)).collect()), apps: BTreeMap::new() });
         tx.send(packet(0)).unwrap();
         tx.send(packet(100)).unwrap();
+        s.check = check(50, &[5]);
+        assert!(s.next(false).is_none() && quiet(&s, 200));
         // The check began before the end of the second packet.
         s.check = check(150, &[5]);
         let p = s.next(false).unwrap();
         assert_eq!((p.start, p.end()), (0, 100));
+        assert!(!quiet(&s, 200) && s.mixer.written == 100);
         assert!(s.next(false).is_none());
         // The next check no longer allows the process: the rest is never heard.
         s.check = check(400, &[]);
         assert!(s.next(false).is_none() && s.tracks.is_empty());
         // Windows cannot separate sound by app: everything is recorded, with a hint.
         assert_eq!(s.hint(), None);
-        s.check = Some(Check { until: 0, programs: None });
+        s.check = Some(Check { until: 0, programs: None, apps: BTreeMap::new() });
         assert!(s.wanted() == [Input::System] && s.hint().is_some());
     }
 

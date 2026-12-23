@@ -35,6 +35,8 @@ enum Tab {
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Apps,
+    /// Only while recording, a test run has no sound.
+    Sound,
     Settings,
 }
 
@@ -115,6 +117,8 @@ pub struct App {
     before: Option<(Settings, Vec<Choice>)>,
     /// Volumes the recording knows already.
     volumes: Volumes,
+    /// Apps just started from the sound page, by id. It takes a moment until they run.
+    opening: Vec<(String, Instant)>,
     scenery: Option<Scenery>,
     page: Page,
     /// Where the control window was placed, in desktop pixels.
@@ -254,6 +258,7 @@ impl App {
             restore: None,
             before: None,
             volumes: Volumes::default(),
+            opening: Vec::new(),
             scenery: None,
             page: Page::Apps,
             control_placed: egui::Pos2::ZERO,
@@ -696,6 +701,7 @@ impl App {
         self.volumes = cfg.volumes.clone();
         self.before = Some((self.settings.clone(), self.apps.iter().map(|a| a.choice).collect()));
         self.page = Page::Apps;
+        self.opening.clear();
         self.search.clear();
         self.msg = Message::info("");
 
@@ -924,14 +930,30 @@ impl App {
             if busy {
                 ui.disable();
             }
-            segmented(ui, &[(Page::Apps, "Apps".to_string()), (Page::Settings, "Settings".to_string())], &mut self.page, 18.0);
+            let mut pages = vec![(Page::Apps, "Apps".to_string()), (Page::Sound, "Sound".to_string()), (Page::Settings, "Settings".to_string())];
+            pages.retain(|p| self.recording || p.0 != Page::Sound);
+            segmented(ui, &pages, &mut self.page, 18.0);
             ui.add_space(2.0);
             match self.page {
                 Page::Apps => self.app_list(ui, ctx),
-                Page::Settings => {
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                page => {
+                    egui::ScrollArea::vertical().id_salt(page == Page::Sound).auto_shrink([false, false]).show(ui, |ui| {
                         // Room for the shadows, the list cuts them off otherwise.
-                        Frame::new().inner_margin(Margin { left: 6, right: 14, top: 4, bottom: 10 }).show(ui, |ui| self.control_settings(ui));
+                        Frame::new().inner_margin(Margin { left: 6, right: 14, top: 4, bottom: 10 }).show(ui, |ui| match page {
+                            Page::Sound => {
+                                let running = matches!(state, SessionState::Running { paused: false, .. });
+                                let levels = self.session.as_ref().filter(|_| running).and_then(|s| s.levels());
+                                if let Some(app) = self.sound_settings(ui, levels.as_ref())
+                                    && let Some(s) = &mut self.session
+                                {
+                                    s.open_app(app);
+                                }
+                                if running && ctx.input(|i| i.viewport().minimized != Some(true)) {
+                                    ctx.request_repaint_after(Duration::from_millis(33));
+                                }
+                            }
+                            _ => self.control_settings(ui),
+                        });
                     });
                 }
             }
@@ -943,44 +965,100 @@ impl App {
         self.webcam_picker(ui, width);
         self.webcam_size(ui);
         ui.add_space(4.0);
-        if self.recording {
-            self.microphone_picker(ui, width);
-            if self.settings.microphone().is_some() {
-                volume(ui, &mut self.settings.mic_volume, "Microphone");
-            }
-            ui.add_space(4.0);
-            self.dirty |= theme::switch_row(ui, &mut self.settings.system_audio, "PC sound");
-            if self.settings.system_audio {
-                self.dirty |= segmented(ui, &SoundFrom::ALL.map(|s| (s, s.label().to_string())), &mut self.settings.sound_from, 13.0);
-                volume(ui, &mut self.settings.pc_volume, "PC sound");
-                self.app_volumes(ui);
-                ui.add_space(4.0);
-            }
-        }
         self.wallpaper_picker(ui);
         ui.add_space(4.0);
         self.desktop_switches(ui);
     }
 
-    /// One slider for each app in the video.
-    fn app_volumes(&mut self, ui: &mut Ui) {
-        if self.settings.sound_from == SoundFrom::All {
-            ui.add(egui::Label::new(muted(ui, "Windows mixes all sound together. For a volume per app, choose “Only apps in the video”.")).wrap());
-            return;
+    /// Volume and level of every sound source. `levels`: `None` while nothing is recorded.
+    /// Returns an app that is to be started.
+    fn sound_settings(&mut self, ui: &mut Ui, levels: Option<&Levels>) -> Option<usize> {
+        let meter = |ui: &mut Ui, name: &str, level: Option<Level>| {
+            let l = level.unwrap_or_default();
+            theme::meter(ui, l.peak, l.loud, name);
+        };
+        ui.spacing_mut().item_spacing.y = 6.0;
+        caption(ui, "Everything together");
+        meter(ui, "Everything together", levels.map(|l| l.mix));
+        ui.add_space(4.0);
+        self.microphone_picker(ui, 230.0);
+        if self.settings.microphone().is_some() {
+            volume(ui, &mut self.settings.mic_volume, "Microphone");
+            meter(ui, "Microphone", levels.map(|l| l.microphone));
         }
+        ui.add_space(4.0);
+        self.dirty |= theme::switch_row(ui, &mut self.settings.system_audio, "PC sound");
+        if !self.settings.system_audio {
+            return None;
+        }
+        self.dirty |= segmented(ui, &SoundFrom::ALL.map(|s| (s, s.label().to_string())), &mut self.settings.sound_from, 13.0);
+        volume(ui, &mut self.settings.pc_volume, "PC sound");
+        meter(ui, "PC sound", levels.map(|l| l.pc));
+
+        let why = if self.settings.sound_from == SoundFrom::All {
+            "Windows mixes all sound together. For a volume per app, choose “Only apps in the video”."
+        } else if levels.is_some_and(|l| l.all_sound) {
+            ALL_SOUND_HINT
+        } else if !self.apps.iter().any(|a| a.audible()) {
+            "No app is in the video yet."
+        } else {
+            ""
+        };
+        if !why.is_empty() {
+            ui.add(egui::Label::new(muted(ui, why)).wrap());
+            return None;
+        }
+        self.opening.retain(|(_, t)| t.elapsed() < Duration::from_secs(8));
+        let mut open = None;
         for &i in &self.order {
             let a = &mut self.apps[i];
             if !a.audible() {
                 continue;
             }
-            ui.push_id(("volume", i), |ui| {
+            let (state, level) = levels.and_then(|l| l.apps.get(&a.id)).cloned().unzip();
+            ui.push_id(("sound", i), |ui| {
+                ui.separator();
                 ui.horizontal(|ui| {
                     app_icon(ui, self.icons[i].as_ref());
-                    ui.add(egui::Label::new(&a.name).truncate()).on_hover_text(&a.name);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        match &state {
+                            Some(AppSound::NotRunning) if self.opening.iter().any(|(id, _)| *id == a.id) => {
+                                ui.label(muted(ui, "Opening"));
+                            }
+                            Some(AppSound::NotRunning) => {
+                                if ui.add(pill("Open").small()).on_hover_text(format!("Opens {} in the video", a.name)).clicked() {
+                                    self.opening.push((a.id.clone(), Instant::now()));
+                                    open = Some(i);
+                                }
+                                ui.label(muted(ui, "Not running"));
+                            }
+                            Some(AppSound::Running) if level.is_some_and(|l| l.quiet) => {
+                                ui.label(muted(ui, "No sound right now"));
+                            }
+                            _ => {}
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(&a.name).truncate()).on_hover_text(&a.name);
+                        });
+                    });
                 });
-                volume(ui, &mut a.choice.volume, &a.name);
+                match &state {
+                    Some(AppSound::With(other)) => {
+                        ui.label(muted(ui, format!("Plays through {other} and uses its volume")));
+                    }
+                    Some(AppSound::Blocked) => {
+                        ui.label(muted(ui, "Cannot be heard: Windows cannot separate it from a hidden app"));
+                    }
+                    _ => {}
+                }
+                let own = !matches!(state, Some(AppSound::With(_) | AppSound::Blocked));
+                ui.add_enabled_ui(own, |ui| volume(ui, &mut a.choice.volume, &a.name));
+                if own {
+                    meter(ui, &a.name, level);
+                }
             });
         }
+        open
     }
 
     /// Header and three cards: preview, video settings, and on the right display, wallpaper and apps.

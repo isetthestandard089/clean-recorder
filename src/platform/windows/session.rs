@@ -28,6 +28,9 @@ struct Shared {
     /// Changed settings, until the session has taken them over.
     update: Mutex<Option<SessionConfig>>,
     volumes: Mutex<Option<Volumes>>,
+    levels: Arc<Mutex<Option<Levels>>>,
+    /// Apps to start, by their place in the list.
+    open: Mutex<Vec<usize>>,
 }
 
 pub struct Session {
@@ -44,6 +47,8 @@ impl Session {
             webcam: Arc::new(LiveWebcam::new(cfg.webcam.clone())),
             update: Mutex::new(None),
             volumes: Mutex::new(None),
+            levels: Arc::default(),
+            open: Mutex::default(),
         });
         let s = shared.clone();
         let thread = std::thread::spawn(move || {
@@ -66,6 +71,14 @@ impl Session {
     /// Only the volumes. Much less work than `update`, a moving slider calls it with every picture.
     pub fn set_volumes(&mut self, v: Volumes) {
         *self.shared.volumes.lock().unwrap() = Some(v);
+    }
+    /// How loud everything is; `None` as long as nothing is recorded.
+    pub fn levels(&self) -> Option<Levels> {
+        self.shared.levels.lock().unwrap().clone()
+    }
+    /// Starts an app in the video, like a double-click on its icon.
+    pub fn open_app(&mut self, app: usize) {
+        self.shared.open.lock().unwrap().push(app);
     }
     /// Changes a running session. File, display, size, frames per second, quality and volumes stay as they are.
     pub fn update(&mut self, cfg: SessionConfig) {
@@ -514,7 +527,8 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
             o.update(shared.webcam.frame());
         }
 
-        for action in stage::take_actions() {
+        let open = std::mem::take(&mut *shared.open.lock().unwrap());
+        for action in stage::take_actions().into_iter().chain(open.into_iter().map(Action::Launch)) {
             let (Action::Launch(i) | Action::Bar(i)) = action;
             let a = &cfg.apps[i];
             if a.choice.window == WindowMode::Off {
@@ -582,7 +596,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
             continue;
         };
         let rec = recorder.get_or_insert_with(|| {
-            let control = Arc::new(capture::Control::default());
+            let control = Arc::new(capture::Control { levels: shared.levels.clone(), ..Default::default() });
             let progress = Arc::new(Mutex::new(capture::Progress::default()));
             let (c, f, s, p, path) = (cfg.clone(), filter.clone(), control.clone(), progress.clone(), output.clone());
             let webcam = shared.webcam.clone();

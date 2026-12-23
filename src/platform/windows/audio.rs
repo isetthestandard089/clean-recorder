@@ -2,7 +2,7 @@
 
 use super::clock::Clock;
 use super::filter::Program;
-use crate::model::Device;
+use crate::model::{Device, Level};
 use std::collections::{BTreeMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -419,29 +419,103 @@ impl Fader {
     }
 }
 
+/// What a source belongs to, and what has a level of its own.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Channel {
+    /// Everything together.
+    Mix,
+    Microphone,
+    /// All PC sound, also the sum of the apps.
+    Pc,
+    /// By `AppEntry::id`.
+    App(String),
+}
+
 /// Sound of a source that has not been written yet.
 struct Waiting {
     pcm: VecDeque<i16>,
+    channel: Channel,
     volume: Fader,
+}
+
+/// Remembers for a moment how loud a channel was. It is shown a little later than it was mixed: the
+/// sound of apps arrives in portions, one for each check, and would only flicker otherwise.
+#[derive(Default)]
+struct Meter {
+    /// End of each part and its peak.
+    peaks: VecDeque<(u64, f32)>,
+    /// When it last reached the limit, and when anything was heard, even with its volume at 0.
+    loud: Option<u64>,
+    heard: Option<u64>,
+}
+
+impl Meter {
+    const PART: usize = RATE as usize / 60;
+    /// How long the peak stays visible, and how long the marks do.
+    const SHOWN: u64 = RATE as u64 / 10;
+    const MARKED: u64 = RATE as u64 * 3 / 2;
+    /// About -66 dB. Some programs play noise that nobody hears.
+    const SILENCE: u16 = 16;
+
+    /// `sum`: left and right in turn, before the limiter.
+    fn add(&mut self, start: u64, sum: &[i32]) {
+        let mut end = start;
+        for part in sum.chunks(Self::PART * 2) {
+            end += part.len() as u64 / 2;
+            let peak = part.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0) as f32 / i16::MAX as f32;
+            if peak >= 1.0 {
+                self.loud = Some(end);
+            }
+            self.peaks.push_back((end, peak));
+        }
+        while self.peaks.front().is_some_and(|p| p.0 + 2 * (RATE as u64) < end) {
+            self.peaks.pop_front();
+        }
+    }
+
+    fn level(&self, at: u64) -> Level {
+        let shown = self.peaks.iter().filter(|p| p.0 <= at && p.0 + Self::SHOWN > at);
+        let lately = |t: Option<u64>| t.is_some_and(|t| t + Self::MARKED > at);
+        Level { peak: shown.map(|p| p.1).fold(0.0, f32::max), loud: lately(self.loud), quiet: !lately(self.heard) }
+    }
 }
 
 /// Adds up several sources to one track without gaps. Sources come and go while recording;
 /// without any source the track is silent.
 pub struct Mixer {
     waiting: BTreeMap<usize, Waiting>,
+    /// Volume of all PC sound, on top of the volume of each source.
+    pc: Fader,
     limiter: Limiter,
+    meters: BTreeMap<Channel, Meter>,
     /// Length of the track so far, in frames.
     pub written: u64,
 }
 
 impl Mixer {
     pub fn new() -> Self {
-        Self { waiting: BTreeMap::new(), limiter: Limiter { gain: 1.0 }, written: 0 }
+        Self {
+            waiting: BTreeMap::new(),
+            pc: Fader::new(),
+            limiter: Limiter { gain: 1.0 },
+            meters: BTreeMap::new(),
+            written: 0,
+        }
     }
 
     /// From now on the track waits for sound from this source.
     pub fn start(&mut self, source: usize) {
-        self.waiting.insert(source, Waiting { pcm: VecDeque::new(), volume: Fader::new() });
+        self.waiting.insert(source, Waiting { pcm: VecDeque::new(), channel: Channel::Microphone, volume: Fader::new() });
+    }
+
+    pub fn set_channel(&mut self, source: usize, channel: Channel) {
+        if let Some(w) = self.waiting.get_mut(&source) {
+            w.channel = channel;
+        }
+    }
+
+    pub fn set_pc_volume(&mut self, factor: f32) {
+        self.pc.set(factor);
     }
 
     /// 1 leaves the sound exactly as it is.
@@ -473,21 +547,48 @@ impl Mixer {
         if n == 0 {
             return None;
         }
-        let mut sum = vec![0i32; n];
+        let start = self.written;
+        let pc: Vec<f32> = (0..n / 2).map(|_| self.pc.next()).collect();
+        let mut sums: BTreeMap<Channel, Vec<i32>> = BTreeMap::from([(Channel::Mix, vec![0; n])]);
         for w in self.waiting.values_mut() {
             let have = w.pcm.len().min(n);
-            let mut sound = w.pcm.drain(..have);
-            for frame in sum[..have].chunks_mut(2) {
-                let volume = w.volume.next();
-                for (s, v) in frame.iter_mut().zip(&mut sound) {
-                    *s += if volume == 1.0 { v as i32 } else { (v as f32 * volume).round() as i32 };
+            let mut last = None;
+            let mut sound = Vec::with_capacity(have);
+            let mut raw = w.pcm.drain(..have);
+            for (frame, pc) in pc[..have / 2].iter().enumerate() {
+                let volume = w.volume.next() * if w.channel == Channel::Microphone { 1.0 } else { *pc };
+                for v in raw.by_ref().take(2) {
+                    if v.unsigned_abs() > Meter::SILENCE {
+                        last = Some(start + frame as u64);
+                    }
+                    sound.push(if volume == 1.0 { v as i32 } else { (v as f32 * volume).round() as i32 });
+                }
+            }
+            let mut into = vec![Channel::Mix, w.channel.clone()];
+            if matches!(w.channel, Channel::App(_)) {
+                into.push(Channel::Pc);
+            }
+            for channel in into {
+                for (s, v) in sums.entry(channel.clone()).or_insert_with(|| vec![0; n]).iter_mut().zip(&sound) {
+                    *s += v;
+                }
+                if last.is_some() {
+                    self.meters.entry(channel).or_default().heard = last;
                 }
             }
         }
-        let pcm = self.limiter.run(&sum).iter().flat_map(|v| v.to_le_bytes()).collect();
-        let start = self.written;
+        for (channel, sum) in &sums {
+            self.meters.entry(channel.clone()).or_default().add(start, sum);
+        }
+        let sum = &sums[&Channel::Mix];
+        let pcm = self.limiter.run(sum).iter().flat_map(|v| v.to_le_bytes()).collect();
         self.written += (n * 2 / BLOCK) as u64;
         Some(Packet { start, pcm })
+    }
+
+    /// `at`: position in the track, in frames.
+    pub fn level(&self, channel: &Channel, at: u64) -> Level {
+        self.meters.get(channel).map_or(Level { quiet: true, ..Default::default() }, |m| m.level(at.min(self.written)))
     }
 }
 
@@ -788,6 +889,42 @@ pub mod tests {
             m.add(2, &Packet { start: m.written, ..packet(&[30_000; 960]) });
             assert_eq!(play(&mut m).last(), Some(&i16::MAX));
         }
+    }
+
+    #[test]
+    fn levels_follow_the_volume() {
+        let mut m = Mixer::new();
+        let app = |id: &str| Channel::App(id.into());
+        for (source, channel) in [Channel::Microphone, app("a"), app("a"), app("b")].into_iter().enumerate() {
+            m.start(source);
+            m.set_channel(source, channel);
+        }
+        m.set_pc_volume(0.5);
+        m.set_volume(3, 0.0);
+        // One second: the microphone is loud only in the first half, app b has its volume at 0.
+        for start in (0..48_000).step_by(4_800) {
+            for (source, v) in [(0, if start < 24_000 { 30_000 } else { 0 }), (1, 8_000), (2, 4_000), (3, 20_000)] {
+                m.add(source, &Packet { start, ..packet(&[v; 9_600]) });
+            }
+            m.take(false, 0).unwrap();
+        }
+        let level = |channel, at| m.level(&channel, at);
+        let near = |a: f32, b: f32| (a * i16::MAX as f32 - b).abs() < 1.0;
+        for at in [12_000, 40_000] {
+            assert!(near(level(app("a"), at).peak, 6_000.0) && near(level(Channel::Pc, at).peak, 6_000.0));
+            // At volume 0 there is no level, but the app is not quiet.
+            assert_eq!(level(app("b"), at), Level { peak: 0.0, loud: false, quiet: false });
+        }
+        assert!(near(level(Channel::Microphone, 12_000).peak, 30_000.0) && level(Channel::Microphone, 40_000).peak == 0.0);
+        // Together they are above the limit; the mark stays longer than the peak.
+        assert!(level(Channel::Mix, 12_000).peak > 1.0 && level(Channel::Mix, 40_000).loud);
+        assert!(near(level(Channel::Mix, 40_000).peak, 6_000.0) && !level(Channel::Microphone, 12_000).loud);
+        assert_eq!(level(app("c"), 40_000), Level { peak: 0.0, loud: false, quiet: true });
+        // Two seconds of silence later.
+        (0..4).for_each(|i| m.stop(i));
+        m.take(false, 144_000).unwrap();
+        let silent = Level { peak: 0.0, loud: false, quiet: true };
+        assert!([Channel::Mix, Channel::Microphone, Channel::Pc, app("a")].iter().all(|c| m.level(c, 144_000) == silent));
     }
 
     #[test]

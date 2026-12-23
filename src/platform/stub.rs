@@ -117,17 +117,49 @@ pub struct Session {
     paused_at: Option<Instant>,
     paused: Duration,
     webcam: Webcam,
-    hint: Option<String>,
+    apps: Vec<AppEntry>,
+    volumes: Volumes,
 }
-/// Behaves like a Windows without sound per app, so the hint can be viewed.
-fn sound_hint(cfg: &SessionConfig) -> Option<String> {
-    (cfg.system_audio && cfg.sound_from == SoundFrom::Apps).then(|| ALL_SOUND_HINT.into())
+
+/// Moving levels. The apps take turns in what can be said about them.
+fn sample_levels(apps: &[AppEntry], v: &Volumes, t: f32) -> Levels {
+    let wave = |speed: f32, factor: f32| {
+        let peak = (0.35 + 0.3 * (t * speed).sin() * (t * speed * 0.37).cos()) * factor;
+        Level { peak, loud: peak >= 0.6, quiet: false }
+    };
+    let microphone = wave(5.0, v.microphone.factor());
+    let mut pc = 0.0;
+    let mut list = std::collections::BTreeMap::new();
+    let first = apps.iter().find(|a| a.audible()).map(|a| a.name.clone()).unwrap_or_default();
+    for (i, a) in apps.iter().filter(|a| a.audible()).enumerate() {
+        let quiet = Level { quiet: true, ..Default::default() };
+        let of = match i % 5 {
+            0 => (AppSound::Running, wave(4.0 + i as f32, v.app(&a.id) * v.pc.factor())),
+            1 => (AppSound::Running, quiet),
+            2 => (AppSound::NotRunning, quiet),
+            3 => (AppSound::With(first.clone()), quiet),
+            _ => (AppSound::Blocked, quiet),
+        };
+        pc += of.1.peak;
+        list.insert(a.id.clone(), of);
+    }
+    let level = |peak: f32| Level { peak, loud: peak >= 1.0, quiet: peak == 0.0 };
+    Levels { mix: level(microphone.peak + pc), microphone, pc: level(pc), apps: list, all_sound: false }
 }
+
 impl Session {
     pub fn start(cfg: SessionConfig, _ctx: eframe::egui::Context) -> Self {
         let record = cfg.output.is_some();
-        let hint = sound_hint(&cfg);
-        Self { start: Instant::now(), stopped: false, record, paused_at: None, paused: Duration::ZERO, webcam: cfg.webcam, hint }
+        Self {
+            start: Instant::now(),
+            stopped: false,
+            record,
+            paused_at: None,
+            paused: Duration::ZERO,
+            webcam: cfg.webcam,
+            apps: cfg.apps,
+            volumes: cfg.volumes,
+        }
     }
     pub fn stop(&mut self) {
         self.stopped = true;
@@ -139,9 +171,16 @@ impl Session {
         }
     }
     pub fn update(&mut self, cfg: SessionConfig) {
-        self.hint = sound_hint(&cfg);
+        self.apps = cfg.apps;
     }
-    pub fn set_volumes(&mut self, _v: Volumes) {}
+    pub fn set_volumes(&mut self, v: Volumes) {
+        self.volumes = v;
+    }
+    pub fn levels(&self) -> Option<Levels> {
+        let t = self.start.elapsed().as_secs_f32();
+        (self.record && t > 3.0).then(|| sample_levels(&self.apps, &self.volumes, t))
+    }
+    pub fn open_app(&mut self, _app: usize) {}
     pub fn webcam(&self) -> Webcam {
         self.webcam.clone()
     }
@@ -158,7 +197,7 @@ impl Session {
             s => SessionState::Running {
                 seconds: s - 3,
                 paused: self.paused_at.is_some(),
-                note: self.hint.clone().filter(|_| self.record),
+                note: None,
             },
         }
     }
