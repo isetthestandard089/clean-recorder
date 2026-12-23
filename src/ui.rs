@@ -615,20 +615,6 @@ impl App {
         });
     }
 
-    fn webcam_size(&mut self, ui: &mut Ui) {
-        if !self.settings.webcam.on {
-            return;
-        }
-        ui.vertical(|ui| {
-            caption(ui, "Webcam size");
-            let mut percent = self.settings.webcam.size * 100.0;
-            if theme::slider(ui, &mut percent, Webcam::MIN * 100.0..=100.0, 120.0, "Webcam size in percent").changed() {
-                self.settings.webcam.size = percent / 100.0;
-                self.dirty = true;
-            }
-        });
-    }
-
     /// Opens, switches or closes the webcam for the preview and fetches new pictures.
     fn update_camera(&mut self, ctx: &egui::Context) {
         let wanted = self.settings.webcam.device.as_ref().filter(|_| self.settings.webcam.on);
@@ -1046,7 +1032,6 @@ impl App {
     fn control_settings(&mut self, ui: &mut Ui) {
         let width = 230.0;
         self.webcam_picker(ui, width);
-        self.webcam_size(ui);
         ui.add_space(4.0);
         self.wallpaper_picker(ui);
         ui.add_space(4.0);
@@ -1424,7 +1409,6 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 24.0;
                 self.quality_picker(ui);
                 self.webcam_picker(ui, 160.0);
-                self.webcam_size(ui);
             });
         }
         ui.add_space(4.0);
@@ -1434,7 +1418,6 @@ impl App {
             self.pc_sound_picker(ui, 180.0);
             if wide {
                 self.webcam_picker(ui, 150.0);
-                self.webcam_size(ui);
             }
         });
         ui.add_space(4.0);
@@ -1632,7 +1615,7 @@ impl App {
         })
     }
 
-    /// Only for the mouse, so nothing here takes the keyboard focus; the size has a slider as well.
+    /// Only for the mouse, so nothing here takes the keyboard focus.
     fn paint_webcam(&mut self, ui: &mut Ui, canvas: Rect, out: (u32, u32)) {
         let Some(rect) = self.webcam_rect(canvas, out) else { return };
         let body = ui.interact(rect, ui.id().with("webcam"), Sense::DRAG).on_hover_cursor(egui::CursorIcon::Move);

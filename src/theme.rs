@@ -833,12 +833,7 @@ pub fn option(ui: &mut Ui, on: bool, text: &str) -> Response {
 }
 
 /// Slider: red up to the raised knob.
-pub fn slider(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>, width: f32, name: &str) -> Response {
-    slider_in_steps(ui, value, range, 0.0, width, name)
-}
-
-/// With `step` 0 it moves freely.
-fn slider_in_steps(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>, step: f64, width: f32, name: &str) -> Response {
+fn slider(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>, step: f64, width: f32, name: &str) -> Response {
     let c = palette(ui);
     let r = ui
         .scope(|ui| {
@@ -909,7 +904,7 @@ pub fn volume(ui: &mut Ui, percent: &mut u8, max: u8, muted: &mut bool, name: &s
         let mut changed = mute(ui, muted, name);
         let mut value = *percent as f32;
         let width = (ui.available_width() - VALUE - 10.0).max(40.0);
-        if slider_in_steps(ui, &mut value, 0.0..=max as f32, 1.0, width, &format!("{name}: volume in percent")).changed() {
+        if slider(ui, &mut value, 0.0..=max as f32, 1.0, width, &format!("{name}: volume in percent")).changed() {
             *percent = value.round() as u8;
             changed = true;
         }
