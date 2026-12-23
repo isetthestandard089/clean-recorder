@@ -21,9 +21,10 @@ pub enum WindowMode {
     /// Never appears in the video.
     #[default]
     Off,
-    /// Appears once the app is opened.
+    /// Appears once the app is opened. Called "Open" in the user interface.
     Launchable,
-    /// Visible from the start.
+    /// Opens by itself and is visible from the start. Called "On launch" in the user interface; the names
+    /// here are older and stay, because they are in saved settings.
     Open,
 }
 
@@ -32,16 +33,16 @@ impl WindowMode {
     pub fn label(self) -> &'static str {
         match self {
             WindowMode::Off => "Hidden",
-            WindowMode::Launchable => "On launch",
-            WindowMode::Open => "Open",
+            WindowMode::Launchable => "Open",
+            WindowMode::Open => "On launch",
         }
     }
     /// Shown for the options in the list of apps.
     pub fn help(self) -> &'static str {
         match self {
-            WindowMode::Off => "Never in the video, neither window nor icon",
-            WindowMode::Launchable => "Appears once you open it yourself",
-            WindowMode::Open => "Opens by itself when you start",
+            WindowMode::Off => "Never in the video, neither its window nor its icon",
+            WindowMode::Launchable => "Its icon is there, its window appears once you open it",
+            WindowMode::Open => "Opens by itself when the recording starts",
         }
     }
 }
@@ -71,25 +72,10 @@ impl Volume {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct Choice {
-    pub icon: bool,
+    /// Every app that is not hidden also has its icon on the desktop and in the taskbar.
     pub window: WindowMode,
     #[serde(default)]
     pub volume: Volume,
-}
-
-impl Choice {
-    /// A hidden app has no icon: it could not open anything and would be missing in the taskbar.
-    pub fn set_window(&mut self, m: WindowMode) {
-        self.window = m;
-        self.icon &= m != WindowMode::Off;
-    }
-
-    pub fn set_icon(&mut self, on: bool) {
-        self.icon = on;
-        if on && self.window == WindowMode::Off {
-            self.window = WindowMode::Launchable;
-        }
-    }
 }
 
 /// RGBA, not premultiplied.
@@ -116,7 +102,7 @@ pub struct AppEntry {
 
 impl AppEntry {
     pub fn selected(&self) -> bool {
-        self.choice.icon || self.choice.window != WindowMode::Off
+        self.choice.window != WindowMode::Off
     }
 
     /// May be heard with `SoundFrom::Apps`. Explorer, which also shows the folders, is never recorded.
@@ -229,7 +215,7 @@ pub struct Device {
 pub enum SoundFrom {
     /// Everything Windows plays.
     All,
-    /// Only apps set to "Open" or "On launch".
+    /// Only apps that are not hidden.
     #[default]
     Apps,
 }
@@ -800,12 +786,12 @@ impl Settings {
         std::fs::read(Self::dir().join("settings.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
-            .map(Self::without_hidden_icons)
+            .map(Self::without_hidden_apps)
             .unwrap_or_default()
     }
 
-    /// Up to version 1.3.5 a hidden app could have an icon. It stays hidden, to be on the safe side.
-    fn without_hidden_icons(mut self) -> Self {
+    /// In older versions a hidden app could have an icon. It stays hidden, to be on the safe side.
+    fn without_hidden_apps(mut self) -> Self {
         for choices in self.templates.values_mut().map(|t| &mut t.choices).chain([&mut self.choices]) {
             choices.retain(|_, c| c.window != WindowMode::Off);
         }
@@ -966,7 +952,7 @@ mod tests {
             webcam: Webcam { on: true, x: 0.1, y: 0.7, size: 0.33, ..Default::default() },
             ..Default::default()
         };
-        s.choices.insert("a".into(), Choice { icon: true, window: WindowMode::Open, volume: Volume { percent: 70, muted: false } });
+        s.choices.insert("a".into(), Choice { window: WindowMode::Open, volume: Volume { percent: 70, muted: false } });
         let t: Template = serde_json::from_slice(&serde_json::to_vec(&s.to_template()).unwrap()).unwrap();
         let mut other = Settings { file_name: "Other".into(), ..Default::default() };
         other.apply_template(&t);
@@ -1120,31 +1106,20 @@ mod tests {
     }
 
     #[test]
-    fn hidden_apps_have_no_icon() {
-        let mut c = Choice::default();
-        c.set_icon(true);
-        assert_eq!((c.icon, c.window), (true, WindowMode::Launchable));
-        c.set_window(WindowMode::Open);
-        assert!(c.icon);
-        c.set_window(WindowMode::Off);
-        assert_eq!(c, Choice::default());
-        // Without an icon it can still be opened by other means.
-        c.set_window(WindowMode::Launchable);
-        c.set_icon(false);
-        assert_eq!((c.icon, c.window), (false, WindowMode::Launchable));
-        // From an older version, also in templates.
-        let mut s = Settings::default();
-        s.choices.insert("a".into(), Choice { icon: true, ..Default::default() });
-        s.choices.insert("b".into(), Choice { icon: true, window: WindowMode::Open, ..Default::default() });
+    fn choices_from_older_versions_still_load() {
+        // They had a switch for the icon.
+        let old = r#"{"choices":{"a":{"icon":true,"window":"Off"},"b":{"icon":false,"window":"Open"},"c":{"icon":true,"window":"Launchable"}}}"#;
+        let mut s: Settings = serde_json::from_str(old).unwrap();
         s.templates.insert("t".into(), s.to_template());
-        let s = s.without_hidden_icons();
-        assert!(s.choices.keys().eq(["b"]) && s.templates["t"].choices == s.choices);
+        let s = s.without_hidden_apps();
+        assert!(s.choices.keys().eq(["b", "c"]) && s.templates["t"].choices == s.choices);
+        assert_eq!((s.choices["b"].window.label(), s.choices["c"].window.label()), ("On launch", "Open"));
     }
 
     #[test]
     fn settings_roundtrip() {
         let mut s = Settings::default();
-        s.choices.insert("x".into(), Choice { icon: true, window: WindowMode::Open, ..Default::default() });
+        s.choices.insert("x".into(), Choice { window: WindowMode::Open, ..Default::default() });
         let t: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert_eq!(t.choices, s.choices);
     }

@@ -509,7 +509,7 @@ impl Filter {
         }
     }
 
-    /// The processes to record so that only apps set to "Open" or "On launch" are heard.
+    /// The processes to record so that only apps that are not hidden are heard.
     pub fn audible(&self) -> Vec<Program> {
         self.listen().0
     }

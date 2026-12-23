@@ -721,29 +721,6 @@ pub fn theme_switch(ui: &mut Ui, dark: &mut bool) -> bool {
     r.on_hover_text(if *dark { "Light mode" } else { "Dark mode" }).clicked()
 }
 
-/// Checkbox.
-pub fn check(ui: &mut Ui, on: &mut bool, name: &str) {
-    let c = palette(ui);
-    let (rect, r) = ui.allocate_exact_size(vec2(36.0, 32.0), Sense::click());
-    if r.clicked() {
-        *on = !*on;
-    }
-    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *on, name));
-    let b = Rect::from_center_size(rect.center(), Vec2::splat(22.0));
-    if *on {
-        raised(ui.painter(), b, 7.0, Height::Small, c.raised);
-        icon(ui.painter(), Icon::Check, b.center(), 15.0, c.mark);
-    } else {
-        inset(ui.painter(), b, 7.0);
-        if r.hovered() {
-            ui.painter().rect_stroke(b, 7.0, line(1.0, c.muted), StrokeKind::Inside);
-        }
-    }
-    if r.has_focus() {
-        focus(ui.painter(), b, 7.0);
-    }
-}
-
 /// Sunken field with an icon and a small label; returns the user interface for the value.
 /// Without a value (`empty`) the label takes its place.
 fn field(ui: &mut Ui, sign: Icon, label: &str, width: f32, empty: bool) -> (Rect, Ui, Response) {

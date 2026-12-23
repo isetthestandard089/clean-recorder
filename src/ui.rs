@@ -1306,11 +1306,8 @@ impl App {
                 let mut apply: Option<Box<dyn Fn(&mut Choice)>> = None;
                 for m in [WindowMode::Launchable, WindowMode::Off] {
                     if theme::option(ui, false, &format!("Window: {}", m.label())).clicked() {
-                        apply = Some(Box::new(move |c| c.set_window(m)));
+                        apply = Some(Box::new(move |c| c.window = m));
                     }
-                }
-                if theme::option(ui, false, "Hide icons").clicked() {
-                    apply = Some(Box::new(|c| c.set_icon(false)));
                 }
                 if let Some(f) = apply {
                     for &i in &visible {
@@ -1325,8 +1322,6 @@ impl App {
                     ui.set_min_width(112.0);
                     ui.label(muted(ui, "Window"));
                 });
-                let icon = egui::Label::new(muted(ui, "Icon"));
-                ui.add_sized([40.0, 20.0], icon);
             });
         });
 
@@ -1363,15 +1358,8 @@ impl App {
                     theme::select(ui, &format!("{}: window", a.name), 112.0, 150.0, window.label(), |ui| {
                         for m in WindowMode::ALL {
                             if theme::option(ui, window == m, m.label()).on_hover_text(m.help()).clicked() {
-                                a.choice.set_window(m);
+                                a.choice.window = m;
                             }
-                        }
-                    });
-                    ui.allocate_ui_with_layout(vec2(40.0, 32.0), Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                        let mut icon = a.choice.icon;
-                        theme::check(ui, &mut icon, &format!("{}: desktop icon", a.name));
-                        if icon != a.choice.icon {
-                            a.choice.set_icon(icon);
                         }
                     });
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -1659,7 +1647,7 @@ impl App {
         let bar_h = if self.settings.taskbar { 48.0 * m.scale } else { 0.0 };
         let ink = if preview.dark { video::INK } else { video::PAPER };
 
-        let shown: Vec<usize> = (0..self.apps.len()).filter(|&i| self.apps[i].choice.icon).collect();
+        let shown: Vec<usize> = (0..self.apps.len()).filter(|&i| self.apps[i].selected()).collect();
         for (c, &i) in icon_cells(shown.len(), m.w as f32, m.h as f32, m.scale, bar_h).iter().zip(&shown) {
             let icon = Rect::from_min_size(
                 rect.min + vec2(c.x + (c.w - c.icon) / 2.0, c.y + 6.0 * m.scale) * k,
@@ -1747,14 +1735,11 @@ fn control_place(m: &MonitorInfo, other: Option<&MonitorInfo>, taskbar: bool, we
     free.unwrap_or(corners[0]).round()
 }
 
-/// Apps shown in our own taskbar: selected icons and open windows.
+/// Apps shown in our own taskbar: all that are not hidden, as far as there is room.
 pub fn bar_items(apps: &[AppEntry], monitor_w: f32, scale: f32) -> Vec<usize> {
     let max = ((monitor_w / (44.0 * scale)) as usize).saturating_sub(2);
     (0..apps.len())
-        .filter(|&i| {
-            let c = apps[i].choice;
-            c.window == WindowMode::Open || (c.window == WindowMode::Launchable && c.icon)
-        })
+        .filter(|&i| apps[i].selected())
         .take(max)
         .collect()
 }

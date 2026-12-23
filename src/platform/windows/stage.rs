@@ -272,7 +272,7 @@ fn desktop_surface(cfg: &SessionConfig, reserved: i32) -> Result<Surface, String
     let m = &cfg.monitor;
     let mut c = Canvas::new(m.w, m.h, false)?;
     c.fill_image(&cfg.wallpaper);
-    let shown: Vec<usize> = (0..cfg.apps.len()).filter(|&i| cfg.apps[i].choice.icon).collect();
+    let shown: Vec<usize> = (0..cfg.apps.len()).filter(|&i| cfg.apps[i].selected()).collect();
     let s = m.scale;
     let face = HSTRING::from("Segoe UI");
     unsafe {
@@ -384,7 +384,7 @@ mod tests {
         assert_eq!(pixel(s.desktop, 390, 290), 0xC80000);
 
         // App added, other wallpaper, taskbar switched on.
-        cfg.apps[0].choice = Choice { icon: true, window: WindowMode::Open, ..Default::default() };
+        cfg.apps[0].choice = Choice { window: WindowMode::Open, ..Default::default() };
         cfg.wallpaper = image([0, 200, 0]);
         cfg.taskbar = true;
         let desktop = s.desktop;

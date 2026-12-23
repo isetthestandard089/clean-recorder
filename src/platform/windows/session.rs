@@ -423,7 +423,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
     shared.webcam.sync();
     let mut overlay = Overlay::open(WebcamPlace::new(m, &cfg.layout, cfg.out_size), shared.webcam.clone(), m.scale);
 
-    // Initial state: only "Open" stays, everything else on this display disappears.
+    // Initial state: only `WindowMode::Open` stays, everything else on this display disappears.
     let mut present = HashSet::new();
     let mut strays = Vec::new();
     for w in filter::app_windows() {
@@ -491,7 +491,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
                 desk.reserve_bar(cfg.taskbar);
             }
             // Not the volume: the desktop looks the same.
-            let choices = |c: &SessionConfig| c.apps.iter().map(|a| (a.choice.icon, a.choice.window)).collect::<Vec<_>>();
+            let choices = |c: &SessionConfig| c.apps.iter().map(|a| a.choice.window).collect::<Vec<_>>();
             let (before, after) = (choices(&old), choices(&cfg));
             if cfg.taskbar != old.taskbar || before != after || !Arc::ptr_eq(&cfg.wallpaper, &old.wallpaper) {
                 if let Err(e) = stage.update(&cfg, bar_height) {
@@ -501,7 +501,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
                     o.raise();
                 }
             }
-            for i in (0..after.len()).filter(|&i| after[i].1 == WindowMode::Open && before[i].1 != WindowMode::Open) {
+            for i in (0..after.len()).filter(|&i| after[i] == WindowMode::Open && before[i] != WindowMode::Open) {
                 let open: Vec<HWND> = filter::app_windows().into_iter().filter(|w| filter.app_of(*w) == Some(i)).collect();
                 for &w in open.iter().rev() {
                     bring_to(w, &area);

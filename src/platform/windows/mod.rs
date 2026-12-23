@@ -123,7 +123,7 @@ pub fn monitors() -> Vec<MonitorInfo> {
         .collect()
 }
 
-/// Windows that are already open for apps set to "Open". Order: back to front.
+/// Windows that are already open for apps set to `WindowMode::Open`. Order: back to front.
 pub fn live_windows(apps: &[AppEntry], m: &MonitorInfo) -> Vec<LiveWindow> {
     if !apps.iter().any(|a| a.choice.window == WindowMode::Open) {
         return Vec::new();

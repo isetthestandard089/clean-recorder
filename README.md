@@ -31,10 +31,10 @@ The program is not signed, so Windows may show a warning the first time.
 
 ## Your first recording
 
-1. For each app you want to show, tick **Icon** and choose a **Window** setting:
-   - **Open**: opens by itself and is visible from the start
-   - **On launch**: appears once you open the app in the video
-   - **Hidden**: never visible, also without an icon
+1. For each app you want to show, choose a **Window** setting. Its icon is then on the desktop and in the taskbar of the video.
+   - **On launch**: opens by itself when the recording starts
+   - **Open**: appears once you open the app in the video
+   - **Hidden**: never visible, neither its window nor its icon
 2. Use **Test run** to check everything without recording.
 3. Click **Start recording**. Recording begins after three seconds.
 4. Press **Ctrl+Shift+F8** to pause and to continue, **Ctrl+Shift+F9** to finish.
@@ -44,7 +44,7 @@ The program is not signed, so Windows may show a warning the first time.
 The main window turns into a small control window. It is not visible in the video. With a second display it opens there, otherwise in a corner of the recorded one; you can drag it anywhere.
 
 - **Top**: duration, **Pause** and **Stop**
-- **Apps**: add or remove apps and icons. **Open** starts the app or brings its window to the front, **Hidden** removes it from the video.
+- **Apps**: add or remove apps. **On launch** starts the app right away or brings its window to the front, **Open** lets you open it yourself, **Hidden** removes it from the video.
 - **Settings**: webcam, microphone, PC sound, wallpaper, taskbar and mouse pointer
 
 Press **Ctrl+Shift+F6** to hide the control window and to show it again. The recording continues.
@@ -74,7 +74,7 @@ Choose the platform under **Format**, and the video gets the right size:
 
 - **Microphone** and **PC sound** have their own switches. Both end up in one audio track, which is silent if both are off. Use headphones, otherwise the microphone picks up the PC sound again.
 - For PC sound, choose what is recorded:
-  - **Only apps in the video**: apps set to **Open** or **On launch**, even while their window is closed. Apps set to **Hidden**, File Explorer and the sounds of Windows itself stay silent. Apps you add or remove while recording are heard or silent from then on.
+  - **Only apps in the video**: apps set to **On launch** or **Open**, even while their window is closed. Apps set to **Hidden**, File Explorer and the sounds of Windows itself stay silent. Apps you add or remove while recording are heard or silent from then on.
   - **All sound**: everything Windows plays.
 - **Webcam** adds your camera to the video. Drag it in the preview to move it, drag its round handle to resize it.
 
@@ -156,7 +156,7 @@ The program is then in `target\release\clean-recorder.exe`.
 | `src/platform/windows/thumbs.rs` | Live thumbnails in the preview |
 | `src/platform/stub.rs` | Sample data to view the user interface without Windows |
 
-To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.3.10`. GitHub then builds the program and prepares a draft release, which you check and publish.
+To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.3.11`. GitHub then builds the program and prepares a draft release, which you check and publish.
 
 Settings and templates are stored in `%APPDATA%\Clean Recorder\settings.json`.
 
