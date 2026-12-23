@@ -11,6 +11,8 @@
 - Records a clean desktop: no private icons, no unexpected windows
 - Microphone, PC sound and webcam, each with its own switch
 - PC sound only from the apps in the video, so a chat in the background stays silent
+- Volume for the microphone, the PC sound and every app, with a sound check before you record
+- Separate audio tracks for editing, if you like
 - Ready-made formats for TikTok, Instagram, YouTube and other platforms
 - Control window while recording: duration, pause, stop, add and remove apps, change settings
 - Move, resize, hide and show the webcam while recording
@@ -45,11 +47,12 @@ The main window turns into a small control window. It is not visible in the vide
 
 - **Top**: duration, **Pause** and **Stop**
 - **Apps**: add or remove apps. **On launch** starts the app right away or brings its window to the front, **Open** lets you open it yourself, **Hidden** removes it from the video.
-- **Settings**: webcam, microphone, PC sound, wallpaper, taskbar and mouse pointer
+- **Sound**: microphone and PC sound with volume, mute and live level, also for every app in the video. An app you add gets its row by itself.
+- **Settings**: webcam, wallpaper, taskbar and mouse pointer
 
 Press **Ctrl+Shift+F6** to hide the control window and to show it again. The recording continues.
 
-Changes apply to the current recording only. Afterwards your setup is as it was before, except for the place and size of the webcam. Format, resolution, frames per second and quality cannot change during a recording.
+Changes apply to the current recording only. Afterwards your setup is as it was before, except for the place and size of the webcam. Format, resolution, frames per second, quality and separate audio tracks cannot change during a recording.
 
 Save a setup as a **template** to load it again later.
 
@@ -72,7 +75,7 @@ Choose the platform under **Format**, and the video gets the right size:
 
 ## Sound and webcam
 
-- **Microphone** and **PC sound** have their own switches. Both end up in one audio track, which is silent if both are off. Use headphones, otherwise the microphone picks up the PC sound again.
+- **Microphone** and **PC sound** have their own switches. Both end up in one audio track, which is silent if both are off, unless you choose separate tracks. Use headphones, otherwise the microphone picks up the PC sound again.
 - For PC sound, choose what is recorded:
   - **Only apps in the video**: apps set to **On launch** or **Open**, even while their window is closed. Apps set to **Hidden**, File Explorer and the sounds of Windows itself stay silent. Apps you add or remove while recording are heard or silent from then on.
   - **All sound**: everything Windows plays.
@@ -87,7 +90,33 @@ The webcam stays where you put it for the next recording. If the video has a bac
 
 Templates remember all of this.
 
-Good to know about **Only apps in the video**:
+### Volume and sound check
+
+Click **Sound check** to set the volumes before you record. Every source has a slider from 0 to 150 %, a mute button and a live level that warns you when it is too loud.
+
+- The sliders change only the video, not what you hear on your PC.
+- The slider for all PC sound also applies to every app: an app at 50 % is at 25 % in the video if PC sound is at 50 % as well.
+- Apps have their own sliders only with **Only apps in the video**. With **All sound**, Windows delivers everything as one sound.
+- **Record test** records ten seconds and then plays them in a loop. Move the sliders to hear the difference right away. Pause the sound in your apps meanwhile, so that you hear only the test. It is kept in memory only and is gone when you close the sound check.
+
+The microphone and the apps are recorded only while the sound check is open.
+
+### Separate audio tracks
+
+Turn on **Separate audio tracks** if you want to edit the sound later. The video then has these tracks:
+
+| Track | Content |
+| --- | --- |
+| 1 | Everything, with all volumes |
+| 2 | Microphone at its original level |
+| 3 | Apps with their own volumes, but without the slider for all PC sound. With **All sound**, everything Windows plays |
+| 4 | The same as track 1, because Windows players choose the last track |
+
+**When you edit with tracks 2 and 3, mute tracks 1 and 4 in your editing program.** Otherwise you hear everything several times.
+
+All tracks have the same length. What is switched off or muted is silent in every track. If your PC cannot put several tracks into one video, microphone and apps are saved next to it as `Name.microphone.m4a` and `Name.apps.m4a`, and the control window tells you so. They start together with the video.
+
+### Good to know about **Only apps in the video**
 
 - Web apps installed from a browser play their sound through the browser, so the setting of the browser counts.
 - If an app in the video starts a hidden app, for example a launcher and its game, the first one may be silent until the hidden app is closed.
@@ -96,6 +125,8 @@ Good to know about **Only apps in the video**:
 ## File size
 
 Below the preview you see roughly how large the video gets per minute. The estimate is for a lot of motion; recordings with little motion are much smaller.
+
+The sound takes about 1.4 MB per minute, with separate audio tracks about 4.3 MB. Track 4 needs no extra space.
 
 ## What happens while recording
 
@@ -113,10 +144,9 @@ Below the preview you see roughly how large the video gets per minute. The estim
 
 ## Roadmap
 
-Version 1.0 has everything described above. These are ideas for later, without dates:
+Everything described above is already there. These are ideas for later, without dates:
 
 - [ ] Suppress Windows notifications while recording
-- [ ] Separate volume for microphone and PC sound
 - [ ] Round webcam picture, mirrored if you like
 - [ ] Choose your own shortcuts
 - [ ] Remember the position of the control window after closing the program
@@ -135,7 +165,7 @@ cargo test
 cargo test -- --ignored
 ```
 
-The last command checks video and PC sound on your graphics card and audio output.
+The last command checks video and PC sound on your graphics card and audio output. It shows small windows for a moment.
 
 The program is then in `target\release\clean-recorder.exe`.
 
@@ -149,15 +179,17 @@ The program is then in `target\release\clean-recorder.exe`.
 | `src/platform/windows/filter.rs` | Decides which windows are visible and which apps are heard |
 | `src/platform/windows/stage.rs` | The clean desktop |
 | `src/platform/windows/session.rs` | Course of a recording |
+| `src/platform/windows/opened.rs` | Closes the apps a recording has opened |
 | `src/platform/windows/capture.rs` | Captures the display, writes the MP4 |
-| `src/platform/windows/audio.rs` | Microphone, PC sound, mixing |
+| `src/platform/windows/audio.rs` | Microphone, PC sound, volumes, mixing |
+| `src/platform/windows/soundcheck.rs` | Sound check before a recording |
 | `src/platform/windows/clock.rs` | Time in the video, leaves out pauses |
 | `src/platform/windows/webcam.rs` | Webcam |
 | `src/platform/windows/overlay.rs` | The webcam on the screen while recording |
 | `src/platform/windows/thumbs.rs` | Live thumbnails in the preview |
 | `src/platform/stub.rs` | Sample data to view the user interface without Windows |
 
-To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.3.13`. GitHub then builds the program and prepares a draft release, which you check and publish.
+To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.4.0`. GitHub then builds the program and prepares a draft release, which you check and publish.
 
 Settings and templates are stored in `%APPDATA%\Clean Recorder\settings.json`.
 
