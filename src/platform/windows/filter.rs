@@ -40,6 +40,17 @@ impl Known {
     fn mode(&self) -> WindowMode {
         WindowMode::ALL[self.mode.load(Ordering::Relaxed) as usize]
     }
+
+    fn is_explorer(&self) -> bool {
+        self.folder || self.aumid == "microsoft.windows.explorer"
+    }
+
+    /// The same program can be in the list twice, for example from the desktop and from the start menu.
+    /// With two different ids they are web apps of one browser. All folders belong to Explorer.
+    fn same_program(&self, other: &Self) -> bool {
+        let same_exe = !self.exe.is_empty() && self.exe == other.exe;
+        same_exe && (self.aumid.is_empty() || other.aumid.is_empty()) || self.is_explorer() && other.is_explorer()
+    }
 }
 
 fn index(m: WindowMode) -> u8 {
@@ -309,20 +320,23 @@ pub fn frame_rect(w: HWND) -> Option<RECT> {
 }
 
 unsafe extern "system" fn collect(w: HWND, out: LPARAM) -> BOOL {
-    let list = unsafe { &mut *(out.0 as *mut Vec<HWND>) };
-    if unsafe { IsWindowVisible(w) }.as_bool() {
-        list.push(w);
-    }
+    unsafe { &mut *(out.0 as *mut Vec<HWND>) }.push(w);
     BOOL(1)
+}
+
+/// All windows, also invisible ones, topmost first.
+pub fn all_windows() -> Vec<HWND> {
+    let mut list = Vec::with_capacity(512);
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut list as *mut _ as isize));
+    }
+    list
 }
 
 /// All visible windows, topmost first.
 pub fn visible_windows() -> Vec<HWND> {
-    let mut list = Vec::with_capacity(64);
-    unsafe {
-        let _ = EnumWindows(Some(collect), LPARAM(&mut list as *mut _ as isize));
-    }
-    list.retain(|w| !cloaked(*w));
+    let mut list = all_windows();
+    list.retain(|w| unsafe { IsWindowVisible(*w) }.as_bool() && !cloaked(*w));
     list
 }
 
@@ -422,7 +436,7 @@ impl Filter {
 
     fn identify(&self, class: &str, aumid: &str, proc: &Proc) -> Option<usize> {
         if class == "CabinetWClass" || class == "ExploreWClass" {
-            return self.best(|k| k.folder || k.aumid == "microsoft.windows.explorer");
+            return self.best(Known::is_explorer);
         }
         for id in [aumid, proc.aumid.as_str()] {
             if !id.is_empty()
@@ -441,6 +455,19 @@ impl Filter {
 
     pub fn app_of(&self, w: HWND) -> Option<usize> {
         self.identify(&class_name(w), &self.aumid(w), &self.process(pid_of(w)))
+    }
+
+    /// Whether a window belongs to this entry of the list or to another one for the same program.
+    pub fn belongs(&self, w: HWND, app: usize) -> bool {
+        self.app_of(w).is_some_and(|i| i == app || self.apps[i].same_program(&self.apps[app]))
+    }
+
+    /// The same, for closing the window. An unknown program counts only if it was started after the app
+    /// (`time`): a window of a program that already ran could have appeared by chance.
+    pub fn opened_by(&self, w: HWND, app: usize, time: u64) -> bool {
+        let proc = self.process(pid_of(w));
+        let guessed = self.learned.lock().unwrap().exes.contains_key(&proc.path);
+        self.belongs(w, app) && (!guessed || proc.created.is_some_and(|c| c >= time))
     }
 
     pub fn verdict(&self, w: HWND) -> Verdict {
@@ -593,6 +620,29 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn one_program_can_be_in_the_list_twice() {
+        let folder = |id: &str| AppEntry { is_folder: true, on_desktop: true, ..app(id, "", WindowMode::Open) };
+        let exe = "C:\\Program Files\\Web\\web.exe";
+        let desktop = AppEntry { on_desktop: true, ..app("C:\\Users\\x\\Desktop\\Web.lnk", exe, WindowMode::Open) };
+        let list = [
+            desktop,
+            app("web", exe, WindowMode::Open),
+            app("web.mail", exe, WindowMode::Open),
+            app("other", "C:\\Program Files\\Other\\other.exe", WindowMode::Open),
+            app("Microsoft.Windows.Explorer", "", WindowMode::Open),
+            folder("C:\\Holiday"),
+            app("store app", "", WindowMode::Open),
+            app("another store app", "", WindowMode::Open),
+        ];
+        let f = Filter::new(&list);
+        let same: Vec<(usize, usize)> = (0..list.len())
+            .flat_map(|a| (a + 1..list.len()).map(move |b| (a, b)))
+            .filter(|&(a, b)| f.apps[a].same_program(&f.apps[b]))
+            .collect();
+        assert_eq!(same, [(0, 1), (0, 2), (4, 5)]);
+    }
+
     fn proc(path: &str) -> Proc {
         Proc { path: path.to_lowercase(), ..Default::default() }
     }

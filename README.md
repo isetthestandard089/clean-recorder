@@ -101,7 +101,8 @@ Below the preview you see roughly how large the video gets per minute. The estim
 
 - The Windows taskbar on the recorded display is hidden.
 - Windows that are not allowed are minimized. Until they are gone, the video holds the last clean frame.
-- Everything comes back at the end. After a crash, start the program once to restore the taskbar.
+- At the end, also of a test run, the apps opened by Clean Recorder or from its desktop and taskbar are closed, like with the X. What was open before stays open, and so does an app that asks whether to save. Apps that keep running in the notification area do so here as well.
+- Everything else comes back at the end. After a crash, start the program once to restore the taskbar.
 
 ## Known limits
 
@@ -156,7 +157,7 @@ The program is then in `target\release\clean-recorder.exe`.
 | `src/platform/windows/thumbs.rs` | Live thumbnails in the preview |
 | `src/platform/stub.rs` | Sample data to view the user interface without Windows |
 
-To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.3.12`. GitHub then builds the program and prepares a draft release, which you check and publish.
+To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.3.13`. GitHub then builds the program and prepares a draft release, which you check and publish.
 
 Settings and templates are stored in `%APPDATA%\Clean Recorder\settings.json`.
 

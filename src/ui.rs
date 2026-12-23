@@ -959,7 +959,7 @@ impl App {
                     let size = if *seconds >= 3600 { 33.0 } else { 42.0 };
                     ("", time_text(*seconds), size, if *paused { "paused" } else { "" })
                 }
-                _ => ("", "Saving".into(), 28.0, ""),
+                _ => ("", if self.recording { "Saving" } else { "Closing" }.into(), 28.0, ""),
             };
             let mut text = ui.new_child(UiBuilder::new().max_rect(place).id_salt("time").layout(Layout::top_down(Align::Min)));
             text.spacing_mut().item_spacing.y = 0.0;

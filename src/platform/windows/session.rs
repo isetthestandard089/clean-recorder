@@ -1,6 +1,7 @@
 //! Course of a recording: prepare the desktop, filter windows, record, restore everything.
 
 use super::filter::{self, Filter, Verdict};
+use super::opened::Opened;
 use super::overlay::Overlay;
 use super::stage::{self, Action, Stage};
 use super::webcam::LiveWebcam;
@@ -390,14 +391,34 @@ struct Recorder {
 }
 
 type Note = Option<(String, Instant)>;
-/// App, time, and the windows that already existed then.
-type Launched = Vec<(usize, Instant, HashSet<isize>)>;
 
-fn launch(cfg: &SessionConfig, i: usize, filter: &Filter, launched: &mut Launched, note: &mut Note) {
+fn launch(cfg: &SessionConfig, i: usize, filter: &Filter, opened: &mut Opened, note: &mut Note) {
     filter.note_launch(i);
-    launched.push((i, Instant::now(), filter::app_windows().iter().map(|w| w.0 as isize).collect()));
+    opened.launch(i, filter);
     if let Err(e) = apps::launch(&cfg.apps[i]) {
+        opened.failed();
         *note = Some((e, Instant::now()));
+    }
+}
+
+/// Waits a moment and processes the messages of our own windows.
+fn wait() {
+    let mut msg = MSG::default();
+    unsafe {
+        MsgWaitForMultipleObjects(None, false, 30, QS_ALLINPUT);
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Windows may refuse to bring a window of another program to the front, this way always works.
+fn raise(w: HWND) {
+    unsafe {
+        let topmost = GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+        for after in [HWND_TOPMOST, HWND_NOTOPMOST].into_iter().filter(|_| !topmost) {
+            let _ = SetWindowPos(w, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
     }
 }
 
@@ -416,6 +437,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
     let gap = mi.rcMonitor.bottom - mi.rcWork.bottom;
     let bar_height = if gap > 20 { gap } else { (48.0 * m.scale) as i32 };
 
+    let mut opened = Opened::new();
     let mut desk = Desktop::new(m, cfg.taskbar);
     let mut stage = Stage::create(&cfg, bar_height)?;
     let hotkeys = HotKeys::new();
@@ -442,10 +464,9 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
     }
     // Shown after the countdown, hence the later time.
     let mut note: Note = hotkeys.taken.map(|k| (format!("Another program uses {k}"), Instant::now() + Duration::from_secs(3)));
-    let mut launched = Launched::new();
     for i in 0..cfg.apps.len() {
         if cfg.apps[i].choice.window == WindowMode::Open && !present.contains(&i) {
-            launch(&cfg, i, &filter, &mut launched, &mut note);
+            launch(&cfg, i, &filter, &mut opened, &mut note);
         }
     }
 
@@ -510,7 +531,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
                     Some(&w) => unsafe {
                         let _ = SetForegroundWindow(w);
                     },
-                    None => launch(&cfg, i, &filter, &mut launched, &mut note),
+                    None => launch(&cfg, i, &filter, &mut opened, &mut note),
                 }
             }
         }
@@ -547,7 +568,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
                 }
                 continue;
             }
-            launch(&cfg, i, &filter, &mut launched, &mut note);
+            launch(&cfg, i, &filter, &mut opened, &mut note);
         }
 
         // Remove unwanted windows right away.
@@ -560,16 +581,9 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
         desk.hide_bars();
 
         // Move newly opened windows to the recorded display.
-        launched.retain(|l| l.1.elapsed() < Duration::from_secs(20));
-        if !launched.is_empty() {
-            for w in filter::app_windows() {
-                let key = w.0 as isize;
-                if launched.iter().any(|l| !l.2.contains(&key) && filter.app_of(w) == Some(l.0))
-                    && filter::frame_rect(w).is_some_and(|r| !overlaps(&r, &area))
-                    && !unsafe { IsIconic(w) }.as_bool()
-                {
-                    bring_to(w, &area);
-                }
+        for w in opened.arrived(&filter) {
+            if filter::frame_rect(w).is_some_and(|r| !overlaps(&r, &area)) && !unsafe { IsIconic(w) }.as_bool() {
+                bring_to(w, &area);
             }
         }
 
@@ -611,12 +625,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
             let rec = recorder.take().expect("is running");
             // Keep processing messages while the file is being written.
             while !rec.thread.is_finished() {
-                unsafe {
-                    MsgWaitForMultipleObjects(None, false, 30, QS_ALLINPUT);
-                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                        DispatchMessageW(&msg);
-                    }
-                }
+                wait();
             }
             break match rec.thread.join() {
                 Ok(Ok(())) => Ok(Some(output.clone())),
@@ -635,6 +644,18 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
             },
         );
     };
+
+    // The video is complete, so none of this is in it. Our own desktop still covers the rest.
+    if !opened.is_empty() {
+        set_state(shared, ctx, SessionState::Finishing);
+    }
+    let stay = opened.close(&filter, wait);
+    drop(overlay);
+    drop(hotkeys);
+    drop(stage);
+    drop(desk);
+    // The question of an app must not be behind the other windows.
+    stay.into_iter().rev().for_each(raise);
     result
 }
 

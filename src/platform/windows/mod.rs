@@ -5,6 +5,7 @@ mod audio;
 mod capture;
 mod clock;
 mod filter;
+mod opened;
 mod overlay;
 mod session;
 mod soundcheck;
