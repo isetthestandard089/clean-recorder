@@ -32,9 +32,9 @@ The program is not signed, so Windows may show a warning the first time.
 ## Your first recording
 
 1. For each app you want to show, tick **Icon** and choose a **Window** setting:
-   - **Open**: visible from the start
+   - **Open**: opens by itself and is visible from the start
    - **On launch**: appears once you open the app in the video
-   - **Hidden**: never visible
+   - **Hidden**: never visible, also without an icon
 2. Use **Test run** to check everything without recording.
 3. Click **Start recording**. Recording begins after three seconds.
 4. Press **Ctrl+Shift+F8** to pause and to continue, **Ctrl+Shift+F9** to finish.
@@ -156,7 +156,7 @@ The program is then in `target\release\clean-recorder.exe`.
 | `src/platform/windows/thumbs.rs` | Live thumbnails in the preview |
 | `src/platform/stub.rs` | Sample data to view the user interface without Windows |
 
-To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.3.5`. GitHub then builds the program and prepares a draft release, which you check and publish.
+To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.3.6`. GitHub then builds the program and prepares a draft release, which you check and publish.
 
 Settings and templates are stored in `%APPDATA%\Clean Recorder\settings.json`.
 

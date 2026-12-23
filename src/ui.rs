@@ -1237,11 +1237,11 @@ impl App {
                 let mut apply: Option<Box<dyn Fn(&mut Choice)>> = None;
                 for m in [WindowMode::Launchable, WindowMode::Off] {
                     if theme::option(ui, false, &format!("Window: {}", m.label())).clicked() {
-                        apply = Some(Box::new(move |c| c.window = m));
+                        apply = Some(Box::new(move |c| c.set_window(m)));
                     }
                 }
                 if theme::option(ui, false, "Hide icons").clicked() {
-                    apply = Some(Box::new(|c| c.icon = false));
+                    apply = Some(Box::new(|c| c.set_icon(false)));
                 }
                 if let Some(f) = apply {
                     for &i in &visible {
@@ -1293,23 +1293,23 @@ impl App {
                     let window = a.choice.window;
                     theme::select(ui, &format!("{}: window", a.name), 112.0, 150.0, window.label(), |ui| {
                         for m in WindowMode::ALL {
-                            if theme::option(ui, window == m, m.label()).clicked() {
-                                a.choice.window = m;
+                            if theme::option(ui, window == m, m.label()).on_hover_text(m.help()).clicked() {
+                                a.choice.set_window(m);
                             }
                         }
                     });
                     ui.allocate_ui_with_layout(vec2(40.0, 32.0), Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                        theme::check(ui, &mut a.choice.icon, &format!("{}: desktop icon", a.name));
+                        let mut icon = a.choice.icon;
+                        theme::check(ui, &mut icon, &format!("{}: desktop icon", a.name));
+                        if icon != a.choice.icon {
+                            a.choice.set_icon(icon);
+                        }
                     });
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(egui::Label::new(&a.name).truncate()).on_hover_text(&a.name);
                     });
                 });
                 if a.choice != before {
-                    // An icon that cannot open its window is rarely intended.
-                    if a.choice.icon && !before.icon && a.choice.window == WindowMode::Off {
-                        a.choice.window = WindowMode::Launchable;
-                    }
                     self.dirty = true;
                     self.live_at = None;
                 }

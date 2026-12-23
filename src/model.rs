@@ -36,6 +36,14 @@ impl WindowMode {
             WindowMode::Open => "Open",
         }
     }
+    /// Shown for the options in the list of apps.
+    pub fn help(self) -> &'static str {
+        match self {
+            WindowMode::Off => "Never in the video, neither window nor icon",
+            WindowMode::Launchable => "Appears once you open it yourself",
+            WindowMode::Open => "Opens by itself when you start",
+        }
+    }
 }
 
 /// Volume in the recording. What is heard on the PC stays as it is.
@@ -67,6 +75,21 @@ pub struct Choice {
     pub window: WindowMode,
     #[serde(default)]
     pub volume: Volume,
+}
+
+impl Choice {
+    /// A hidden app has no icon: it could not open anything and would be missing in the taskbar.
+    pub fn set_window(&mut self, m: WindowMode) {
+        self.window = m;
+        self.icon &= m != WindowMode::Off;
+    }
+
+    pub fn set_icon(&mut self, on: bool) {
+        self.icon = on;
+        if on && self.window == WindowMode::Off {
+            self.window = WindowMode::Launchable;
+        }
+    }
 }
 
 /// RGBA, not premultiplied.
@@ -722,7 +745,16 @@ impl Settings {
         std::fs::read(Self::dir().join("settings.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
+            .map(Self::without_hidden_icons)
             .unwrap_or_default()
+    }
+
+    /// Up to version 1.3.5 a hidden app could have an icon. It stays hidden, to be on the safe side.
+    fn without_hidden_icons(mut self) -> Self {
+        for choices in self.templates.values_mut().map(|t| &mut t.choices).chain([&mut self.choices]) {
+            choices.retain(|_, c| c.window != WindowMode::Off);
+        }
+        self
     }
     pub fn save(&self) {
         let dir = Self::dir();
@@ -1021,6 +1053,28 @@ mod tests {
             place.drag(&mut webcam, aspect, moved, None, (9000, 9000));
             assert_eq!((webcam.x, webcam.y), (1.0, 1.0));
         }
+    }
+
+    #[test]
+    fn hidden_apps_have_no_icon() {
+        let mut c = Choice::default();
+        c.set_icon(true);
+        assert_eq!((c.icon, c.window), (true, WindowMode::Launchable));
+        c.set_window(WindowMode::Open);
+        assert!(c.icon);
+        c.set_window(WindowMode::Off);
+        assert_eq!(c, Choice::default());
+        // Without an icon it can still be opened by other means.
+        c.set_window(WindowMode::Launchable);
+        c.set_icon(false);
+        assert_eq!((c.icon, c.window), (false, WindowMode::Launchable));
+        // From an older version, also in templates.
+        let mut s = Settings::default();
+        s.choices.insert("a".into(), Choice { icon: true, ..Default::default() });
+        s.choices.insert("b".into(), Choice { icon: true, window: WindowMode::Open, ..Default::default() });
+        s.templates.insert("t".into(), s.to_template());
+        let s = s.without_hidden_icons();
+        assert!(s.choices.keys().eq(["b"]) && s.templates["t"].choices == s.choices);
     }
 
     #[test]
