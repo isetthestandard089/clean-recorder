@@ -7,7 +7,7 @@ use super::audio::{self, Input, Mixer, Packet, Recorder};
 use super::clock::Clock;
 use super::filter::{Filter, Program};
 use super::webcam::{CameraFrame, LiveWebcam};
-use crate::model::{ALL_SOUND_HINT, AUDIO_BITRATE, SessionConfig, SoundFrom, Webcam};
+use crate::model::{ALL_SOUND_HINT, AUDIO_BITRATE, SessionConfig, SoundFrom, Volumes, Webcam};
 use image::RgbaImage;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -572,6 +572,8 @@ pub struct Control {
     pub pause: AtomicBool,
     /// Changed settings, until the recording has taken them over.
     pub update: Mutex<Option<SessionConfig>>,
+    /// Changed volumes, also until they are taken over.
+    pub volumes: Mutex<Option<Volumes>>,
 }
 
 enum Sounding {
@@ -642,6 +644,7 @@ struct Sound {
     mixer: Mixer,
     clock: Arc<Clock>,
     filter: Arc<Filter>,
+    volumes: Volumes,
     microphone: Option<Input>,
     /// Record everything the PC plays.
     everything: bool,
@@ -659,6 +662,7 @@ impl Sound {
             mixer: Mixer::new(),
             clock: clock.clone(),
             filter: filter.clone(),
+            volumes: cfg.volumes.clone(),
             microphone: None,
             everything: false,
             watch: None,
@@ -683,7 +687,12 @@ impl Sound {
         }
     }
 
-    /// Takes over the settings, also while recording.
+    /// Only changes how loud the sources are mixed; none of them is opened again.
+    fn set_volumes(&mut self, volumes: Volumes) {
+        self.volumes = volumes;
+    }
+
+    /// Takes over the settings, also while recording. The volumes come through `set_volumes`.
     fn change(&mut self, cfg: &SessionConfig) {
         self.microphone = cfg.audio.clone().map(Input::Microphone);
         self.everything = cfg.system_audio && cfg.sound_from == SoundFrom::All;
@@ -725,7 +734,9 @@ impl Sound {
             std::thread::spawn(move || drop(t));
         }
         for input in wanted.into_iter().filter(|_| open) {
-            if self.tracks.iter().any(|t| t.input == input) {
+            if let Some(t) = self.tracks.iter_mut().find(|t| t.input == input) {
+                // Perhaps the process belongs to another app by now.
+                t.input = input;
                 continue;
             }
             let (tx, rx) = channel();
@@ -781,6 +792,12 @@ impl Sound {
         let confirmed = self.check.as_ref().map_or(0, |c| c.until);
         for t in &mut self.tracks {
             let Sounding::On(r) = &t.state else { continue };
+            let volume = match &t.input {
+                Input::Microphone(_) => self.volumes.microphone.factor(),
+                Input::System => self.volumes.pc.factor(),
+                Input::App(p) => self.volumes.app(&p.app),
+            };
+            self.mixer.set_volume(t.id, volume);
             t.held.extend(r.packets.try_iter());
             let until = if matches!(t.input, Input::App(_)) { confirmed } else { u64::MAX };
             while let Some(p) = t.held.pop_front_if(|p| p.end() <= until) {
@@ -872,6 +889,9 @@ pub fn record(
                 c.set_background(&gpu, img);
             }
             cfg = new;
+        }
+        if let Some(v) = control.volumes.lock().unwrap().take() {
+            sound.set_volumes(v);
         }
         // Order matters: fetch the frame first, then check whether it was clean.
         match source.latest(&gpu, &latest) {
@@ -1011,6 +1031,7 @@ mod tests {
             audio: None,
             system_audio: true,
             sound_from: SoundFrom::All,
+            volumes: Volumes::default(),
             webcam: Webcam::default(),
             layout: FrameLayout::new(display, out_size, fit, 0.0),
             background: Some(Arc::new(image::RgbaImage::from_pixel(out_size.0, out_size.1, image::Rgba([0, 0, 200, 255])))),
@@ -1152,7 +1173,7 @@ mod tests {
 
     fn player(folder: &str, window: WindowMode) -> AppEntry {
         let target = Some(Player::exe(folder).display().to_string());
-        AppEntry { id: folder.into(), name: folder.into(), target, choice: Choice { icon: false, window }, ..Default::default() }
+        AppEntry { id: folder.into(), name: folder.into(), target, choice: Choice { window, ..Default::default() }, ..Default::default() }
     }
 
     /// Two other programs play different tones; only the allowed one is heard, also after changes.
@@ -1241,10 +1262,63 @@ mod tests {
         assert!(levels[1].iter().all(|l| *l < 1.0));
     }
 
+    /// Microphone and three processes of two apps with the same name, each with a constant sound.
+    #[test]
+    fn volumes_change_without_opening_anything_again() {
+        let volume = |percent| Volume { percent, muted: false };
+        let program = |pid, app: &str| Program { pid, created: Some(1), app: app.into(), name: "Same name".into() };
+        let clock = Arc::new(Clock::default());
+        let mut cfg = config(Format::Square, Fit::Whole);
+        cfg.system_audio = false;
+        cfg.volumes = Volumes { microphone: volume(50), pc: volume(100), apps: [("b".into(), volume(20))].into() };
+        let mut s = Sound::open(&cfg, &clock, &Arc::new(Filter::new(&[]))).unwrap();
+        let microphone = Input::Microphone(Device { id: "m".into(), name: "Mic".into() });
+        s.microphone = Some(microphone.clone());
+        let inputs = [microphone, Input::App(program(1, "a")), Input::App(program(2, "a")), Input::App(program(3, "b"))];
+        let mut senders = Vec::new();
+        for (id, input) in inputs.into_iter().enumerate() {
+            let (tx, packets) = channel();
+            senders.push(tx);
+            s.tracks.push(Track { id, input, state: Sounding::On(Recorder::fake(packets)), held: VecDeque::new() });
+            s.mixer.start(id);
+        }
+        s.next_id = 4;
+        let check = |third: &str| Some(Check { until: u64::MAX, programs: Some(vec![program(1, "a"), program(2, "a"), program(3, third)]) });
+        s.check = check("b");
+        let mut start = 0;
+        // 50 ms, then the last value: any change has faded in by then.
+        let mut play = |s: &mut Sound| {
+            for (tx, v) in senders.iter().zip([1000i16, 2000, 3000, 5000]) {
+                tx.send(Packet { start, pcm: v.to_le_bytes().repeat(4800) }).unwrap();
+            }
+            start += 2400;
+            let p = s.next(false).unwrap();
+            assert_eq!(p.end(), start);
+            i16::from_le_bytes(p.pcm[p.pcm.len() - 2..].try_into().unwrap())
+        };
+        assert_eq!(play(&mut s), 500 + 5000 + 1000);
+        let mut volumes = cfg.volumes.clone();
+        // One slider for both processes of the app.
+        volumes.apps.insert("a".into(), volume(10));
+        s.set_volumes(volumes.clone());
+        assert_eq!(play(&mut s), 500 + 500 + 1000);
+        // On top of the apps, but not of the microphone.
+        volumes.pc = volume(150);
+        s.set_volumes(volumes.clone());
+        assert_eq!(play(&mut s), 500 + 750 + 1500);
+        volumes.microphone.muted = true;
+        s.set_volumes(volumes.clone());
+        assert_eq!(play(&mut s), 750 + 1500);
+        // The process turns out to belong to the other app.
+        s.check = check("a");
+        assert_eq!(play(&mut s), 750 + 750);
+        assert_eq!((s.tracks.iter().map(|t| t.id).collect::<Vec<_>>(), s.next_id), (vec![0, 1, 2, 3], 4));
+    }
+
     /// Sound that arrived after the last check waits for the next one.
     #[test]
     fn unconfirmed_sound_is_held_back() {
-        let program = |pid| Program { pid, created: Some(1), name: "App".into() };
+        let program = |pid| Program { pid, created: Some(1), app: "app".into(), name: "App".into() };
         let clock = Arc::new(Clock::default());
         let mut cfg = config(Format::Square, Fit::Whole);
         cfg.system_audio = false;

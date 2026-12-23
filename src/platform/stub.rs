@@ -141,6 +141,7 @@ impl Session {
     pub fn update(&mut self, cfg: SessionConfig) {
         self.hint = sound_hint(&cfg);
     }
+    pub fn set_volumes(&mut self, _v: Volumes) {}
     pub fn webcam(&self) -> Webcam {
         self.webcam.clone()
     }

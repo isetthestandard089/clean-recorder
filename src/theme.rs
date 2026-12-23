@@ -396,6 +396,8 @@ pub enum Icon {
     Moon,
     Down,
     Warning,
+    Speaker,
+    Muted,
 }
 
 /// Draws an icon into a square with the given side length.
@@ -457,6 +459,17 @@ pub fn icon(p: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
             path(&[(0.0, -0.36), (0.42, 0.36), (-0.42, 0.36), (0.0, -0.36)]);
             path(&[(0.0, -0.1), (0.0, 0.1)]);
             p.circle_filled(at(0.0, 0.23), stroke.width * 0.6, color);
+        }
+        Icon::Speaker | Icon::Muted => {
+            path(&[(-0.42, -0.14), (-0.24, -0.14), (-0.02, -0.34), (-0.02, 0.34), (-0.24, 0.14), (-0.42, 0.14), (-0.42, -0.14)]);
+            if icon == Icon::Muted {
+                path(&[(0.16, -0.14), (0.42, 0.14)]);
+                path(&[(0.42, -0.14), (0.16, 0.14)]);
+            } else {
+                for r in [0.16, 0.34] {
+                    p.line((-5..=5).map(|i| at(0.06, 0.0) + r * size * Vec2::angled(i as f32 * 0.17)).collect(), stroke);
+                }
+            }
         }
     }
 }
@@ -821,13 +834,18 @@ pub fn option(ui: &mut Ui, on: bool, text: &str) -> Response {
 
 /// Slider: red up to the raised knob.
 pub fn slider(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>, width: f32, name: &str) -> Response {
+    slider_in_steps(ui, value, range, 0.0, width, name)
+}
+
+/// With `step` 0 it moves freely.
+fn slider_in_steps(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>, step: f64, width: f32, name: &str) -> Response {
     let c = palette(ui);
     let r = ui
         .scope(|ui| {
             // egui moves it, also with the keyboard. What it draws is not visible.
             ui.set_opacity(0.0);
             ui.spacing_mut().slider_width = width;
-            ui.add(egui::Slider::new(value, range.clone()).show_value(false).handle_shape(egui::style::HandleShape::Circle))
+            ui.add(egui::Slider::new(value, range.clone()).step_by(step).show_value(false).handle_shape(egui::style::HandleShape::Circle))
         })
         .inner;
     let now = *value;
@@ -843,6 +861,40 @@ pub fn slider(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>
         focus(ui.painter(), knob, PILL);
     }
     r
+}
+
+/// Loudspeaker, crossed out while muted.
+pub fn mute(ui: &mut Ui, muted: &mut bool, name: &str) -> bool {
+    let (rect, r) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    if r.clicked() {
+        *muted = !*muted;
+    }
+    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *muted, format!("Mute {name}")));
+    body(ui, &r, rect.shrink(1.0), PILL, Height::Small);
+    let c = palette(ui);
+    icon(ui.painter(), if *muted { Icon::Muted } else { Icon::Speaker }, rect.center(), 17.0, if *muted { c.muted } else { c.ink });
+    r.on_hover_text(if *muted { "Unmute" } else { "Mute" }).clicked()
+}
+
+/// Mute button, slider and value. Uses the whole width.
+pub fn volume(ui: &mut Ui, percent: &mut u8, max: u8, muted: &mut bool, name: &str) -> bool {
+    const VALUE: f32 = 50.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let mut changed = mute(ui, muted, name);
+        let mut value = *percent as f32;
+        let width = (ui.available_width() - VALUE - 10.0).max(40.0);
+        if slider_in_steps(ui, &mut value, 0.0..=max as f32, 1.0, width, &format!("{name}: volume in percent")).changed() {
+            *percent = value.round() as u8;
+            changed = true;
+        }
+        let c = palette(ui);
+        let (rect, _) = ui.allocate_exact_size(vec2(VALUE, 20.0), Sense::hover());
+        let (text, color) = if *muted { ("Muted".into(), c.muted) } else { (format!("{percent}%"), c.ink) };
+        ui.painter().text(rect.right_center(), egui::Align2::RIGHT_CENTER, text, bold(13.5), color);
+        changed
+    })
+    .inner
 }
 
 /// Sign in front of an error. Not red, that is only for recording.
@@ -897,6 +949,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn volume_works_with_the_keyboard() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let (mut percent, mut muted) = (148, false);
+        let press = |key, percent: &mut u8, muted: &mut bool| {
+            for pressed in [true, false] {
+                let event = Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+                let input = egui::RawInput { events: vec![event], ..Default::default() };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| volume(ui, percent, 150, muted, "Browser"));
+                });
+            }
+        };
+        press(Key::Tab, &mut percent, &mut muted);
+        press(Key::Space, &mut percent, &mut muted);
+        assert_eq!((percent, muted), (148, true));
+        press(Key::Tab, &mut percent, &mut muted);
+        press(Key::ArrowLeft, &mut percent, &mut muted);
+        assert_eq!((percent, muted), (147, true));
+        // Stops at the end.
+        (0..5).for_each(|_| press(Key::ArrowRight, &mut percent, &mut muted));
+        assert_eq!(percent, 150);
     }
 
     #[test]

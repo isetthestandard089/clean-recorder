@@ -38,10 +38,35 @@ impl WindowMode {
     }
 }
 
+/// Volume in the recording. What is heard on the PC stays as it is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Volume {
+    /// 100 leaves the sound exactly as it is.
+    pub percent: u8,
+    pub muted: bool,
+}
+
+impl Default for Volume {
+    fn default() -> Self {
+        Self { percent: 100, muted: false }
+    }
+}
+
+impl Volume {
+    pub const MAX: u8 = 150;
+
+    pub fn factor(self) -> f32 {
+        if self.muted { 0.0 } else { self.percent.min(Self::MAX) as f32 / 100.0 }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct Choice {
     pub icon: bool,
     pub window: WindowMode,
+    #[serde(default)]
+    pub volume: Volume,
 }
 
 /// RGBA, not premultiplied.
@@ -69,6 +94,11 @@ pub struct AppEntry {
 impl AppEntry {
     pub fn selected(&self) -> bool {
         self.choice.icon || self.choice.window != WindowMode::Off
+    }
+
+    /// May be heard with `SoundFrom::Apps`. Explorer, which also shows the folders, is never recorded.
+    pub fn audible(&self) -> bool {
+        self.choice.window != WindowMode::Off && !self.is_folder && !self.id.eq_ignore_ascii_case("Microsoft.Windows.Explorer")
     }
 }
 
@@ -177,6 +207,29 @@ impl SoundFrom {
             SoundFrom::All => "All sound",
             SoundFrom::Apps => "Only apps in the video",
         }
+    }
+}
+
+/// The volume of every sound source. Kept apart from `SessionConfig`, because it changes many times per
+/// second while a slider moves.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Volumes {
+    pub microphone: Volume,
+    /// All PC sound; applies on top of the volume of each app.
+    pub pc: Volume,
+    /// By `AppEntry::id`; apps that are not listed have the default.
+    pub apps: BTreeMap<String, Volume>,
+}
+
+impl Volumes {
+    pub fn new(s: &Settings, apps: &[AppEntry]) -> Self {
+        let changed = apps.iter().filter(|a| a.audible() && a.choice.volume != Volume::default());
+        Self { microphone: s.mic_volume, pc: s.pc_volume, apps: changed.map(|a| (a.id.clone(), a.choice.volume)).collect() }
+    }
+
+    /// Volume of an app in the mix.
+    pub fn app(&self, id: &str) -> f32 {
+        self.apps.get(id).copied().unwrap_or_default().factor() * self.pc.factor()
     }
 }
 
@@ -442,6 +495,10 @@ pub struct Template {
     #[serde(default)]
     pub sound_from: SoundFrom,
     #[serde(default)]
+    pub mic_volume: Volume,
+    #[serde(default)]
+    pub pc_volume: Volume,
+    #[serde(default)]
     pub webcam: Webcam,
     #[serde(default)]
     pub format: Format,
@@ -487,6 +544,9 @@ pub struct Settings {
     /// Sound the PC plays.
     pub system_audio: bool,
     pub sound_from: SoundFrom,
+    pub mic_volume: Volume,
+    /// The volume of each app is in `choices`.
+    pub pc_volume: Volume,
     pub webcam: Webcam,
     pub format: Format,
     pub fit: Fit,
@@ -519,6 +579,8 @@ impl Default for Settings {
             mic: on(),
             system_audio: false,
             sound_from: SoundFrom::default(),
+            mic_volume: Volume::default(),
+            pc_volume: Volume::default(),
             webcam: Webcam::default(),
             format: Format::Display,
             fit: Fit::Whole,
@@ -550,6 +612,8 @@ impl Settings {
             mic: self.mic,
             system_audio: self.system_audio,
             sound_from: self.sound_from,
+            mic_volume: self.mic_volume,
+            pc_volume: self.pc_volume,
             webcam: self.webcam.clone(),
             format: self.format,
             fit: self.fit,
@@ -570,6 +634,8 @@ impl Settings {
         self.mic = t.mic;
         self.system_audio = t.system_audio;
         self.sound_from = t.sound_from;
+        self.mic_volume = t.mic_volume;
+        self.pc_volume = t.pc_volume;
         self.webcam = t.webcam.clone();
         self.format = t.format;
         self.fit = t.fit;
@@ -663,6 +729,8 @@ pub struct SessionConfig {
     pub audio: Option<Device>,
     pub system_audio: bool,
     pub sound_from: SoundFrom,
+    /// At the start; changes come through `Session::set_volumes`.
+    pub volumes: Volumes,
     pub webcam: Webcam,
     pub layout: FrameLayout,
     /// Visible around the display if it does not fill the video.
@@ -764,13 +832,15 @@ mod tests {
             mic: false,
             system_audio: true,
             sound_from: SoundFrom::All,
+            mic_volume: Volume { percent: 130, muted: false },
+            pc_volume: Volume { percent: 40, muted: true },
             format: Format::TikTok,
             fit: Fit::Fill,
             section: 0.3,
             webcam: Webcam { on: true, x: 0.1, y: 0.7, size: 0.33, ..Default::default() },
             ..Default::default()
         };
-        s.choices.insert("a".into(), Choice { icon: true, window: WindowMode::Open });
+        s.choices.insert("a".into(), Choice { icon: true, window: WindowMode::Open, volume: Volume { percent: 70, muted: false } });
         let t: Template = serde_json::from_slice(&serde_json::to_vec(&s.to_template()).unwrap()).unwrap();
         let mut other = Settings { file_name: "Other".into(), ..Default::default() };
         other.apply_template(&t);
@@ -781,14 +851,44 @@ mod tests {
     #[test]
     fn templates_from_older_versions_still_load() {
         let old = r#"{"monitor":0,"wallpaper":{"BuiltIn":1},"taskbar":true,"cursor":true,"resolution":"Original",
-            "fps":60,"quality":"High","audio":{"id":"a","name":"Mic"},"choices":{}}"#;
+            "fps":60,"quality":"High","audio":{"id":"a","name":"Mic"},
+            "choices":{"x":{"icon":true,"window":"Open"}}}"#;
         let t: Template = serde_json::from_str(old).unwrap();
         let mut s = Settings::default();
         s.apply_template(&t);
         assert_eq!(s.microphone().unwrap().name, "Mic");
         assert!(!s.system_audio && !s.webcam.on);
         assert_eq!(s.sound_from, SoundFrom::Apps);
+        let full = Volume { percent: 100, muted: false };
+        assert_eq!((s.mic_volume, s.pc_volume, s.choices["x"].volume), (full, full, full));
         assert_eq!(s.output_size(1920, 1080), (1920, 1080));
+    }
+
+    #[test]
+    fn settings_from_older_versions_have_full_volume() {
+        let old = r#"{"mic":true,"system_audio":true,"choices":{"x":{"icon":false,"window":"Launchable"}}}"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        let full = Volume { percent: 100, muted: false };
+        assert_eq!((s.mic_volume, s.pc_volume, s.choices["x"].volume, Choice::default().volume), (full, full, full, full));
+    }
+
+    #[test]
+    fn volume_of_an_app_follows_the_volume_of_all_pc_sound() {
+        let app = |id: &str, window, percent| AppEntry {
+            id: id.into(),
+            name: "Same name".into(),
+            choice: Choice { window, volume: Volume { percent, muted: false }, ..Default::default() },
+            ..Default::default()
+        };
+        let mut s = Settings { pc_volume: Volume { percent: 50, muted: false }, ..Default::default() };
+        let apps = [app("a", WindowMode::Open, 80), app("b", WindowMode::Launchable, 150), app("c", WindowMode::Off, 10)];
+        let v = Volumes::new(&s, &apps);
+        assert_eq!((v.app("a"), v.app("b"), v.app("other")), (0.4, 0.75, 0.5));
+        assert!(!v.apps.contains_key("c"));
+        s.pc_volume.muted = true;
+        assert_eq!(Volumes::new(&s, &apps).app("b"), 0.0);
+        // Too much, for example from a file changed by hand.
+        assert_eq!(Volume { percent: 255, muted: false }.factor(), 1.5);
     }
 
     #[test]
@@ -893,7 +993,7 @@ mod tests {
     #[test]
     fn settings_roundtrip() {
         let mut s = Settings::default();
-        s.choices.insert("x".into(), Choice { icon: true, window: WindowMode::Open });
+        s.choices.insert("x".into(), Choice { icon: true, window: WindowMode::Open, ..Default::default() });
         let t: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert_eq!(t.choices, s.choices);
     }

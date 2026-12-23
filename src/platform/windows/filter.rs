@@ -26,6 +26,7 @@ pub enum Verdict {
 }
 
 struct Known {
+    id: String,
     name: String,
     /// Position in `WindowMode::ALL`; changes while recording.
     mode: AtomicU8,
@@ -68,10 +69,12 @@ struct Proc {
 pub struct Program {
     pub pid: u32,
     pub created: Option<u64>,
-    /// Name of the app it belongs to.
+    /// `AppEntry::id` of the app it belongs to; names can be the same.
+    pub app: String,
     pub name: String,
 }
 
+/// The same process, whatever app it belongs to: another app is no reason to open it again.
 impl PartialEq for Program {
     fn eq(&self, other: &Self) -> bool {
         (self.pid, self.created) == (other.pid, other.created)
@@ -317,6 +320,7 @@ impl Filter {
                 // Shared folders are no use for matching.
                 let generic = dir.starts_with(&windows_dir) || dir.matches('\\').count() < 2;
                 Known {
+                    id: a.id.clone(),
                     name: a.name.clone(),
                     mode: AtomicU8::new(index(a.choice.window)),
                     folder: a.is_folder,
@@ -490,7 +494,10 @@ impl Filter {
             .collect();
         audible_trees(&list, |i| self.apps[i].mode() != WindowMode::Off)
             .into_iter()
-            .map(|(i, app)| Program { pid: list[i].pid, created: list[i].created, name: self.apps[app].name.clone() })
+            .map(|(i, app)| {
+                let Known { id, name, .. } = &self.apps[app];
+                Program { pid: list[i].pid, created: list[i].created, app: id.clone(), name: name.clone() }
+            })
             .collect()
     }
 
@@ -523,7 +530,7 @@ mod tests {
             id: id.into(),
             name: id.into(),
             target: (!target.is_empty()).then(|| target.into()),
-            choice: Choice { icon: false, window: m },
+            choice: Choice { window: m, ..Default::default() },
             ..Default::default()
         }
     }

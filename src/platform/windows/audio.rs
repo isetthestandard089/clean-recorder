@@ -279,7 +279,7 @@ fn process_client(pid: u32) -> windows::core::Result<IAudioClient> {
 
 /// Whether Windows can record the sound of single apps.
 pub fn can_separate_apps() -> bool {
-    let own = Program { pid: std::process::id(), created: None, name: String::new() };
+    let own = Program { pid: std::process::id(), created: None, app: String::new(), name: String::new() };
     let _com = ComMta::new();
     Connection::open(&Input::App(own)).is_ok()
 }
@@ -379,11 +379,56 @@ impl Limiter {
     }
 }
 
+/// Volume of one source. Changes take a moment, a jump would crackle.
+struct Fader {
+    now: f32,
+    target: f32,
+    step: f32,
+    /// Before the first sound there is nothing to fade.
+    fresh: bool,
+}
+
+impl Fader {
+    /// 20 ms.
+    const FRAMES: f32 = 0.02 * RATE as f32;
+
+    fn new() -> Self {
+        Self { now: 1.0, target: 1.0, step: 0.0, fresh: true }
+    }
+
+    fn set(&mut self, target: f32) {
+        if self.fresh {
+            self.now = target;
+        }
+        if self.target != target {
+            self.target = target;
+            self.step = (target - self.now) / Self::FRAMES;
+        }
+    }
+
+    /// Volume of the next frame.
+    fn next(&mut self) -> f32 {
+        self.fresh = false;
+        if self.now != self.target {
+            self.now += self.step;
+            if (self.target - self.now) * self.step <= 0.0 {
+                self.now = self.target;
+            }
+        }
+        self.now
+    }
+}
+
+/// Sound of a source that has not been written yet.
+struct Waiting {
+    pcm: VecDeque<i16>,
+    volume: Fader,
+}
+
 /// Adds up several sources to one track without gaps. Sources come and go while recording;
 /// without any source the track is silent.
 pub struct Mixer {
-    /// Sound of each source that has not been written yet.
-    waiting: BTreeMap<usize, VecDeque<i16>>,
+    waiting: BTreeMap<usize, Waiting>,
     limiter: Limiter,
     /// Length of the track so far, in frames.
     pub written: u64,
@@ -396,7 +441,14 @@ impl Mixer {
 
     /// From now on the track waits for sound from this source.
     pub fn start(&mut self, source: usize) {
-        self.waiting.insert(source, VecDeque::new());
+        self.waiting.insert(source, Waiting { pcm: VecDeque::new(), volume: Fader::new() });
+    }
+
+    /// 1 leaves the sound exactly as it is.
+    pub fn set_volume(&mut self, source: usize, factor: f32) {
+        if let Some(w) = self.waiting.get_mut(&source) {
+            w.volume.set(factor);
+        }
     }
 
     pub fn stop(&mut self, source: usize) {
@@ -404,7 +456,7 @@ impl Mixer {
     }
 
     pub fn add(&mut self, source: usize, p: &Packet) {
-        let Some(w) = self.waiting.get_mut(&source) else { return };
+        let Some(Waiting { pcm: w, .. }) = self.waiting.get_mut(&source) else { return };
         // A source that joins later does not fit exactly: cut off what is too early, fill what is missing.
         let next = self.written + (w.len() * 2 / BLOCK) as u64;
         w.extend(std::iter::repeat_n(0, p.start.saturating_sub(next) as usize * BLOCK / 2));
@@ -415,7 +467,7 @@ impl Mixer {
     /// Everything that has arrived from all sources; with `rest` also what only some of them have.
     /// Without sources: silence up to `now`, the position in the video in frames.
     pub fn take(&mut self, rest: bool, now: u64) -> Option<Packet> {
-        let lengths = self.waiting.values().map(|w| w.len());
+        let lengths = self.waiting.values().map(|w| w.pcm.len());
         let n = if rest { lengths.max() } else { lengths.min() };
         let n = n.unwrap_or(now.saturating_sub(self.written) as usize * BLOCK / 2);
         if n == 0 {
@@ -423,9 +475,13 @@ impl Mixer {
         }
         let mut sum = vec![0i32; n];
         for w in self.waiting.values_mut() {
-            let have = w.len().min(n);
-            for (s, v) in sum.iter_mut().zip(w.drain(..have)) {
-                *s += v as i32;
+            let have = w.pcm.len().min(n);
+            let mut sound = w.pcm.drain(..have);
+            for frame in sum[..have].chunks_mut(2) {
+                let volume = w.volume.next();
+                for (s, v) in frame.iter_mut().zip(&mut sound) {
+                    *s += if volume == 1.0 { v as i32 } else { (v as f32 * volume).round() as i32 };
+                }
             }
         }
         let pcm = self.limiter.run(&sum).iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -609,7 +665,7 @@ pub mod tests {
     fn sound_per_app_is_in_sync() {
         let _com = ComMta::new();
         assert!(can_separate_apps());
-        let own = Program { pid: std::process::id(), created: None, name: String::new() };
+        let own = Program { pid: std::process::id(), created: None, app: String::new(), name: String::new() };
         // Keeps the output running; its start would take a moment.
         let _idle = Tone::play();
         let sources = [Connection::open(&Input::App(own)).unwrap(), Connection::open(&Input::System).unwrap()];
@@ -692,6 +748,46 @@ pub mod tests {
         let p = m.take(true, 99).unwrap();
         assert_eq!((p.start, p.pcm), (2, packet(&[7, 7]).pcm));
         assert!(m.take(true, 99).is_none());
+    }
+
+    #[test]
+    fn volume_is_exact_and_changes_without_a_jump() {
+        let mut m = Mixer::new();
+        m.start(0);
+        m.start(1);
+        m.set_volume(0, 0.5);
+        let mut at = 0;
+        // Both sources play a constant value, 10 ms at a time.
+        let mut play = |m: &mut Mixer| {
+            for (source, v) in [(0, 10_000i16), (1, 1_000)] {
+                m.add(source, &Packet { start: at, ..packet(&[v; 960]) });
+            }
+            at += 480;
+            let pcm = m.take(false, 0).unwrap().pcm;
+            pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>()
+        };
+        // From the first sample on, and only for this source.
+        assert_eq!(play(&mut m), [6_000; 960]);
+        m.set_volume(0, 1.5);
+        let fade = [play(&mut m), play(&mut m)].concat();
+        assert!(fade.windows(3).all(|v| (0..=12).contains(&(v[2] - v[0]))), "{fade:?}");
+        assert!(fade[0] < 6_050 && fade[1919] > 15_950);
+        assert_eq!(play(&mut m), [16_000; 960]);
+        // Turned back in the middle of a change.
+        m.set_volume(0, 0.0);
+        play(&mut m);
+        m.set_volume(0, 1.0);
+        play(&mut m);
+        play(&mut m);
+        assert_eq!(play(&mut m), [11_000; 960]);
+        // Louder than the format allows: the limiter takes over.
+        m.set_volume(0, 1.5);
+        m.set_volume(1, 1.5);
+        m.start(2);
+        for _ in 0..3 {
+            m.add(2, &Packet { start: m.written, ..packet(&[30_000; 960]) });
+            assert_eq!(play(&mut m).last(), Some(&i16::MAX));
+        }
     }
 
     #[test]

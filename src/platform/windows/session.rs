@@ -27,6 +27,7 @@ struct Shared {
     webcam: Arc<LiveWebcam>,
     /// Changed settings, until the session has taken them over.
     update: Mutex<Option<SessionConfig>>,
+    volumes: Mutex<Option<Volumes>>,
 }
 
 pub struct Session {
@@ -42,6 +43,7 @@ impl Session {
             state: Mutex::new(SessionState::Countdown(3)),
             webcam: Arc::new(LiveWebcam::new(cfg.webcam.clone())),
             update: Mutex::new(None),
+            volumes: Mutex::new(None),
         });
         let s = shared.clone();
         let thread = std::thread::spawn(move || {
@@ -61,7 +63,11 @@ impl Session {
     pub fn toggle_pause(&mut self) {
         self.shared.pause.fetch_xor(true, Ordering::Relaxed);
     }
-    /// Changes a running session. File, display, size, frames per second and quality stay as they are.
+    /// Only the volumes. Much less work than `update`, a moving slider calls it with every picture.
+    pub fn set_volumes(&mut self, v: Volumes) {
+        *self.shared.volumes.lock().unwrap() = Some(v);
+    }
+    /// Changes a running session. File, display, size, frames per second, quality and volumes stay as they are.
     pub fn update(&mut self, cfg: SessionConfig) {
         *self.shared.update.lock().unwrap() = Some(cfg);
     }
@@ -462,6 +468,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
         if let Some(new) = update {
             let old = std::mem::replace(&mut cfg, new);
             cfg.output = old.output.clone();
+            cfg.volumes = old.volumes.clone();
             // First the filter: a window that was just removed must not get into the next frame.
             filter.set_modes(&cfg.apps);
             if let Some(r) = &recorder {
@@ -470,7 +477,8 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
             if cfg.taskbar != old.taskbar {
                 desk.reserve_bar(cfg.taskbar);
             }
-            let choices = |c: &SessionConfig| c.apps.iter().map(|a| a.choice).collect::<Vec<_>>();
+            // Not the volume: the desktop looks the same.
+            let choices = |c: &SessionConfig| c.apps.iter().map(|a| (a.choice.icon, a.choice.window)).collect::<Vec<_>>();
             let (before, after) = (choices(&old), choices(&cfg));
             if cfg.taskbar != old.taskbar || before != after || !Arc::ptr_eq(&cfg.wallpaper, &old.wallpaper) {
                 if let Err(e) = stage.update(&cfg, bar_height) {
@@ -480,7 +488,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
                     o.raise();
                 }
             }
-            for i in (0..after.len()).filter(|&i| after[i].window == WindowMode::Open && before[i].window != WindowMode::Open) {
+            for i in (0..after.len()).filter(|&i| after[i].1 == WindowMode::Open && before[i].1 != WindowMode::Open) {
                 let open: Vec<HWND> = filter::app_windows().into_iter().filter(|w| filter.app_of(*w) == Some(i)).collect();
                 for &w in open.iter().rev() {
                     bring_to(w, &area);
@@ -491,6 +499,13 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
                     },
                     None => launch(&cfg, i, &filter, &mut launched, &mut note),
                 }
+            }
+        }
+
+        if let Some(v) = shared.volumes.lock().unwrap().take() {
+            cfg.volumes = v.clone();
+            if let Some(r) = &recorder {
+                *r.control.volumes.lock().unwrap() = Some(v);
             }
         }
 

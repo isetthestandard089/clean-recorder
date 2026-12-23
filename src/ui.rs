@@ -113,6 +113,8 @@ pub struct App {
     restore: Option<(Vec2, egui::Pos2, bool)>,
     /// Settings and apps before the recording. Changes in the control window are only for one recording.
     before: Option<(Settings, Vec<Choice>)>,
+    /// Volumes the recording knows already.
+    volumes: Volumes,
     scenery: Option<Scenery>,
     page: Page,
     /// Where the control window was placed, in desktop pixels.
@@ -158,6 +160,20 @@ fn device_menu(ui: &mut Ui, name: &str, width: f32, chosen: &mut Option<Device>,
         *list = refresh();
     }
     changed
+}
+
+fn app_icon(ui: &mut Ui, icon: Option<&TextureHandle>) {
+    let (rect, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+    match icon {
+        Some(t) => egui::Image::new(t).paint_at(ui, rect),
+        None => {
+            ui.painter().rect_filled(rect, CornerRadius::same(6), palette(ui).groove);
+        }
+    }
+}
+
+fn volume(ui: &mut Ui, v: &mut Volume, name: &str) -> bool {
+    theme::volume(ui, &mut v.percent, Volume::MAX, &mut v.muted, name)
 }
 
 fn size_text(megabytes: f64) -> String {
@@ -237,6 +253,7 @@ impl App {
             overlay: false,
             restore: None,
             before: None,
+            volumes: Volumes::default(),
             scenery: None,
             page: Page::Apps,
             control_placed: egui::Pos2::ZERO,
@@ -637,6 +654,7 @@ impl App {
             layout,
             system_audio: s.system_audio,
             sound_from: s.sound_from,
+            volumes: Volumes::new(s, &self.apps),
             webcam: s.webcam.clone(),
             label_dark: scenery.dark,
             label_shadow: matches!(s.wallpaper, Wallpaper::File(_)),
@@ -675,6 +693,7 @@ impl App {
         self.camera = None;
         self.thumbs.clear();
         self.recording = record;
+        self.volumes = cfg.volumes.clone();
         self.before = Some((self.settings.clone(), self.apps.iter().map(|a| a.choice).collect()));
         self.page = Page::Apps;
         self.search.clear();
@@ -775,6 +794,13 @@ impl App {
             && let Some(s) = &mut self.session
         {
             s.set_webcam(self.settings.webcam.clone());
+        }
+        let volumes = Volumes::new(&self.settings, &self.apps);
+        if self.volumes != volumes
+            && let Some(s) = &mut self.session
+        {
+            s.set_volumes(volumes.clone());
+            self.volumes = volumes;
         }
         if !std::mem::take(&mut self.dirty) {
             return;
@@ -919,16 +945,42 @@ impl App {
         ui.add_space(4.0);
         if self.recording {
             self.microphone_picker(ui, width);
+            if self.settings.microphone().is_some() {
+                volume(ui, &mut self.settings.mic_volume, "Microphone");
+            }
             ui.add_space(4.0);
             self.dirty |= theme::switch_row(ui, &mut self.settings.system_audio, "PC sound");
             if self.settings.system_audio {
                 self.dirty |= segmented(ui, &SoundFrom::ALL.map(|s| (s, s.label().to_string())), &mut self.settings.sound_from, 13.0);
+                volume(ui, &mut self.settings.pc_volume, "PC sound");
+                self.app_volumes(ui);
                 ui.add_space(4.0);
             }
         }
         self.wallpaper_picker(ui);
         ui.add_space(4.0);
         self.desktop_switches(ui);
+    }
+
+    /// One slider for each app in the video.
+    fn app_volumes(&mut self, ui: &mut Ui) {
+        if self.settings.sound_from == SoundFrom::All {
+            ui.add(egui::Label::new(muted(ui, "Windows mixes all sound together. For a volume per app, choose “Only apps in the video”.")).wrap());
+            return;
+        }
+        for &i in &self.order {
+            let a = &mut self.apps[i];
+            if !a.audible() {
+                continue;
+            }
+            ui.push_id(("volume", i), |ui| {
+                ui.horizontal(|ui| {
+                    app_icon(ui, self.icons[i].as_ref());
+                    ui.add(egui::Label::new(&a.name).truncate()).on_hover_text(&a.name);
+                });
+                volume(ui, &mut a.choice.volume, &a.name);
+            });
+        }
     }
 
     /// Header and three cards: preview, video settings, and on the right display, wallpaper and apps.
@@ -1155,13 +1207,7 @@ impl App {
                 ui.painter().hline(rect.x_range(), rect.bottom() + 4.0, line(1.0, palette(ui).muted.gamma_multiply(0.18)));
                 let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("row", i)).layout(Layout::left_to_right(Align::Center)));
                 let ui = &mut row;
-                let (ir, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
-                match &self.icons[i] {
-                    Some(t) => egui::Image::new(t).paint_at(ui, ir),
-                    None => {
-                        ui.painter().rect_filled(ir, CornerRadius::same(6), palette(ui).groove);
-                    }
-                }
+                app_icon(ui, self.icons[i].as_ref());
                 let a = &mut self.apps[i];
                 let before = a.choice;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

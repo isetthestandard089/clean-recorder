@@ -369,6 +369,7 @@ mod tests {
             audio: None,
             system_audio: false,
             sound_from: SoundFrom::default(),
+            volumes: Volumes::default(),
             webcam: Webcam::default(),
             layout: FrameLayout::new(size, size, Fit::Whole, 0.5),
             background: None,
@@ -385,7 +386,7 @@ mod tests {
         assert_eq!(pixel(s.desktop, 390, 290), 0xC80000);
 
         // App added, other wallpaper, taskbar switched on.
-        cfg.apps[0].choice = Choice { icon: true, window: WindowMode::Open };
+        cfg.apps[0].choice = Choice { icon: true, window: WindowMode::Open, ..Default::default() };
         cfg.wallpaper = image([0, 200, 0]);
         cfg.taskbar = true;
         let desktop = s.desktop;
