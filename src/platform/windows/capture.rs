@@ -10,6 +10,7 @@ use super::webcam::{CameraFrame, LiveWebcam};
 use crate::model::{ALL_SOUND_HINT, AUDIO_BITRATE, AUDIO_TRACKS, AppSound, LOST_TRACKS_HINT, Levels, SIDE_FILES_HINT, SessionConfig, SoundConfig, SoundFrom, Volumes, Webcam, side_files};
 use image::RgbaImage;
 use std::collections::{BTreeMap, VecDeque};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::cell::Cell;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -665,12 +666,109 @@ impl Writer {
         Ok(())
     }
 
-    fn finish(&self) -> Res<()> {
+    /// `path`: the file of the video.
+    fn finish(self, path: &Path) -> Res<()> {
         for (sink, _) in &self.beside {
             let _ = unsafe { sink.Finalize() };
         }
-        unsafe { self.sink.Finalize() }.ctx("Cannot finish the video file")
+        unsafe { self.sink.Finalize() }.ctx("Cannot finish the video file")?;
+        let separate = self.audio.len() > 1;
+        // Closes the file.
+        drop(self);
+        if separate {
+            // Without it the video is complete as well, only some players choose the wrong track.
+            let _ = repeat_first_track(path);
+        }
+        Ok(())
     }
+}
+
+/// The boxes in a part of an MP4: name and content. Nothing if the file is damaged.
+fn boxes(mut data: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
+    let mut out = Vec::new();
+    while data.len() >= 8 {
+        let (mut head, mut size) = (8, u32::from_be_bytes(data[..4].try_into().ok()?) as usize);
+        match size {
+            0 => size = data.len(),
+            1 => (head, size) = (16, u64::from_be_bytes(data.get(8..16)?.try_into().ok()?) as usize),
+            _ => {}
+        }
+        out.push((&data[4..8], data.get(head..size)?));
+        data = &data[size..];
+    }
+    Some(out)
+}
+
+/// Windows and its media player play the last audio track of a file, most others the first one. So that
+/// both have all the sound, the first one is listed again at the end. The new entry refers to the same
+/// sound, so the file hardly grows.
+fn repeat_first_track(path: &Path) -> std::io::Result<()> {
+    let damaged = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    let length = file.metadata()?.len();
+    // Only the index is read, the video can be larger than the memory.
+    let (mut at, mut index) = (0, None);
+    while at < length {
+        let mut head = [0; 16];
+        file.seek(SeekFrom::Start(at))?;
+        file.read_exact(&mut head[..8])?;
+        let size = match u32::from_be_bytes([head[0], head[1], head[2], head[3]]) {
+            1 => {
+                file.read_exact(&mut head[8..])?;
+                u64::from_be_bytes(head[8..].try_into().map_err(|_| damaged())?)
+            }
+            n => n as u64,
+        };
+        // Size 0 means up to the end, then nothing can follow.
+        if size < 8 || size > length - at {
+            return Err(damaged());
+        }
+        if &head[4..8] == b"moov" {
+            index = Some((at, size));
+        }
+        at += size;
+    }
+    let (at, size) = index.filter(|(_, size)| *size < 1 << 30).ok_or_else(damaged)?;
+    let mut old = vec![0; size as usize];
+    file.seek(SeekFrom::Start(at))?;
+    file.read_exact(&mut old)?;
+    let new = with_first_track_again(&old).ok_or_else(damaged)?;
+    // The old index stays valid until the new one is completely written.
+    file.seek(SeekFrom::Start(length))?;
+    if let Err(e) = file.write_all(&new).and_then(|_| file.sync_data()) {
+        let _ = file.set_len(length);
+        return Err(e);
+    }
+    file.seek(SeekFrom::Start(at + 4))?;
+    file.write_all(b"free")
+}
+
+/// The index of an MP4 (box `moov`) with its first audio track once more after the last track.
+fn with_first_track_again(index: &[u8]) -> Option<Vec<u8>> {
+    // Only the normal head with 32 bits for the size.
+    let content = index.get(8..).filter(|_| index[..4] == (index.len() as u32).to_be_bytes())?;
+    let find = |data, name: &[u8]| Some(boxes(data)?.into_iter().find(|b| b.0 == name)?.1);
+    let offset = |part: &[u8]| part.as_ptr() as usize - index.as_ptr() as usize;
+    let tracks: Vec<&[u8]> = boxes(content)?.into_iter().filter(|b| b.0 == b"trak").map(|b| b.1).collect();
+    let first = tracks.iter().find(|t| find(find(t, b"mdia").unwrap_or_default(), b"hdlr").and_then(|h| h.get(8..12)) == Some(b"soun"))?;
+    let end = tracks.last().map(|t| offset(t) + t.len())?;
+    let mut again = index[offset(first) - 8..offset(first) + first.len()].to_vec();
+    if again[..4] != (again.len() as u32).to_be_bytes() {
+        return None;
+    }
+    // Every track has its own number, and the header says which one is free.
+    let head = find(content, b"mvhd")?;
+    let next = offset(head) + head.len().checked_sub(4)?;
+    let id = u32::from_be_bytes(index[next..next + 4].try_into().ok()?);
+    let track_head = find(first, b"tkhd")?;
+    let id_at = 8 + offset(track_head) - offset(first) + if *track_head.first()? == 1 { 20 } else { 12 };
+    again.get_mut(id_at..id_at + 4)?.copy_from_slice(&id.to_be_bytes());
+    let mut new = index.to_vec();
+    new[next..next + 4].copy_from_slice(&id.checked_add(1)?.to_be_bytes());
+    new.splice(end..end, again);
+    let size = u32::try_from(new.len()).ok()?;
+    new[..4].copy_from_slice(&size.to_be_bytes());
+    Some(new)
 }
 
 /// Switches for a running recording.
@@ -1172,7 +1270,7 @@ pub fn record(
         }
         return result.and(Err("The recording was stopped before the first frame arrived.".into()));
     }
-    let done = writer.finish();
+    let done = writer.finish(path);
     match (result, done) {
         (Err(e), Ok(())) => Err(format!("{e}. What was recorded until then is in {}.", path.display())),
         (Err(e), Err(_)) | (Ok(()), Err(e)) => Err(e),
@@ -1331,7 +1429,7 @@ mod tests {
         clock.pause(Instant::now());
         sound.finish();
         sound.write(&writer, true).unwrap();
-        writer.finish().unwrap();
+        writer.finish(&path).unwrap();
         // Off, on from frame 40, off from 120, on from 200; opening may take a moment.
         assert!(!seen[39] && seen[110] && !seen[121] && seen[239]);
         let end = clock.position(Instant::now()).unwrap();
@@ -1572,7 +1670,7 @@ mod tests {
             clock.pause(Instant::now());
             sound.finish();
             sound.write(&writer, true).unwrap();
-            writer.finish().unwrap();
+            writer.finish(&path).unwrap();
             println!("{format:?}: {written} of 120 frames, {:.3} s", clock.position(Instant::now()).unwrap());
             assert!(written > 110);
         }
@@ -1586,21 +1684,8 @@ mod tests {
         on: bool,
     }
 
-    /// The boxes in a part of an MP4: name and content.
-    fn boxes(mut data: &[u8]) -> Vec<(&[u8], &[u8])> {
-        let mut out = Vec::new();
-        while data.len() >= 8 {
-            let (mut head, mut size) = (8, u32::from_be_bytes(data[..4].try_into().unwrap()) as usize);
-            match size {
-                0 => size = data.len(),
-                1 => (head, size) = (16, u64::from_be_bytes(data[8..16].try_into().unwrap()) as usize),
-                _ => {}
-            }
-            assert!(size >= head && size <= data.len(), "damaged file");
-            out.push((&data[4..8], &data[head..size]));
-            data = &data[size..];
-        }
-        out
+    fn boxes(data: &[u8]) -> Vec<(&[u8], &[u8])> {
+        super::boxes(data).expect("damaged file")
     }
 
     fn child<'a>(data: &'a [u8], name: &[u8]) -> &'a [u8] {
@@ -1759,11 +1844,14 @@ mod tests {
             clock.pause(Instant::now());
             sound.finish();
             sound.write(&writer, true).unwrap();
-            writer.finish().unwrap();
-            drop(writer);
+            writer.finish(&path).unwrap();
             let mut tracks = audio_in_file_order(&path);
             let side = side_files(&path);
-            assert_eq!(tracks.len(), if inside { 3 } else { 1 });
+            assert_eq!(tracks.len(), if inside { 4 } else { 1 });
+            if inside {
+                // Everything once more, for players that take the last track.
+                assert!(tracks.pop().unwrap() == tracks[0]);
+            }
             assert!(side.iter().all(|p| p.exists() != inside));
             if !inside {
                 tracks.extend(side.iter().flat_map(|p| read_audio(p)));
@@ -1776,6 +1864,47 @@ mod tests {
             assert!((25.0..40.0).contains(&levels[0]) && levels[1] < 1.0 && (55.0..75.0).contains(&levels[2]));
             assert!(tracks.iter().all(|(start, pcm)| start.abs() < 0.05 && pcm.len() == tracks[0].1.len()));
         }
+    }
+
+    #[test]
+    fn the_first_audio_track_is_listed_again_at_the_end() {
+        let part = |name: &[u8], content: &[u8]| [&(content.len() as u32 + 8).to_be_bytes()[..], name, content].concat();
+        let track = |id: u8, kind: &[u8], version: u8| {
+            let mut head = vec![0; if version == 1 { 96 } else { 84 }];
+            head[0] = version;
+            head[if version == 1 { 23 } else { 15 }] = id;
+            let media = part(b"mdia", &part(b"hdlr", &[&[0; 8], kind, &[0; 12]].concat()));
+            part(b"trak", &[part(b"tkhd", &head), media].concat())
+        };
+        let index = |next: u8, tracks: &[Vec<u8>]| {
+            let mut head = vec![0; 100];
+            head[99] = next;
+            part(b"moov", &[part(b"mvhd", &head), tracks.concat(), part(b"udta", b"some more")].concat())
+        };
+        let dir = std::env::temp_dir().join("clean-recorder-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Index.mp4");
+        for v in [0, 1] {
+            let tracks = [track(1, b"vide", v), track(2, b"soun", v), track(3, b"soun", v)];
+            let old = index(4, &tracks);
+            let new = index(5, &[&tracks[..], &[track(4, b"soun", v)]].concat());
+            assert!(with_first_track_again(&old).unwrap() == new);
+            // The sound itself, here with 64 bits for the size, stays where it is.
+            let sound = [&[0, 0, 0, 1][..], b"mdat", &20u64.to_be_bytes(), b"loud"].concat();
+            std::fs::write(&path, [&sound[..], &old].concat()).unwrap();
+            repeat_first_track(&path).unwrap();
+            let unused = part(b"free", &old[8..]);
+            assert!(std::fs::read(&path).unwrap() == [&sound[..], &unused, &new].concat());
+        }
+        // Damaged or without sound: the file stays as it is.
+        let silent = index(2, &[track(1, b"vide", 0)]);
+        let whole = index(3, &[track(1, b"vide", 0), track(2, b"soun", 0)]);
+        for bad in [&silent[..], &whole[..whole.len() - 3], b"", b"\0\0\0\0moov"] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(repeat_first_track(&path).is_err());
+            assert!(std::fs::read(&path).unwrap() == bad);
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// Microsoft documents one audio track per MP4. Three must work all the same: right number, order,
@@ -1813,15 +1942,14 @@ mod tests {
                     write_pcm(&writer.sink, writer.audio[track], start, &pcm).unwrap();
                 }
             }
-            writer.finish().unwrap();
-            drop(writer);
+            writer.finish(&path).unwrap();
 
             let listed = listed_tracks(&path);
             println!("Encoder of the {name}, {written} frames");
             for t in &listed {
                 println!("  In the file: {}, {:.3} s, on: {}", t.kind, t.seconds, t.on);
             }
-            assert_eq!(listed.iter().map(|t| t.kind.as_str()).collect::<Vec<_>>(), ["vide", "soun", "soun", "soun"]);
+            assert_eq!(listed.iter().map(|t| t.kind.as_str()).collect::<Vec<_>>(), ["vide", "soun", "soun", "soun", "soun"]);
             assert!(listed.iter().all(|t| t.on && (t.seconds - SECONDS as f64).abs() < 0.05));
 
             let second = audio::RATE as usize * audio::BLOCK;
@@ -1831,11 +1959,14 @@ mod tests {
                 read_audio(&path).iter().map(|(_, pcm)| levels(pcm).iter().position(|l| *l > 7000.0).unwrap()).collect();
             let chosen = chosen_by_windows(&path);
             println!("  Order in which Windows lists them: {:?}, chosen: {chosen:?}", found.iter().map(|t| t + 1).collect::<Vec<_>>());
+            // The media player of Windows plays the chosen one: it must have all the sound.
+            assert_eq!(chosen.iter().zip(&found).filter(|(chosen, _)| **chosen).map(|(_, t)| *t).collect::<Vec<_>>(), [0]);
             found.sort();
-            assert_eq!(found, [0, 1, 2]);
+            assert_eq!(found, [0, 0, 1, 2]);
 
             let read = audio_in_file_order(&path);
-            assert_eq!(read.len(), TONES.len());
+            assert_eq!(read.len(), TONES.len() + 1);
+            assert!(read[3] == read[0]);
             let mut starts = Vec::new();
             for (track, (first, pcm)) in read.iter().enumerate() {
                 let levels = levels(pcm);
@@ -1846,7 +1977,7 @@ mod tests {
                 println!("  Track {}: from {first:.3} s, {length:.3} s long, tone at {:.4} s, levels {levels:.0?}", track + 1, starts[track]);
                 assert!(first.abs() < 0.05 && (length - SECONDS as f64).abs() < 0.05);
                 for (i, level) in levels.iter().enumerate() {
-                    assert!(if i == track { *level > 7000.0 } else { *level < 50.0 }, "track {track}: {levels:?}");
+                    assert!(if i == track % 3 { *level > 7000.0 } else { *level < 50.0 }, "track {track}: {levels:?}");
                 }
             }
             assert!(read.iter().all(|(_, pcm)| pcm.len() == read[0].1.len()));

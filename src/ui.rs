@@ -1419,7 +1419,7 @@ impl App {
             ui.label(RichText::new("Separate audio tracks").font(bold(14.0)));
         });
         if self.settings.separate_tracks {
-            caption(ui, "1 everything, 2 microphone, 3 apps, for editing. Some Windows players may play only the last one.");
+            caption(ui, "1 everything, 2 microphone, 3 apps, 4 like 1 for Windows players. When you edit, mute 1 and 4.");
         }
     }
 
@@ -1485,7 +1485,7 @@ impl App {
                 .on_hover_text("Estimated for a lot of motion");
             ui.label(muted(ui, "Less with little motion"));
         });
-        let tracks = if self.settings.separate_tracks { ", 3 audio tracks" } else { "" };
+        let tracks = if self.settings.separate_tracks { ", separate audio tracks" } else { "" };
         let details = format!("{}, {format}{ow} × {oh}, {} fps, MP4 {sound}{tracks}", m.name, self.settings.fps);
         let details = muted(ui, details);
         ui.add(egui::Label::new(details).truncate());
