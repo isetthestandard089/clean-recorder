@@ -734,6 +734,7 @@ impl App {
             background: scenery.background.clone(),
             layout,
             sound: SoundConfig::new(s, &self.apps),
+            separate_tracks: s.separate_tracks,
             webcam: s.webcam.clone(),
             label_dark: scenery.dark,
             label_shadow: matches!(s.wallpaper, Wallpaper::File(_)),
@@ -835,7 +836,11 @@ impl App {
         self.search.clear();
         self.msg = match result {
             Ok(Some(p)) => Message {
-                text: format!("Saved: {}", p.file_name().unwrap_or_default().to_string_lossy()),
+                text: format!(
+                    "Saved: {}{}",
+                    p.file_name().unwrap_or_default().to_string_lossy(),
+                    if side_files(&p).iter().all(|f| f.exists()) { ", microphone and apps as .m4a files next to it" } else { "" }
+                ),
                 error: false,
                 file: Some(p),
             },
@@ -1022,6 +1027,10 @@ impl App {
                                 {
                                     s.open_app(app);
                                 }
+                                ui.separator();
+                                let mut separate = self.settings.separate_tracks;
+                                ui.add_enabled_ui(false, |ui| theme::switch_row(ui, &mut separate, "Separate audio tracks"));
+                                ui.label(muted(ui, "Cannot change during a recording"));
                                 if running && ctx.input(|i| i.viewport().minimized != Some(true)) {
                                     ctx.request_repaint_after(Duration::from_millis(33));
                                 }
@@ -1429,9 +1438,17 @@ impl App {
             }
         });
         ui.add_space(4.0);
-        let ready = self.listed;
-        if ui.add_enabled(ready, pill("Sound check").small()).on_hover_text("Volume of every app, live levels and a test").clicked() {
-            self.open_sound_check();
+        ui.horizontal(|ui| {
+            let ready = self.listed;
+            if ui.add_enabled(ready, pill("Sound check").small()).on_hover_text("Volume of every app, live levels and a test").clicked() {
+                self.open_sound_check();
+            }
+            ui.add_space(16.0);
+            self.dirty |= switch(ui, &mut self.settings.separate_tracks, "Separate audio tracks");
+            ui.label(RichText::new("Separate audio tracks").font(bold(14.0)));
+        });
+        if self.settings.separate_tracks {
+            caption(ui, "1 everything, 2 microphone, 3 apps, for editing. Some Windows players may play only the last one.");
         }
     }
 
@@ -1497,7 +1514,8 @@ impl App {
                 .on_hover_text("Estimated for a lot of motion");
             ui.label(muted(ui, "Less with little motion"));
         });
-        let details = format!("{}, {format}{ow} × {oh}, {} fps, MP4 {sound}", m.name, self.settings.fps);
+        let tracks = if self.settings.separate_tracks { ", 3 audio tracks" } else { "" };
+        let details = format!("{}, {format}{ow} × {oh}, {} fps, MP4 {sound}{tracks}", m.name, self.settings.fps);
         let details = muted(ui, details);
         ui.add(egui::Label::new(details).truncate());
     }

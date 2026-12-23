@@ -469,6 +469,24 @@ impl Fader {
     }
 }
 
+/// The next part of all tracks. They come from the same samples in one go, so they always start and end
+/// together.
+pub struct Block {
+    pub start: u64,
+    /// Everything, with all volumes.
+    pub pcm: Vec<u8>,
+    /// Only with separate tracks: the microphone as it was recorded, and the PC sound with the volume of
+    /// each app, but without the one for all PC sound. What is muted is silent here as well.
+    pub separate: Option<[Vec<u8>; 2]>,
+}
+
+impl Block {
+    #[cfg(test)]
+    pub fn end(&self) -> u64 {
+        self.start + (self.pcm.len() / BLOCK) as u64
+    }
+}
+
 /// What a source belongs to, and what has a level of its own.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Channel {
@@ -481,11 +499,18 @@ pub enum Channel {
     App(String),
 }
 
+/// At 1 exactly the same value.
+fn scaled(v: i16, volume: f32) -> i32 {
+    if volume == 1.0 { v as i32 } else { (v as f32 * volume).round() as i32 }
+}
+
 /// Sound of a source that has not been written yet.
 struct Waiting {
     pcm: VecDeque<i16>,
     channel: Channel,
     volume: Fader,
+    /// The same for the separate track.
+    apart: Fader,
 }
 
 /// Remembers for a moment how loud a channel was. It is shown a little later than it was mixed: the
@@ -598,13 +623,17 @@ impl Loop {
     }
 }
 
-/// Adds up several sources to one track without gaps. Sources come and go while recording;
-/// without any source the track is silent.
+/// Adds up several sources to one track without gaps, and on request also to separate ones. Sources come
+/// and go while recording; without any source the tracks are silent.
 pub struct Mixer {
+    /// Also make the separate tracks.
+    pub separate: bool,
     waiting: BTreeMap<usize, Waiting>,
     /// Volume of all PC sound, on top of the volume of each source.
     pc: Fader,
     limiter: Limiter,
+    /// Several apps together can be too loud in their separate track, too.
+    apps_limiter: Limiter,
     meters: BTreeMap<Channel, Meter>,
     tape: Option<Tape>,
     /// Length of the track so far, in frames.
@@ -616,7 +645,9 @@ impl Mixer {
         Self {
             waiting: BTreeMap::new(),
             pc: Fader::new(),
+            separate: false,
             limiter: Limiter { gain: 1.0 },
+            apps_limiter: Limiter { gain: 1.0 },
             meters: BTreeMap::new(),
             tape: None,
             written: 0,
@@ -625,7 +656,7 @@ impl Mixer {
 
     /// From now on the track waits for sound from this source.
     pub fn start(&mut self, source: usize) {
-        self.waiting.insert(source, Waiting { pcm: VecDeque::new(), channel: Channel::Microphone, volume: Fader::new() });
+        self.waiting.insert(source, Waiting { pcm: VecDeque::new(), channel: Channel::Microphone, volume: Fader::new(), apart: Fader::new() });
     }
 
     pub fn set_channel(&mut self, source: usize, channel: Channel) {
@@ -638,11 +669,14 @@ impl Mixer {
     pub fn set_volumes(&mut self, v: &Volumes) {
         self.pc.set(v.pc.factor());
         for w in self.waiting.values_mut() {
-            w.volume.set(match &w.channel {
-                Channel::Microphone => v.microphone.factor(),
-                Channel::App(id) => v.app(id),
-                Channel::Pc | Channel::Mix => 1.0,
-            });
+            let unless = |muted: bool| if muted { 0.0 } else { 1.0 };
+            let (volume, apart) = match &w.channel {
+                Channel::Microphone => (v.microphone.factor(), unless(v.microphone.muted)),
+                Channel::App(id) => (v.app(id), v.app(id) * unless(v.pc.muted)),
+                Channel::Pc | Channel::Mix => (1.0, unless(v.pc.muted)),
+            };
+            w.volume.set(volume);
+            w.apart.set(apart);
         }
     }
 
@@ -680,7 +714,7 @@ impl Mixer {
 
     /// Everything that has arrived from all sources; with `rest` also what only some of them have.
     /// Without sources: silence up to `now`, the position in the video in frames.
-    pub fn take(&mut self, rest: bool, now: u64) -> Option<Packet> {
+    pub fn take(&mut self, rest: bool, now: u64) -> Option<Block> {
         let lengths = self.waiting.values().map(|w| w.pcm.len());
         let n = if rest { lengths.max() } else { lengths.min() };
         let n = n.unwrap_or(now.saturating_sub(self.written) as usize * BLOCK / 2);
@@ -690,12 +724,21 @@ impl Mixer {
         let start = self.written;
         let pc: Vec<f32> = (0..n / 2).map(|_| self.pc.next()).collect();
         let mut sums: BTreeMap<Channel, Vec<i32>> = BTreeMap::from([(Channel::Mix, vec![0; n])]);
+        // Microphone and apps.
+        let mut separate = self.separate.then(|| [vec![0i32; n], vec![0; n]]);
         for (source, w) in &mut self.waiting {
             let have = w.pcm.len().min(n);
             if let Some(t) = &mut self.tape {
                 let (a, b) = w.pcm.as_slices();
                 let a = &a[..a.len().min(have)];
                 t.add(*source, &w.channel, &[a, &b[..have - a.len()]].concat());
+            }
+            if let Some([microphone, apps]) = &mut separate {
+                let to = if w.channel == Channel::Microphone { microphone } else { apps };
+                for (to, raw) in to.chunks_mut(2).zip(w.pcm.make_contiguous()[..have].chunks(2)) {
+                    let volume = w.apart.next();
+                    to.iter_mut().zip(raw).for_each(|(s, v)| *s += scaled(*v, volume));
+                }
             }
             let mut last = None;
             let mut sound = Vec::with_capacity(have);
@@ -706,7 +749,7 @@ impl Mixer {
                     if v.unsigned_abs() > Meter::SILENCE {
                         last = Some(start + frame as u64);
                     }
-                    sound.push(if volume == 1.0 { v as i32 } else { (v as f32 * volume).round() as i32 });
+                    sound.push(scaled(v, volume));
                 }
             }
             let mut into = vec![Channel::Mix, w.channel.clone()];
@@ -729,9 +772,15 @@ impl Mixer {
             self.meters.entry(channel.clone()).or_default().add(start, sum);
         }
         let sum = &sums[&Channel::Mix];
-        let pcm = self.limiter.run(sum).iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bytes = |pcm: Vec<i16>| pcm.into_iter().flat_map(i16::to_le_bytes).collect();
+        let pcm = bytes(self.limiter.run(sum));
+        let separate = separate.map(|[microphone, apps]| {
+            // One source at its own volume is never too loud.
+            let microphone = microphone.into_iter().map(|v| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16).collect();
+            [bytes(microphone), bytes(self.apps_limiter.run(&apps))]
+        });
         self.written += (n * 2 / BLOCK) as u64;
-        Some(Packet { start, pcm })
+        Some(Block { start, pcm, separate })
     }
 
     /// `at`: position in the track, in frames.
@@ -995,6 +1044,96 @@ pub mod tests {
         fn set_volume(&mut self, source: usize, factor: f32) {
             self.waiting.get_mut(&source).unwrap().volume.set(factor);
         }
+    }
+
+    /// First value of each track in the last frame.
+    fn ends(b: &Block) -> [i16; 3] {
+        let [microphone, apps] = b.separate.as_ref().unwrap();
+        [&b.pcm, microphone, apps].map(|t| i16::from_le_bytes(t[t.len() - BLOCK..][..2].try_into().unwrap()))
+    }
+
+    #[test]
+    fn separate_tracks_have_their_own_volumes() {
+        use crate::model::Volume;
+        let volume = |percent| Volume { percent, muted: false };
+        let muted = |percent| Volume { percent, muted: true };
+        let app = |id: &str| Channel::App(id.into());
+        let mut m = Mixer::new();
+        m.separate = true;
+        for (source, channel) in [Channel::Microphone, app("a"), app("b")].into_iter().enumerate() {
+            m.start(source);
+            m.set_channel(source, channel);
+        }
+        let mut play = |microphone, pc, a| {
+            m.set_volumes(&Volumes { microphone, pc, apps: [("a".into(), a)].into() });
+            // Longer than any change takes.
+            for (source, v) in [1000i16, 2000, 4000].into_iter().enumerate() {
+                m.add(source, &Packet { start: m.written, ..packet(&[v; 4800]) });
+            }
+            ends(&m.take(false, 0).unwrap())
+        };
+        assert_eq!(play(volume(100), volume(100), volume(100)), [7000, 1000, 6000]);
+        // Microphone: only in the mix. App: in both. All PC sound: only in the mix.
+        assert_eq!(play(volume(50), volume(100), volume(100)), [6500, 1000, 6000]);
+        assert_eq!(play(volume(0), volume(100), volume(50)), [5000, 1000, 5000]);
+        assert_eq!(play(volume(100), volume(50), volume(50)), [3500, 1000, 5000]);
+        // Muted is off, so it is silent in every track.
+        assert_eq!(play(muted(100), volume(50), volume(50)), [2500, 0, 5000]);
+        assert_eq!(play(volume(100), volume(100), muted(50)), [5000, 1000, 4000]);
+        assert_eq!(play(volume(100), muted(100), volume(100)), [1000, 1000, 0]);
+        // All PC sound as one source.
+        m.stop(1);
+        m.stop(2);
+        m.start(3);
+        m.set_channel(3, Channel::Pc);
+        m.set_volumes(&Volumes { pc: volume(50), ..Default::default() });
+        for (source, v) in [(0, 1000), (3, 2000)] {
+            m.add(source, &Packet { start: m.written, ..packet(&[v; 4800]) });
+        }
+        assert_eq!(ends(&m.take(false, 0).unwrap()), [2000, 1000, 2000]);
+    }
+
+    /// Sources come, go and pause; at the end some have more than others.
+    #[test]
+    fn separate_tracks_have_the_same_length() {
+        let mut m = Mixer::new();
+        m.separate = true;
+        let mut lengths = [0; 3];
+        let mut count = |b: Option<Block>, m: &Mixer| {
+            if let Some(b) = b {
+                let [microphone, apps] = b.separate.unwrap();
+                assert_eq!(b.start as usize * BLOCK, lengths[0]);
+                [b.pcm, microphone, apps].iter().zip(&mut lengths).for_each(|(t, l)| *l += t.len());
+            }
+            assert_eq!(lengths, [m.written as usize * BLOCK; 3]);
+        };
+        // Without any source, then only an app, then both, at first out of step.
+        count(m.take(false, 700), &m);
+        for step in 0..40u64 {
+            match step {
+                3 => m.start(1),
+                9 => m.start(0),
+                20 => m.stop(1),
+                25 => m.start(2),
+                33 => m.stop(0),
+                _ => {}
+            }
+            for (source, channel) in [(0, Channel::Microphone), (1, Channel::App("a".into())), (2, Channel::Pc)] {
+                m.set_channel(source, channel);
+                // Nothing arrives during a pause.
+                if !(14..17).contains(&step) {
+                    m.add(source, &Packet { start: 700 + step * 480 + source as u64 * 37, ..packet(&[500; 960]) });
+                }
+            }
+            count(m.take(false, 700 + step * 480), &m);
+        }
+        m.start(0);
+        m.add(0, &Packet { start: m.written, ..packet(&[500; 1234]) });
+        count(m.take(true, 0), &m);
+        assert!(m.written > 700 + 39 * 480);
+        // Switched off: only the mix.
+        m.separate = false;
+        assert!(m.take(false, 99_999).is_none_or(|b| b.separate.is_none()));
     }
 
     /// The loop sounds exactly like the recording it was made during.

@@ -367,6 +367,7 @@ mod tests {
             taskbar: false,
             cursor: false,
             sound: SoundConfig { microphone: None, system_audio: false, sound_from: SoundFrom::default(), volumes: Volumes::default() },
+            separate_tracks: false,
             webcam: Webcam::default(),
             layout: FrameLayout::new(size, size, Fit::Whole, 0.5),
             background: None,

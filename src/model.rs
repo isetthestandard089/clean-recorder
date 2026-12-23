@@ -197,8 +197,19 @@ impl Quality {
     }
 }
 
-/// Bits per second of the audio track.
+/// Bits per second of each audio track.
 pub const AUDIO_BITRATE: u32 = 192_000;
+/// With separate tracks: everything, microphone, apps.
+pub const AUDIO_TRACKS: usize = 3;
+
+/// Files for microphone and apps next to the video, if they cannot be tracks inside of it.
+pub fn side_files(video: &std::path::Path) -> [PathBuf; 2] {
+    ["microphone.m4a", "apps.m4a"].map(|end| video.with_extension(end))
+}
+
+/// Shown while recording if separate tracks have to be files of their own, or fail altogether.
+pub const SIDE_FILES_HINT: &str = "This PC cannot put separate tracks into the video. Microphone and apps are saved as .m4a files next to it.";
+pub const LOST_TRACKS_HINT: &str = "Microphone and apps cannot be saved separately. The video itself has all the sound.";
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Wallpaper {
@@ -593,6 +604,8 @@ pub struct Template {
     #[serde(default)]
     pub pc_volume: Volume,
     #[serde(default)]
+    pub separate_tracks: bool,
+    #[serde(default)]
     pub webcam: Webcam,
     #[serde(default)]
     pub format: Format,
@@ -641,6 +654,8 @@ pub struct Settings {
     pub mic_volume: Volume,
     /// The volume of each app is in `choices`.
     pub pc_volume: Volume,
+    /// Microphone and apps also as audio tracks of their own.
+    pub separate_tracks: bool,
     pub webcam: Webcam,
     pub format: Format,
     pub fit: Fit,
@@ -675,6 +690,7 @@ impl Default for Settings {
             sound_from: SoundFrom::default(),
             mic_volume: Volume::default(),
             pc_volume: Volume::default(),
+            separate_tracks: false,
             webcam: Webcam::default(),
             format: Format::Display,
             fit: Fit::Whole,
@@ -708,6 +724,7 @@ impl Settings {
             sound_from: self.sound_from,
             mic_volume: self.mic_volume,
             pc_volume: self.pc_volume,
+            separate_tracks: self.separate_tracks,
             webcam: self.webcam.clone(),
             format: self.format,
             fit: self.fit,
@@ -730,6 +747,7 @@ impl Settings {
         self.sound_from = t.sound_from;
         self.mic_volume = t.mic_volume;
         self.pc_volume = t.pc_volume;
+        self.separate_tracks = t.separate_tracks;
         self.webcam = t.webcam.clone();
         self.format = t.format;
         self.fit = t.fit;
@@ -749,8 +767,9 @@ impl Settings {
 
     /// Estimated megabytes per minute with a lot of motion; still pictures need far less.
     pub fn megabytes_per_minute(&self, out: (u32, u32)) -> f64 {
-        // The audio track is always there and needs the same space even when it is silent.
-        (self.quality.bitrate(out.0, out.1, self.fps) + AUDIO_BITRATE) as f64 * 60.0 / 8.0 / 1e6
+        // The audio tracks are always there and need the same space even when they are silent.
+        let tracks = if self.separate_tracks { AUDIO_TRACKS as u32 } else { 1 };
+        (self.quality.bitrate(out.0, out.1, self.fps) + tracks * AUDIO_BITRATE) as f64 * 60.0 / 8.0 / 1e6
     }
 
     pub fn output_dir(&self) -> PathBuf {
@@ -770,7 +789,7 @@ impl Settings {
         }
         let mut path = dir.join(format!("{name}.mp4"));
         let mut n = 2;
-        while path.exists() {
+        while path.exists() || side_files(&path).iter().any(|p| p.exists()) {
             path = dir.join(format!("{name} ({n}).mp4"));
             n += 1;
         }
@@ -830,6 +849,8 @@ pub struct SessionConfig {
     pub cursor: bool,
     /// Volumes at the start; changes come through `Session::set_volumes`.
     pub sound: SoundConfig,
+    /// Cannot change while recording.
+    pub separate_tracks: bool,
     pub webcam: Webcam,
     pub layout: FrameLayout,
     /// Visible around the display if it does not fill the video.
@@ -919,6 +940,11 @@ mod tests {
         std::fs::write(&a, b"x").unwrap();
         let b = s.next_output().unwrap();
         assert_eq!(b.file_name().unwrap(), "Demo (2).mp4");
+        // Files with separate tracks count as well, even without their video.
+        let side = side_files(&b);
+        assert_eq!(side[0].file_name().unwrap(), "Demo (2).microphone.m4a");
+        std::fs::write(&side[1], b"x").unwrap();
+        assert_eq!(s.next_output().unwrap().file_name().unwrap(), "Demo (3).mp4");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -933,6 +959,7 @@ mod tests {
             sound_from: SoundFrom::All,
             mic_volume: Volume { percent: 130, muted: false },
             pc_volume: Volume { percent: 40, muted: true },
+            separate_tracks: true,
             format: Format::TikTok,
             fit: Fit::Fill,
             section: 0.3,
@@ -960,6 +987,7 @@ mod tests {
         assert_eq!(s.sound_from, SoundFrom::Apps);
         let full = Volume { percent: 100, muted: false };
         assert_eq!((s.mic_volume, s.pc_volume, s.choices["x"].volume), (full, full, full));
+        assert!(!s.separate_tracks);
         assert_eq!(s.output_size(1920, 1080), (1920, 1080));
     }
 
@@ -969,6 +997,7 @@ mod tests {
         let s: Settings = serde_json::from_str(old).unwrap();
         let full = Volume { percent: 100, muted: false };
         assert_eq!((s.mic_volume, s.pc_volume, s.choices["x"].volume, Choice::default().volume), (full, full, full, full));
+        assert!(!s.separate_tracks);
     }
 
     #[test]
@@ -993,6 +1022,9 @@ mod tests {
         let mut s = Settings { fps: 60, quality: Quality::High, ..Default::default() };
         let high = s.megabytes_per_minute((1920, 1080));
         assert!((high - 150.7).abs() < 0.1, "{high}");
+        s.separate_tracks = true;
+        let more = s.megabytes_per_minute((1920, 1080)) - high;
+        assert!((more - 2.88).abs() < 0.01, "{more}");
         (s.fps, s.quality) = (30, Quality::Small);
         assert!(s.megabytes_per_minute((1920, 1080)) < high / 5.0);
     }

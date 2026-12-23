@@ -3,15 +3,16 @@
 //! The picture runs at a constant frame rate. If a window shows up that must not be in the
 //! video, the last clean frame stays until the window is gone.
 
-use super::audio::{self, Channel, Input, Mixer, Packet, Recorder};
+use super::audio::{self, Block, Channel, Input, Mixer, Packet, Recorder};
 use super::clock::Clock;
 use super::filter::{Filter, Program};
 use super::webcam::{CameraFrame, LiveWebcam};
-use crate::model::{ALL_SOUND_HINT, AUDIO_BITRATE, AppSound, Levels, SessionConfig, SoundConfig, SoundFrom, Volumes, Webcam};
+use crate::model::{ALL_SOUND_HINT, AUDIO_BITRATE, AUDIO_TRACKS, AppSound, LOST_TRACKS_HINT, Levels, SIDE_FILES_HINT, SessionConfig, SoundConfig, SoundFrom, Volumes, Webcam, side_files};
 use image::RgbaImage;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::cell::Cell;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::thread::JoinHandle;
@@ -28,6 +29,8 @@ use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows::Win32::System::Com::STREAM_SEEK_SET;
+use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
@@ -39,7 +42,7 @@ pub struct Progress {
     pub paused: bool,
     pub note: Option<String>,
     /// Less important than any note.
-    pub hint: Option<&'static str>,
+    pub hint: Option<String>,
 }
 
 type Res<T> = std::result::Result<T, String>;
@@ -421,8 +424,88 @@ struct Writer {
     frames: IMFVideoSampleAllocatorEx,
     _manager: IMFDXGIDeviceManager,
     video: u32,
-    /// Audio streams in the order of the tracks in the file.
+    /// Audio streams in the order of the tracks in the file: everything, microphone, apps.
     audio: Vec<u32>,
+    /// Microphone and apps as files of their own, if they cannot be in the video.
+    beside: Vec<(IMFSinkWriter, u32)>,
+    /// What went wrong with the separate tracks. Never a reason to stop the recording.
+    hint: Cell<Option<&'static str>>,
+}
+
+/// Whether Windows can put several audio tracks into one file. Microsoft documents only one, so this is
+/// tried out in memory: a problem at the end of a recording would cost the whole video.
+fn can_separate_tracks() -> bool {
+    static CAN: OnceLock<bool> = OnceLock::new();
+    let attempt = || unsafe {
+        let memory = SHCreateMemStream(None).ok_or(E_OUTOFMEMORY)?;
+        let mut attrs = None;
+        MFCreateAttributes(&mut attrs, 1)?;
+        let attrs = attrs.ok_or(E_FAIL)?;
+        attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
+        let sink = MFCreateSinkWriterFromURL(None, &MFCreateMFByteStreamOnStream(&memory)?, &attrs)?;
+        let tracks = (0..AUDIO_TRACKS).map(|_| add_audio(&sink)).collect::<windows::core::Result<Vec<u32>>>()?;
+        sink.BeginWriting()?;
+        for t in tracks {
+            write_pcm(&sink, t, 0, &[0; audio::RATE as usize / 5 * audio::BLOCK])?;
+        }
+        sink.Finalize()?;
+        memory.Seek(0, STREAM_SEEK_SET, None)?;
+        let mut file = vec![0u8; 1 << 18];
+        let mut read = 0;
+        memory.Read(file.as_mut_ptr() as *mut _, file.len() as u32, Some(&mut read)).ok()?;
+        // Each audio track says once what it is.
+        Ok(file[..read as usize].windows(4).filter(|w| w == b"soun").count() == AUDIO_TRACKS)
+    };
+    *CAN.get_or_init(|| attempt().unwrap_or_else(|_: windows::core::Error| false))
+}
+
+/// Tries out how the video can be written. Without the encoder of the graphics card everything gets slower,
+/// so it is given up only if it does not work with a single audio track either.
+fn first_that_works<T, E>(tracks: usize, mut attempt: impl FnMut(bool, usize) -> std::result::Result<T, E>) -> std::result::Result<T, E> {
+    let mut result = attempt(true, tracks);
+    let others = [(true, 1), (false, tracks), (false, 1)];
+    for (i, (hardware, n)) in others.into_iter().enumerate() {
+        if result.is_ok() {
+            break;
+        }
+        // With one track, half of the attempts are the same.
+        if tracks > 1 || i == 1 {
+            result = attempt(hardware, n);
+        }
+    }
+    result
+}
+
+fn write_pcm(sink: &IMFSinkWriter, stream: u32, start: u64, pcm: &[u8]) -> windows::core::Result<()> {
+    unsafe {
+        let buf = MFCreateMemoryBuffer(pcm.len() as u32)?;
+        let mut data = std::ptr::null_mut();
+        buf.Lock(&mut data, None, None)?;
+        std::ptr::copy_nonoverlapping(pcm.as_ptr(), data, pcm.len());
+        buf.Unlock()?;
+        buf.SetCurrentLength(pcm.len() as u32)?;
+        let sample = MFCreateSample()?;
+        sample.AddBuffer(&buf)?;
+        let t = |f: u64| (f * 10_000_000 / audio::RATE as u64) as i64;
+        let end = start + (pcm.len() / audio::BLOCK) as u64;
+        sample.SetSampleTime(t(start))?;
+        sample.SetSampleDuration(t(end) - t(start))?;
+        sink.WriteSample(stream, &sample)
+    }
+}
+
+/// An audio file with one track, on the same time as the video.
+fn audio_file(path: &Path) -> windows::core::Result<(IMFSinkWriter, u32)> {
+    unsafe {
+        let mut attrs = None;
+        MFCreateAttributes(&mut attrs, 1)?;
+        let attrs = attrs.ok_or(E_FAIL)?;
+        attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+        let sink = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &attrs)?;
+        let track = add_audio(&sink)?;
+        sink.BeginWriting()?;
+        Ok((sink, track))
+    }
 }
 
 /// Adds an audio track to the file: AAC, fed with the sound of the mixer.
@@ -458,6 +541,26 @@ fn pcm_type() -> windows::core::Result<IMFMediaType> {
 }
 
 impl Writer {
+    /// `inside`: the file can hold several audio tracks.
+    fn start(gpu: &Gpu, path: &Path, cfg: &SessionConfig, inside: bool) -> windows::core::Result<Self> {
+        let tracks = if cfg.separate_tracks && inside { AUDIO_TRACKS } else { 1 };
+        let mut w = first_that_works(tracks, |hardware, tracks| Self::new(gpu, path, cfg, hardware, tracks))?;
+        if cfg.separate_tracks && w.audio.len() < AUDIO_TRACKS {
+            let files = side_files(path);
+            match files.iter().map(|p| audio_file(p)).collect() {
+                Ok(list) => {
+                    w.beside = list;
+                    w.hint.set(Some(SIDE_FILES_HINT));
+                }
+                Err(_) => {
+                    files.iter().for_each(|p| drop(std::fs::remove_file(p)));
+                    w.hint.set(Some(LOST_TRACKS_HINT));
+                }
+            }
+        }
+        Ok(w)
+    }
+
     /// `tracks`: number of audio tracks.
     fn new(gpu: &Gpu, path: &Path, cfg: &SessionConfig, hardware: bool, tracks: usize) -> windows::core::Result<Self> {
         unsafe {
@@ -517,7 +620,7 @@ impl Writer {
             };
             let frames = make(D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0).or_else(|_| make(D3D11_BIND_RENDER_TARGET.0))?;
             sink.BeginWriting()?;
-            Ok(Self { sink, frames, _manager: manager, video, audio })
+            Ok(Self { sink, frames, _manager: manager, video, audio, beside: Vec::new(), hint: Cell::new(None) })
         }
     }
 
@@ -546,23 +649,27 @@ impl Writer {
         }
     }
 
-    fn write_audio(&self, track: usize, p: &Packet) -> Res<()> {
-        let what = "Cannot write the audio";
-        unsafe {
-            let buf = MFCreateMemoryBuffer(p.pcm.len() as u32).ctx(what)?;
-            let mut data = std::ptr::null_mut();
-            buf.Lock(&mut data, None, None).ctx(what)?;
-            std::ptr::copy_nonoverlapping(p.pcm.as_ptr(), data, p.pcm.len());
-            buf.Unlock().ctx(what)?;
-            buf.SetCurrentLength(p.pcm.len() as u32).ctx(what)?;
-            let sample = MFCreateSample().ctx(what)?;
-            sample.AddBuffer(&buf).ctx(what)?;
-            let t = |f: u64| (f * 10_000_000 / audio::RATE as u64) as i64;
-            let end = p.start + (p.pcm.len() / audio::BLOCK) as u64;
-            sample.SetSampleTime(t(p.start)).ctx(what)?;
-            sample.SetSampleDuration(t(end) - t(p.start)).ctx(what)?;
-            self.sink.WriteSample(self.audio[track], &sample).ctx(what)
+    fn write_audio(&self, b: &Block) -> Res<()> {
+        write_pcm(&self.sink, self.audio[0], b.start, &b.pcm).ctx("Cannot write the audio")?;
+        let inside = self.audio[1..].iter().map(|t| (&self.sink, *t));
+        let to = inside.chain(self.beside.iter().map(|(sink, t)| (sink, *t)));
+        for (pcm, (sink, track)) in b.separate.iter().flatten().zip(to) {
+            if self.hint.get() != Some(LOST_TRACKS_HINT) && write_pcm(sink, track, b.start, pcm).is_err() {
+                // Go on with the video. The others must not wait for the rest of these tracks.
+                self.hint.set(Some(LOST_TRACKS_HINT));
+                for t in &self.audio[1..] {
+                    let _ = unsafe { self.sink.NotifyEndOfSegment(*t) };
+                }
+            }
         }
+        Ok(())
+    }
+
+    fn finish(&self) -> Res<()> {
+        for (sink, _) in &self.beside {
+            let _ = unsafe { sink.Finalize() };
+        }
+        unsafe { self.sink.Finalize() }.ctx("Cannot finish the video file")
     }
 }
 
@@ -642,7 +749,8 @@ struct Track {
     held: VecDeque<Packet>,
 }
 
-/// All sound sources, mixed to one track. Players and platforms use only the first track.
+/// All sound sources, mixed to one track and on request also to separate ones. Most players and platforms
+/// use only the first track.
 pub struct Sound {
     tracks: Vec<Track>,
     next_id: usize,
@@ -798,8 +906,8 @@ impl Sound {
         matches!(self.check, Some(Check { programs: None, .. })).then_some(ALL_SOUND_HINT)
     }
 
-    /// The next part of the mixed track; with `rest` everything that is left.
-    pub fn next(&mut self, rest: bool) -> Option<Packet> {
+    /// The next part of the tracks; with `rest` everything that is left.
+    pub fn next(&mut self, rest: bool) -> Option<Block> {
         if !rest {
             self.follow();
             self.poll();
@@ -843,7 +951,7 @@ impl Sound {
     }
 
     fn write(&mut self, writer: &Writer, rest: bool) -> Res<()> {
-        self.next(rest).map_or(Ok(()), |p| writer.write_audio(0, &p))
+        self.next(rest).map_or(Ok(()), |p| writer.write_audio(&p))
     }
 
     fn finish(&mut self) {
@@ -917,11 +1025,8 @@ pub fn record(
     };
     let clock = Arc::new(Clock::default());
     let mut sound = Sound::open(&cfg.sound, &clock, filter)?;
-    let writer = match Writer::new(&gpu, path, &cfg, true, 1) {
-        Ok(w) => w,
-        // Some graphics cards reject the size or format; the processor does the work then.
-        Err(_) => Writer::new(&gpu, path, &cfg, false, 1).ctx("Cannot start the video encoder")?,
-    };
+    sound.mixer.separate = cfg.separate_tracks;
+    let writer = Writer::start(&gpu, path, &cfg, cfg.separate_tracks && can_separate_tracks()).ctx("Cannot start the video encoder")?;
 
     let m = &cfg.monitor;
     let area = RECT { left: m.x, top: m.y, right: m.x + m.w, bottom: m.y + m.h };
@@ -1037,7 +1142,9 @@ pub fn record(
             *control.levels.lock().unwrap() = Some(sound.levels());
         }
         let position = clock.position(Instant::now()).unwrap_or(0.0);
-        *progress.lock().unwrap() = Progress { seconds: position as u64, paused, note: note.or_else(|| sound.error()), hint: sound.hint() };
+        let hints: Vec<&str> = [sound.hint(), writer.hint.get()].into_iter().flatten().collect();
+        let hint = (!hints.is_empty()).then(|| hints.join(" "));
+        *progress.lock().unwrap() = Progress { seconds: position as u64, paused, note: note.or_else(|| sound.error()), hint };
         if paused {
             std::thread::sleep(Duration::from_millis(10));
             continue;
@@ -1060,9 +1167,12 @@ pub fn record(
         // Without a single frame there is no usable file.
         drop(writer);
         let _ = std::fs::remove_file(path);
+        if cfg.separate_tracks {
+            side_files(path).iter().for_each(|p| drop(std::fs::remove_file(p)));
+        }
         return result.and(Err("The recording was stopped before the first frame arrived.".into()));
     }
-    let done = unsafe { writer.sink.Finalize() }.ctx("Cannot finish the video file");
+    let done = writer.finish();
     match (result, done) {
         (Err(e), Ok(())) => Err(format!("{e}. What was recorded until then is in {}.", path.display())),
         (Err(e), Err(_)) | (Ok(()), Err(e)) => Err(e),
@@ -1089,6 +1199,7 @@ mod tests {
             taskbar: false,
             cursor: false,
             sound: SoundConfig { microphone: None, system_audio: true, sound_from: SoundFrom::All, volumes: Volumes::default() },
+            separate_tracks: false,
             webcam: Webcam::default(),
             layout: FrameLayout::new(display, out_size, fit, 0.0),
             background: Some(Arc::new(image::RgbaImage::from_pixel(out_size.0, out_size.1, image::Rgba([0, 0, 200, 255])))),
@@ -1220,7 +1331,7 @@ mod tests {
         clock.pause(Instant::now());
         sound.finish();
         sound.write(&writer, true).unwrap();
-        unsafe { writer.sink.Finalize() }.unwrap();
+        writer.finish().unwrap();
         // Off, on from frame 40, off from 120, on from 200; opening may take a moment.
         assert!(!seen[39] && seen[110] && !seen[121] && seen[239]);
         let end = clock.position(Instant::now()).unwrap();
@@ -1461,7 +1572,7 @@ mod tests {
             clock.pause(Instant::now());
             sound.finish();
             sound.write(&writer, true).unwrap();
-            unsafe { writer.sink.Finalize() }.unwrap();
+            writer.finish().unwrap();
             println!("{format:?}: {written} of 120 frames, {:.3} s", clock.position(Instant::now()).unwrap());
             assert!(written > 110);
         }
@@ -1592,6 +1703,81 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_failing_track_is_no_reason_for_the_slow_encoder() {
+        // Which attempts are made if only some of them work.
+        let attempts = |tracks, works: fn(bool, usize) -> bool| {
+            let mut list = Vec::new();
+            let result = first_that_works(tracks, |hardware, tracks| {
+                list.push((hardware, tracks));
+                if works(hardware, tracks) { Ok((hardware, tracks)) } else { Err(()) }
+            });
+            assert_eq!(result.ok(), list.last().copied().filter(|a| works(a.0, a.1)));
+            list
+        };
+        assert_eq!(attempts(3, |_, _| true), [(true, 3)]);
+        assert_eq!(attempts(3, |_, tracks| tracks == 1), [(true, 3), (true, 1)]);
+        assert_eq!(attempts(3, |hardware, _| !hardware), [(true, 3), (true, 1), (false, 3)]);
+        assert_eq!(attempts(3, |_, _| false), [(true, 3), (true, 1), (false, 3), (false, 1)]);
+        assert_eq!(attempts(1, |hardware, _| !hardware), [(true, 1), (false, 1)]);
+        assert_eq!(attempts(1, |_, _| false), [(true, 1), (false, 1)]);
+    }
+
+    /// A whole recording with PC sound at half volume and separate tracks, first in the video, then as
+    /// files next to it, as on a PC that cannot do the former.
+    #[test]
+    #[ignore]
+    fn separate_tracks_are_saved_in_the_video_or_next_to_it() {
+        let dir = std::env::temp_dir().join("clean-recorder-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let _rt = Runtime::new().unwrap();
+        let begin = Instant::now();
+        assert!(can_separate_tracks());
+        println!("Tried out in {:?}", begin.elapsed());
+        let gpu = Gpu::new().unwrap();
+        let mut cfg = config(Format::Square, Fit::Whole);
+        cfg.separate_tracks = true;
+        cfg.sound.volumes.pc.percent = 50;
+        let mut c = Composer::new(&gpu, &display(&gpu), (1920, 1080), &cfg).unwrap();
+        let conv = c.converter(&gpu).unwrap();
+        let _tone = audio::tests::Tone::new(2300.0);
+        for inside in [true, false] {
+            let path = dir.join(format!("Separate {inside}.mp4"));
+            let writer = Writer::start(&gpu, &path, &cfg, inside).unwrap();
+            assert_eq!(writer.hint.get(), (!inside).then_some(SIDE_FILES_HINT));
+            let clock = Arc::new(Clock::default());
+            let mut sound = Sound::open(&cfg.sound, &clock, &Arc::new(Filter::new(&[]))).unwrap();
+            sound.mixer.separate = true;
+            for n in 0..120u64 {
+                clock.run(Instant::now());
+                c.run(&gpu, None).unwrap();
+                writer.write_frame(&conv, n, 60).unwrap();
+                sound.write(&writer, false).unwrap();
+                let due = clock.due((n + 1) as f64 / 60.0).unwrap();
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            }
+            clock.pause(Instant::now());
+            sound.finish();
+            sound.write(&writer, true).unwrap();
+            writer.finish().unwrap();
+            drop(writer);
+            let mut tracks = audio_in_file_order(&path);
+            let side = side_files(&path);
+            assert_eq!(tracks.len(), if inside { 3 } else { 1 });
+            assert!(side.iter().all(|p| p.exists() != inside));
+            if !inside {
+                tracks.extend(side.iter().flat_map(|p| read_audio(p)));
+                side.iter().for_each(|p| std::fs::remove_file(p).unwrap());
+            }
+            let second = audio::RATE as usize * audio::BLOCK;
+            let levels: Vec<f32> = tracks.iter().map(|(_, pcm)| audio::tests::level(&pcm[second / 2..second * 3 / 2], 2300.0)).collect();
+            println!("Inside {inside}: {levels:.1?}, {:.3} s", tracks[0].1.len() as f64 / second as f64);
+            // The tone has level 65.
+            assert!((25.0..40.0).contains(&levels[0]) && levels[1] < 1.0 && (55.0..75.0).contains(&levels[2]));
+            assert!(tracks.iter().all(|(start, pcm)| start.abs() < 0.05 && pcm.len() == tracks[0].1.len()));
+        }
+    }
+
     /// Microsoft documents one audio track per MP4. Three must work all the same: right number, order,
     /// length and content, with the encoder of the graphics card and with the processor.
     #[test]
@@ -1623,11 +1809,11 @@ mod tests {
                     // Silent at first, so that the start of the tone shows whether the tracks are in sync.
                     let start = n * per_frame;
                     let tone = |i: u64| if i < audio::RATE as u64 { 0.0 } else { (i as f32 / audio::RATE as f32 * hz * std::f32::consts::TAU).sin() * 8000.0 };
-                    let pcm = (start..start + per_frame).flat_map(|i| [tone(i) as i16; 2]).flat_map(i16::to_le_bytes).collect();
-                    writer.write_audio(track, &Packet { start, pcm }).unwrap();
+                    let pcm = (start..start + per_frame).flat_map(|i| [tone(i) as i16; 2]).flat_map(i16::to_le_bytes).collect::<Vec<u8>>();
+                    write_pcm(&writer.sink, writer.audio[track], start, &pcm).unwrap();
                 }
             }
-            unsafe { writer.sink.Finalize() }.unwrap();
+            writer.finish().unwrap();
             drop(writer);
 
             let listed = listed_tracks(&path);

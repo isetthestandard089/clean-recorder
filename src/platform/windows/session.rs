@@ -631,7 +631,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
             SessionState::Running {
                 seconds: p.seconds,
                 paused: p.paused,
-                note: p.note.or(note.as_ref().map(|n| n.0.clone())).or(p.hint.map(Into::into)),
+                note: p.note.or(note.as_ref().map(|n| n.0.clone())).or(p.hint),
             },
         );
     };
