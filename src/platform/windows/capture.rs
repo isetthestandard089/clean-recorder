@@ -420,11 +420,45 @@ struct Writer {
     frames: IMFVideoSampleAllocatorEx,
     _manager: IMFDXGIDeviceManager,
     video: u32,
-    audio: u32,
+    /// Audio streams in the order of the tracks in the file.
+    audio: Vec<u32>,
+}
+
+/// Adds an audio track to the file: AAC, fed with the sound of the mixer.
+fn add_audio(sink: &IMFSinkWriter) -> windows::core::Result<u32> {
+    unsafe {
+        let t = MFCreateMediaType()?;
+        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        t.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+        t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, audio::RATE)?;
+        t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+        t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+        t.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AUDIO_BITRATE / 8)?;
+        let id = sink.AddStream(&t)?;
+        sink.SetInputMediaType(id, &pcm_type()?, None)?;
+        Ok(id)
+    }
+}
+
+/// The format of the mixer.
+fn pcm_type() -> windows::core::Result<IMFMediaType> {
+    unsafe {
+        let t = MFCreateMediaType()?;
+        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        t.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+        t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, audio::RATE)?;
+        t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+        t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+        t.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, audio::BLOCK as u32)?;
+        t.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, audio::RATE * audio::BLOCK as u32)?;
+        t.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
+        Ok(t)
+    }
 }
 
 impl Writer {
-    fn new(gpu: &Gpu, path: &Path, cfg: &SessionConfig, hardware: bool) -> windows::core::Result<Self> {
+    /// `tracks`: number of audio tracks.
+    fn new(gpu: &Gpu, path: &Path, cfg: &SessionConfig, hardware: bool, tracks: usize) -> windows::core::Result<Self> {
         unsafe {
             let (w, h) = cfg.out_size;
             let mut token = 0;
@@ -464,27 +498,7 @@ impl Writer {
             sink.SetInputMediaType(video, &nv12, None)?;
 
             // Always there, so sound can be switched on while recording.
-            let audio = {
-                let t = MFCreateMediaType()?;
-                t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-                t.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
-                t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, audio::RATE)?;
-                t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
-                t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-                t.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AUDIO_BITRATE / 8)?;
-                let id = sink.AddStream(&t)?;
-                let t = MFCreateMediaType()?;
-                t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-                t.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
-                t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, audio::RATE)?;
-                t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
-                t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-                t.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, audio::BLOCK as u32)?;
-                t.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, audio::RATE * audio::BLOCK as u32)?;
-                t.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
-                sink.SetInputMediaType(id, &t, None)?;
-                id
-            };
+            let audio = (0..tracks).map(|_| add_audio(&sink)).collect::<windows::core::Result<Vec<u32>>>()?;
 
             // Pool of frames; if it is empty the encoder cannot keep up and a frame is dropped.
             let make = |flags: i32| -> windows::core::Result<IMFVideoSampleAllocatorEx> {
@@ -531,7 +545,7 @@ impl Writer {
         }
     }
 
-    fn write_audio(&self, p: &Packet) -> Res<()> {
+    fn write_audio(&self, track: usize, p: &Packet) -> Res<()> {
         let what = "Cannot write the audio";
         unsafe {
             let buf = MFCreateMemoryBuffer(p.pcm.len() as u32).ctx(what)?;
@@ -546,7 +560,7 @@ impl Writer {
             let end = p.start + (p.pcm.len() / audio::BLOCK) as u64;
             sample.SetSampleTime(t(p.start)).ctx(what)?;
             sample.SetSampleDuration(t(end) - t(p.start)).ctx(what)?;
-            self.sink.WriteSample(self.audio, &sample).ctx(what)
+            self.sink.WriteSample(self.audio[track], &sample).ctx(what)
         }
     }
 }
@@ -777,7 +791,7 @@ impl Sound {
     }
 
     fn write(&mut self, writer: &Writer, rest: bool) -> Res<()> {
-        self.next(rest).map_or(Ok(()), |p| writer.write_audio(&p))
+        self.next(rest).map_or(Ok(()), |p| writer.write_audio(0, &p))
     }
 
     fn finish(&mut self) {
@@ -832,10 +846,10 @@ pub fn record(
     };
     let clock = Arc::new(Clock::default());
     let mut sound = Sound::open(&cfg, &clock, filter)?;
-    let writer = match Writer::new(&gpu, path, &cfg, true) {
+    let writer = match Writer::new(&gpu, path, &cfg, true, 1) {
         Ok(w) => w,
         // Some graphics cards reject the size or format; the processor does the work then.
-        Err(_) => Writer::new(&gpu, path, &cfg, false).ctx("Cannot start the video encoder")?,
+        Err(_) => Writer::new(&gpu, path, &cfg, false, 1).ctx("Cannot start the video encoder")?,
     };
 
     let m = &cfg.monitor;
@@ -1106,7 +1120,7 @@ mod tests {
         let mut c = Composer::new(&gpu, &display(&gpu), (1920, 1080), &cfg).unwrap();
         let conv = c.converter(&gpu).unwrap();
         let path = dir.join("Sound.mp4");
-        let writer = Writer::new(&gpu, &path, &cfg, true).or_else(|_| Writer::new(&gpu, &path, &cfg, false)).unwrap();
+        let writer = Writer::new(&gpu, &path, &cfg, true, 1).or_else(|_| Writer::new(&gpu, &path, &cfg, false, 1)).unwrap();
         let clock = Arc::new(Clock::default());
         let mut sound = Sound::open(&cfg, &clock, &Arc::new(Filter::new(&[]))).unwrap();
         let _tone = audio::tests::Tone::play();
@@ -1272,9 +1286,9 @@ mod tests {
             let mut c = Composer::new(&gpu, &d, (1920, 1080), &cfg).unwrap();
             let conv = c.converter(&gpu).unwrap();
             let path = dir.join(format!("{format:?}.mp4"));
-            let writer = Writer::new(&gpu, &path, &cfg, true).or_else(|e| {
+            let writer = Writer::new(&gpu, &path, &cfg, true, 1).or_else(|e| {
                 println!("{format:?}: without hardware encoder: {}", e.message());
-                Writer::new(&gpu, &path, &cfg, false)
+                Writer::new(&gpu, &path, &cfg, false, 1)
             });
             let writer = writer.unwrap();
             let clock = Arc::new(Clock::default());
@@ -1300,6 +1314,207 @@ mod tests {
             unsafe { writer.sink.Finalize() }.unwrap();
             println!("{format:?}: {written} of 120 frames, {:.3} s", clock.position(Instant::now()).unwrap());
             assert!(written > 110);
+        }
+    }
+
+    /// One track of an MP4 as the file itself lists it, without the help of Windows.
+    struct Listed {
+        kind: String,
+        seconds: f64,
+        /// Players skip tracks that are switched off.
+        on: bool,
+    }
+
+    /// The boxes in a part of an MP4: name and content.
+    fn boxes(mut data: &[u8]) -> Vec<(&[u8], &[u8])> {
+        let mut out = Vec::new();
+        while data.len() >= 8 {
+            let (mut head, mut size) = (8, u32::from_be_bytes(data[..4].try_into().unwrap()) as usize);
+            match size {
+                0 => size = data.len(),
+                1 => (head, size) = (16, u64::from_be_bytes(data[8..16].try_into().unwrap()) as usize),
+                _ => {}
+            }
+            assert!(size >= head && size <= data.len(), "damaged file");
+            out.push((&data[4..8], &data[head..size]));
+            data = &data[size..];
+        }
+        out
+    }
+
+    fn child<'a>(data: &'a [u8], name: &[u8]) -> &'a [u8] {
+        boxes(data).into_iter().find(|b| b.0 == name).expect("box is missing").1
+    }
+
+    fn kind(track: &[u8]) -> &[u8] {
+        &child(child(track, b"mdia"), b"hdlr")[8..12]
+    }
+
+    /// The sound of each audio track in the order of the file. Windows lists them in an order of its own,
+    /// so each one is read from a copy in which the other audio tracks are marked as empty space.
+    fn audio_in_file_order(path: &Path) -> Vec<(f64, Vec<u8>)> {
+        let file = std::fs::read(path).unwrap();
+        let names: Vec<usize> = boxes(child(&file, b"moov"))
+            .into_iter()
+            .filter(|(name, track)| *name == b"trak" && kind(track) == b"soun")
+            .map(|(name, _)| name.as_ptr() as usize - file.as_ptr() as usize)
+            .collect();
+        let copy = path.with_extension("one.mp4");
+        let read = names.iter().map(|keep| {
+            let mut one = file.clone();
+            for at in names.iter().filter(|at| *at != keep) {
+                one[*at..at + 4].copy_from_slice(b"free");
+            }
+            std::fs::write(&copy, one).unwrap();
+            let mut read = read_audio(&copy);
+            assert_eq!(read.len(), 1);
+            read.remove(0)
+        });
+        let read = read.collect();
+        std::fs::remove_file(&copy).unwrap();
+        read
+    }
+
+    fn listed_tracks(path: &Path) -> Vec<Listed> {
+        let file = std::fs::read(path).unwrap();
+        let tracks = boxes(child(&file, b"moov")).into_iter().filter(|b| b.0 == b"trak");
+        tracks
+            .map(|(_, track)| {
+                let media = child(track, b"mdia");
+                let head = child(media, b"mdhd");
+                let u32_at = |i: usize| u32::from_be_bytes(head[i..i + 4].try_into().unwrap()) as f64;
+                // Version 1 has 64 bits for each time.
+                let (scale, length) = if head[0] == 1 { (u32_at(20), u32_at(24) * 2f64.powi(32) + u32_at(28)) } else { (u32_at(12), u32_at(16)) };
+                Listed {
+                    kind: String::from_utf8_lossy(kind(track)).into_owned(),
+                    seconds: length / scale,
+                    on: child(track, b"tkhd")[3] & 1 != 0,
+                }
+            })
+            .collect()
+    }
+
+    /// For each audio track, in the order of Windows: whether Windows plays it without being asked to.
+    fn chosen_by_windows(path: &Path) -> Vec<bool> {
+        unsafe {
+            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None).unwrap();
+            let types = (0..).map_while(|i| Some((i, reader.GetNativeMediaType(i, 0).ok()?)));
+            types
+                .filter(|(_, t)| t.GetMajorType().unwrap() == MFMediaType_Audio)
+                .map(|(i, _)| reader.GetStreamSelection(i).unwrap().as_bool())
+                .collect()
+        }
+    }
+
+    /// Decodes all audio tracks with Windows: start of the first sample in seconds, and the sound.
+    fn read_audio(path: &Path) -> Vec<(f64, Vec<u8>)> {
+        unsafe {
+            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None).unwrap();
+            let mut out = Vec::new();
+            for i in 0.. {
+                let Ok(t) = reader.GetNativeMediaType(i, 0) else { break };
+                if t.GetMajorType().unwrap() != MFMediaType_Audio {
+                    continue;
+                }
+                reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).unwrap();
+                reader.SetStreamSelection(i, true).unwrap();
+                reader.SetCurrentMediaType(i, None, &pcm_type().unwrap()).unwrap();
+                reader.SetCurrentPosition(&GUID::zeroed(), &0i64.into()).unwrap();
+                let (mut first, mut pcm) = (None, Vec::new());
+                loop {
+                    let (mut flags, mut at, mut sample) = (0, 0, None);
+                    reader.ReadSample(i, 0, None, Some(&mut flags), Some(&mut at), Some(&mut sample)).unwrap();
+                    if let Some(s) = sample {
+                        first.get_or_insert(at as f64 / 1e7);
+                        let buf = s.ConvertToContiguousBuffer().unwrap();
+                        let (mut data, mut len) = (std::ptr::null_mut(), 0);
+                        buf.Lock(&mut data, None, Some(&mut len)).unwrap();
+                        pcm.extend_from_slice(std::slice::from_raw_parts(data, len as usize));
+                        buf.Unlock().unwrap();
+                    }
+                    if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                        break;
+                    }
+                }
+                out.push((first.unwrap(), pcm));
+            }
+            out
+        }
+    }
+
+    /// Microsoft documents one audio track per MP4. Three must work all the same: right number, order,
+    /// length and content, with the encoder of the graphics card and with the processor.
+    #[test]
+    #[ignore]
+    fn three_audio_tracks_fit_into_one_file() {
+        const TONES: [f32; 3] = [500.0, 1100.0, 1900.0];
+        const SECONDS: u64 = 4;
+        let dir = std::env::temp_dir().join("clean-recorder-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let _rt = Runtime::new().unwrap();
+        let gpu = Gpu::new().unwrap();
+        let cfg = config(Format::Square, Fit::Whole);
+        let mut c = Composer::new(&gpu, &display(&gpu), (1920, 1080), &cfg).unwrap();
+        let conv = c.converter(&gpu).unwrap();
+        c.run(&gpu, None).unwrap();
+        for (name, hardware) in [("graphics card", true), ("processor", false)] {
+            let path = dir.join(format!("Three tracks, {name}.mp4"));
+            let _ = std::fs::remove_file(&path);
+            let writer = Writer::new(&gpu, &path, &cfg, hardware, TONES.len()).unwrap();
+            let per_frame = (audio::RATE / 60) as u64;
+            let mut written = 0;
+            for n in 0..SECONDS * 60 {
+                // The encoder may be slower than this loop.
+                while !writer.write_frame(&conv, n, 60).unwrap() {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                written += 1;
+                for (track, hz) in TONES.iter().enumerate() {
+                    // Silent at first, so that the start of the tone shows whether the tracks are in sync.
+                    let start = n * per_frame;
+                    let tone = |i: u64| if i < audio::RATE as u64 { 0.0 } else { (i as f32 / audio::RATE as f32 * hz * std::f32::consts::TAU).sin() * 8000.0 };
+                    let pcm = (start..start + per_frame).flat_map(|i| [tone(i) as i16; 2]).flat_map(i16::to_le_bytes).collect();
+                    writer.write_audio(track, &Packet { start, pcm }).unwrap();
+                }
+            }
+            unsafe { writer.sink.Finalize() }.unwrap();
+            drop(writer);
+
+            let listed = listed_tracks(&path);
+            println!("Encoder of the {name}, {written} frames");
+            for t in &listed {
+                println!("  In the file: {}, {:.3} s, on: {}", t.kind, t.seconds, t.on);
+            }
+            assert_eq!(listed.iter().map(|t| t.kind.as_str()).collect::<Vec<_>>(), ["vide", "soun", "soun", "soun"]);
+            assert!(listed.iter().all(|t| t.on && (t.seconds - SECONDS as f64).abs() < 0.05));
+
+            let second = audio::RATE as usize * audio::BLOCK;
+            let levels = |pcm: &[u8]| TONES.map(|hz| audio::tests::level(&pcm[second * 2..second * 3], hz));
+            // Windows finds every track as well, in whatever order.
+            let mut found: Vec<usize> =
+                read_audio(&path).iter().map(|(_, pcm)| levels(pcm).iter().position(|l| *l > 7000.0).unwrap()).collect();
+            let chosen = chosen_by_windows(&path);
+            println!("  Order in which Windows lists them: {:?}, chosen: {chosen:?}", found.iter().map(|t| t + 1).collect::<Vec<_>>());
+            found.sort();
+            assert_eq!(found, [0, 1, 2]);
+
+            let read = audio_in_file_order(&path);
+            assert_eq!(read.len(), TONES.len());
+            let mut starts = Vec::new();
+            for (track, (first, pcm)) in read.iter().enumerate() {
+                let levels = levels(pcm);
+                // First sample of the tone.
+                let loud = pcm.chunks_exact(2).position(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs() > 4000).unwrap();
+                starts.push(first + (loud / 2) as f64 / audio::RATE as f64);
+                let length = pcm.len() as f64 / second as f64;
+                println!("  Track {}: from {first:.3} s, {length:.3} s long, tone at {:.4} s, levels {levels:.0?}", track + 1, starts[track]);
+                assert!(first.abs() < 0.05 && (length - SECONDS as f64).abs() < 0.05);
+                for (i, level) in levels.iter().enumerate() {
+                    assert!(if i == track { *level > 7000.0 } else { *level < 50.0 }, "track {track}: {levels:?}");
+                }
+            }
+            assert!(read.iter().all(|(_, pcm)| pcm.len() == read[0].1.len()));
+            assert!(starts.iter().all(|s| (s - 1.0).abs() < 0.03 && (s - starts[0]).abs() < 0.002), "{starts:?}");
         }
     }
 }
