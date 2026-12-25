@@ -193,6 +193,16 @@ To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1
 
 Settings and templates are stored in `%APPDATA%\Clean Recorder\settings.json`.
 
+## Support
+
+Clean Recorder is free and open source, and I build it in my spare time. If it saves you some editing, you can buy me a coffee:
+
+[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/prefabwright)
+
+No money? No problem. A star, a [bug report](https://github.com/isetthestandard089/clean-recorder/issues) or telling a friend helps just as much.
+
+Or use the plain link: https://ko-fi.com/YOUR-NAME
+
 ## License
 
 [MIT](LICENSE)
