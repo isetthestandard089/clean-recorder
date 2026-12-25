@@ -201,7 +201,7 @@ Clean Recorder is free and open source, and I build it in my spare time. If it s
 
 No money? No problem. A star, a [bug report](https://github.com/isetthestandard089/clean-recorder/issues) or telling a friend helps just as much.
 
-Or use the plain link: https://ko-fi.com/YOUR-NAME
+Or use the plain link: https://ko-fi.com/prefabwright
 
 ## License
 
