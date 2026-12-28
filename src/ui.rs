@@ -1,7 +1,7 @@
 //! The user interface.
 
 use crate::model::*;
-use crate::platform::{self, AppEvent, Camera, Session, SoundCheck, Thumbnails};
+use crate::platform::{self, AppEvent, Camera, KeyReader, Session, SoundCheck, Thumbnails};
 use crate::theme::{self, Height, Icon, bold, caption, heading, heavy, line, muted, palette, pill, regular, round, segmented, switch, video};
 use crate::wallpaper;
 use eframe::egui::{
@@ -109,6 +109,18 @@ struct Grab {
     of: (Vec<MonitorInfo>, Format),
 }
 
+/// The window with the shortcuts.
+#[derive(Default)]
+struct ShortcutEditor {
+    /// Waits for new keys for this one.
+    reading: Option<(Command, KeyReader)>,
+    /// Why the last keys were not taken.
+    refused: Option<String>,
+    /// Used by another program, and when that was checked.
+    taken: Vec<Command>,
+    checked: Option<Instant>,
+}
+
 /// The webcam while it is being dragged in the preview.
 struct WebcamDrag {
     start: egui::Pos2,
@@ -171,6 +183,7 @@ pub struct App {
     save_as: Option<String>,
     focus_name: bool,
     confirm_delete: bool,
+    shortcuts: Option<ShortcutEditor>,
     /// Open sound check, and what it knows already.
     check: Option<(SoundCheck, SoundConfig)>,
     /// A menu covers the preview; live thumbnails would be drawn on top of it.
@@ -334,6 +347,7 @@ impl App {
             save_as: None,
             focus_name: false,
             confirm_delete: false,
+            shortcuts: None,
             check: None,
             overlay: false,
             restore: None,
@@ -407,7 +421,7 @@ impl App {
             Some(n) => format!("Template: {n}"),
             None => "Templates".to_string(),
         };
-        let button = ui.add(pill(&title).menu().limit(ui.available_width() - 420.0));
+        let button = ui.add(pill(&title).menu().limit(ui.available_width() - 548.0));
         let open = theme::menu_with_room(&button, 250.0, |ui, room| {
             if self.settings.templates.is_empty() {
                 ui.label(muted(ui, "No templates saved yet"));
@@ -438,7 +452,7 @@ impl App {
                 self.confirm_delete = true;
             }
         });
-        self.overlay = open || self.save_as.is_some() || self.confirm_delete || self.check.is_some();
+        self.overlay = open || self.save_as.is_some() || self.confirm_delete || self.check.is_some() || self.shortcuts.is_some();
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -502,6 +516,103 @@ impl App {
             if modal.should_close() {
                 self.confirm_delete = false;
             }
+        }
+    }
+
+    /// Click a shortcut, press the new keys, done.
+    fn shortcut_editor(&mut self, ctx: &egui::Context) {
+        let Some(mut edit) = self.shortcuts.take() else { return };
+        let now = &mut self.settings.shortcuts;
+        while let Some((command, pressed)) = edit.reading.as_ref().and_then(|(c, r)| Some((*c, r.next()?))) {
+            let result = match pressed {
+                Pressed::Cancel => Ok(()),
+                Pressed::WindowsKey => Err("The Windows key cannot be part of a shortcut.".to_string()),
+                Pressed::Keys(k) => {
+                    let mut changed = now.clone();
+                    changed.set(command, k).and_then(|_| {
+                        if !platform::shortcut_free(&k) {
+                            return Err(format!("Another program uses {}.", shortcut_text(&k)));
+                        }
+                        self.dirty |= changed != *now;
+                        *now = changed;
+                        Ok(())
+                    })
+                }
+            };
+            // After a mistake it waits for other keys.
+            edit.refused = result.err().map(|e| format!("{e} Press other keys, or Esc to cancel."));
+            if edit.refused.is_none() {
+                edit.reading = None;
+                edit.checked = None;
+            }
+        }
+        if !ctx.input(|i| i.viewport().focused.unwrap_or(true)) && edit.reading.is_some() {
+            (edit.reading, edit.refused) = (None, None);
+        }
+        // Another program can start or end at any time.
+        if edit.reading.is_none() && edit.checked.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+            edit.taken = Command::ALL.into_iter().filter(|&c| now.get(c).is_some_and(|k| !platform::shortcut_free(&k))).collect();
+            edit.checked = Some(Instant::now());
+        }
+
+        let style = Frame::popup(&ctx.style()).inner_margin(Margin::same(24)).corner_radius(CornerRadius::same(theme::CARD as u8));
+        let mut done = false;
+        let modal = egui::Modal::new("shortcuts".into()).frame(style).show(ctx, |ui| {
+            ui.set_width(520.0);
+            heading(ui, "Shortcuts");
+            ui.label(muted(ui, "They work while recording, in every program. Click one, then press the new keys."));
+            ui.add_space(4.0);
+            for c in Command::ALL {
+                let keys = now.get(c);
+                let reading = edit.reading.as_ref().is_some_and(|r| r.0 == c);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(c.label()).font(bold(14.0)));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let remove = ui.add_enabled(now.can_remove(c), pill("Remove").small());
+                        remove.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, now.can_remove(c), format!("Remove: {}", c.label())));
+                        let why = "The control window or “Stop” needs a shortcut, otherwise a hidden control window cannot be reached.";
+                        if remove.on_disabled_hover_text(if keys.is_some() { why } else { "There is none" }).clicked() {
+                            now.remove(c);
+                            (edit.reading, edit.refused) = (None, None);
+                            self.dirty = true;
+                        }
+                        let text = if reading { "Press keys".to_string() } else { keys.map_or("None".into(), |k| shortcut_text(&k)) };
+                        let button = ui.add(pill(&text).small().toggle(reading).width(190.0));
+                        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{}: {text}", c.label())));
+                        if button.clicked() {
+                            edit.reading = (!reading).then(|| (c, KeyReader::new(ctx.clone())));
+                            edit.refused = None;
+                        }
+                    });
+                });
+                if edit.taken.contains(&c) && !reading {
+                    theme::warning(ui, "Another program uses it, so it does not work here.");
+                } else if let Some(typed) = keys.and_then(|k| platform::types_character(&k)) {
+                    ui.label(muted(ui, format!("Types “{typed}” on your keyboard. While recording it does not.")));
+                }
+            }
+            ui.add_space(2.0);
+            match &edit.refused {
+                Some(text) => theme::warning(ui, text),
+                None if edit.reading.is_some() => drop(ui.label(muted(ui, "A key with Ctrl or Alt, or F1 to F24. Esc cancels."))),
+                // Keeps its place, so that nothing jumps.
+                None => drop(ui.label(muted(ui, " "))),
+            }
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let reset = ui.add_enabled(*now != Shortcuts::default(), pill("Reset"));
+                if reset.on_hover_text("Back to Ctrl+Shift+F6 to F9").clicked() {
+                    *now = Shortcuts::default();
+                    (edit.reading, edit.refused, edit.checked) = (None, None, None);
+                    self.dirty = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| done = ui.add(pill("Done")).clicked());
+            });
+        });
+        // While keys are read, Escape belongs to them.
+        if !done && (!modal.should_close() || edit.reading.is_some()) {
+            self.shortcuts = Some(edit);
         }
     }
 
@@ -932,6 +1043,7 @@ impl App {
             separate_tracks: s.tracks() == Tracks::MicAndApps,
             every_app: s.tracks() == Tracks::EveryApp,
             graphics: s.graphics.clone(),
+            shortcuts: Command::ALL.into_iter().filter_map(|c| s.shortcuts.get(c).map(|k| (c, k, shortcut_text(&k)))).collect(),
             webcam: s.webcam.clone(),
             label_dark: scenery.dark,
             label_shadow: matches!(s.wallpaper, Wallpaper::File(_)),
@@ -1214,14 +1326,16 @@ impl App {
             buttons.spacing_mut().item_spacing.x = 14.0;
             let stop = round(Icon::Stop, if self.recording { "Stop" } else { "End test run" }, 52.0).below();
             let stop = if self.recording { stop.red() } else { stop };
-            if buttons.add_enabled(!busy, stop).on_hover_text(STOP_HOTKEY).clicked()
+            let keys = |c: Command| self.settings.shortcuts.get(c).map(|k| shortcut_text(&k));
+            let hint = |r: egui::Response, c: Command| if let Some(k) = keys(c) { r.on_hover_text(k) } else { r };
+            if hint(buttons.add_enabled(!busy, stop), Command::Stop).clicked()
                 && let Some(s) = &mut self.session
             {
                 s.stop();
             }
             if self.recording && let SessionState::Running { paused, .. } = state {
                 let (icon, text) = if *paused { (Icon::Play, "Resume") } else { (Icon::Pause, "Pause") };
-                if buttons.add(round(icon, text, 52.0).below()).on_hover_text(PAUSE_HOTKEY).clicked()
+                if hint(buttons.add(round(icon, text, 52.0).below()), Command::Pause).clicked()
                     && let Some(s) = &mut self.session
                 {
                     s.toggle_pause();
@@ -1275,7 +1389,12 @@ impl App {
             ui.spacing_mut().item_spacing.y = 2.0;
             let run = if self.recording { "recording" } else { "test run" };
             caption(ui, &format!("This window is not in the video. Changes apply to this {run} only."));
-            caption(ui, &format!("Hide or show it: {WINDOW_HOTKEY}"));
+            let keys = |c: Command| self.settings.shortcuts.get(c).map(|k| shortcut_text(&k));
+            if let Some(k) = keys(Command::Window) {
+                caption(ui, &format!("Hide or show it: {k}"));
+            } else if let Some(k) = keys(Command::Stop) {
+                caption(ui, &format!("Stop: {k}"));
+            }
         });
         egui::CentralPanel::default().frame(Frame::new().fill(ground)).show(ctx, |ui| {
             let card = ui.max_rect().shrink2(vec2(14.0, 16.0));
@@ -1466,6 +1585,10 @@ impl App {
         theme::title(&mut left, "Set up recording");
         left.add_space(12.0);
         self.template_menu(&mut left);
+        left.add_space(10.0);
+        if left.add(pill("Shortcuts")).on_hover_text("Keys for pause, stop and more while recording").clicked() {
+            self.shortcuts = Some(ShortcutEditor::default());
+        }
         let ui = &mut ui.new_child(UiBuilder::new().max_rect(rect).id_salt("start").layout(Layout::right_to_left(Align::Center)));
         ui.spacing_mut().item_spacing.x = 18.0;
         let mut dark = ui.visuals().dark_mode;
@@ -2540,6 +2663,11 @@ fn control_height(m: &MonitorInfo) -> f32 {
     CONTROL.y.min(m.h as f32 / m.scale - 120.0)
 }
 
+/// With the name the key has on this keyboard.
+fn shortcut_text(s: &Shortcut) -> String {
+    s.text(&platform::key_name(s.key))
+}
+
 /// The handle of the webcam for a corner.
 fn handle_of(r: Rect, outline: Outline, left: bool, top: bool) -> egui::Pos2 {
     let (x, y) = outline.handle(r.width(), r.height(), (left, top));
@@ -2635,6 +2763,7 @@ impl eframe::App for App {
             return;
         }
         self.dialogs(ctx);
+        self.shortcut_editor(ctx);
         self.sound_check(ctx);
 
         if self.dirty {

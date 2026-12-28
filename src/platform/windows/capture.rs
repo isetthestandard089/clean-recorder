@@ -1760,6 +1760,7 @@ mod tests {
             }],
             fps: 60,
             graphics: None,
+            shortcuts: Vec::new(),
             output: Vec::new(),
         }
     }

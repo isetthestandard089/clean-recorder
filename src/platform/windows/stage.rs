@@ -407,6 +407,7 @@ mod tests {
             videos: Vec::new(),
             fps: 60,
             graphics: None,
+            shortcuts: Vec::new(),
             output: Vec::new(),
         }
     }

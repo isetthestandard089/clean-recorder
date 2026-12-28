@@ -7,14 +7,178 @@ use std::path::PathBuf;
 /// Name of the app. Change it only here.
 pub const APP_NAME: &str = "Clean Recorder";
 
-/// Shortcut that ends a recording or test run (registered in `platform::windows::session`).
-pub const STOP_HOTKEY: &str = "Ctrl+Shift+F9";
-/// Shortcut that pauses and resumes a recording.
-pub const PAUSE_HOTKEY: &str = "Ctrl+Shift+F8";
-/// Shortcut that hides and shows the webcam while recording.
-pub const WEBCAM_HOTKEY: &str = "Ctrl+Shift+F7";
-/// Shortcut that hides and shows the control window while recording.
-pub const WINDOW_HOTKEY: &str = "Ctrl+Shift+F6";
+/// What a shortcut does while recording.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Command {
+    /// Hides and shows the control window.
+    Window,
+    /// Hides and shows the webcam.
+    Webcam,
+    /// Pauses and resumes the recording.
+    Pause,
+    /// Ends the recording or test run.
+    Stop,
+}
+
+impl Command {
+    pub const ALL: [Command; 4] = [Command::Window, Command::Webcam, Command::Pause, Command::Stop];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Command::Window => "Hide or show control window",
+            Command::Webcam => "Hide or show webcam",
+            Command::Pause => "Pause and resume",
+            Command::Stop => "Stop",
+        }
+    }
+}
+
+/// A key with Ctrl, Alt and Shift.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Shortcut {
+    /// Virtual key code of Windows.
+    pub key: u16,
+    #[serde(default)]
+    pub ctrl: bool,
+    #[serde(default)]
+    pub alt: bool,
+    #[serde(default)]
+    pub shift: bool,
+}
+
+/// What was pressed while a new shortcut is chosen.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Pressed {
+    Keys(Shortcut),
+    WindowsKey,
+    Cancel,
+}
+
+impl Shortcut {
+    /// Ctrl, Alt, Shift, the Windows key and keys that switch something, such as Caps Lock.
+    pub fn is_modifier(key: u16) -> bool {
+        matches!(key, 0x10..=0x12 | 0x14 | 0x5B | 0x5C | 0x90 | 0x91 | 0xA0..=0xA5)
+    }
+
+    /// Why it cannot be used, if so.
+    pub fn refused(&self) -> Option<&'static str> {
+        let Self { key, ctrl, alt, shift } = *self;
+        let function_key = (0x70..=0x87).contains(&key);
+        if Self::is_modifier(key) || matches!(key, 0..=6 | 0xE5 | 0xE7 | 0xFF..) {
+            return Some("This key cannot be used.");
+        }
+        let windows = match key {
+            // Escape: Start menu, Task Manager, next window. It also cancels here.
+            0x1B => true,
+            // Tab, Print Screen
+            0x09 | 0x2C => alt,
+            // Delete
+            0x2E => ctrl && alt,
+            // Space, F4
+            0x20 | 0x73 => alt && !ctrl,
+            _ => false,
+        };
+        if windows {
+            Some("Windows needs this one itself.")
+        } else if ctrl || alt || function_key && !shift {
+            None
+        } else {
+            Some("Use a key together with Ctrl or Alt, or one of F1 to F24 alone.")
+        }
+    }
+
+    /// `key`: name of the key on the keyboard.
+    pub fn text(&self, key: &str) -> String {
+        let held = [(self.ctrl, "Ctrl+"), (self.alt, "Alt+"), (self.shift, "Shift+")];
+        held.into_iter().filter(|h| h.0).map(|h| h.1).chain([key]).collect()
+    }
+}
+
+/// The shortcuts for a recording; `None` if one was removed. They belong to the PC, so they are not in templates.
+#[derive(Clone, PartialEq, Debug, Serialize)]
+pub struct Shortcuts {
+    window: Option<Shortcut>,
+    webcam: Option<Shortcut>,
+    pause: Option<Shortcut>,
+    stop: Option<Shortcut>,
+}
+
+impl Default for Shortcuts {
+    /// Ctrl+Shift+F6 to F9.
+    fn default() -> Self {
+        let key = |key| Some(Shortcut { key, ctrl: true, alt: false, shift: true });
+        Self { window: key(0x75), webcam: key(0x76), pause: key(0x77), stop: key(0x78) }
+    }
+}
+
+impl Shortcuts {
+    pub fn get(&self, c: Command) -> Option<Shortcut> {
+        match c {
+            Command::Window => self.window,
+            Command::Webcam => self.webcam,
+            Command::Pause => self.pause,
+            Command::Stop => self.stop,
+        }
+    }
+
+    fn slot(&mut self, c: Command) -> &mut Option<Shortcut> {
+        match c {
+            Command::Window => &mut self.window,
+            Command::Webcam => &mut self.webcam,
+            Command::Pause => &mut self.pause,
+            Command::Stop => &mut self.stop,
+        }
+    }
+
+    /// Changes nothing if it is not allowed, and says why.
+    pub fn set(&mut self, c: Command, s: Shortcut) -> Result<(), String> {
+        if let Some(why) = s.refused() {
+            return Err(why.into());
+        }
+        if let Some(other) = Command::ALL.into_iter().find(|&o| o != c && self.get(o) == Some(s)) {
+            return Err(format!("Already used for “{}”.", other.label()));
+        }
+        *self.slot(c) = Some(s);
+        Ok(())
+    }
+
+    /// One of these two has to stay: a hidden control window could not be reached otherwise.
+    pub fn can_remove(&self, c: Command) -> bool {
+        self.get(c).is_some()
+            && match c {
+                Command::Window => self.stop.is_some(),
+                Command::Stop => self.window.is_some(),
+                Command::Webcam | Command::Pause => true,
+            }
+    }
+
+    pub fn remove(&mut self, c: Command) {
+        if self.can_remove(c) {
+            *self.slot(c) = None;
+        }
+    }
+
+    /// A damaged file must not cost the other settings, so nothing in here is an error. A shortcut that is
+    /// missing or not allowed is the usual one; if they do not fit together, all of them are.
+    fn from_file<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let file = serde_json::Value::deserialize(d)?;
+        let usual = Self::default();
+        let read = |name: &str, c: Command| match file.get(name) {
+            Some(serde_json::Value::Null) => None,
+            Some(v) => serde_json::from_value::<Shortcut>(v.clone()).ok().filter(|s| s.refused().is_none()).or(usual.get(c)),
+            None => usual.get(c),
+        };
+        let s = Self {
+            window: read("window", Command::Window),
+            webcam: read("webcam", Command::Webcam),
+            pause: read("pause", Command::Pause),
+            stop: read("stop", Command::Stop),
+        };
+        let list: Vec<Shortcut> = Command::ALL.into_iter().filter_map(|c| s.get(c)).collect();
+        let twice = list.iter().enumerate().any(|(i, a)| list[..i].contains(a));
+        Ok(if twice || s.window.is_none() && s.stop.is_none() { usual } else { s })
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum WindowMode {
@@ -1431,6 +1595,8 @@ pub struct Settings {
     /// Name of the graphics card that records; `None` leaves the choice to Windows. Belongs to the PC, so it
     /// is not in templates.
     pub graphics: Option<String>,
+    #[serde(deserialize_with = "Shortcuts::from_file")]
+    pub shortcuts: Shortcuts,
     /// As in `Template`.
     pub sections: BTreeMap<String, f32>,
     pub choices: BTreeMap<String, Choice>,
@@ -1473,6 +1639,7 @@ impl Default for Settings {
             arrangements: BTreeMap::new(),
             files: Files::default(),
             graphics: None,
+            shortcuts: Shortcuts::default(),
             sections: BTreeMap::new(),
             choices: BTreeMap::new(),
             templates: BTreeMap::new(),
@@ -1926,6 +2093,8 @@ pub struct SessionConfig {
     pub fps: u32,
     /// As in `Settings`.
     pub graphics: Option<String>,
+    /// With the text to show for each. Cannot change while recording.
+    pub shortcuts: Vec<(Command, Shortcut, String)>,
     /// One file for each video; empty for a test run without recording.
     pub output: Vec<PathBuf>,
 }
@@ -2295,6 +2464,7 @@ mod tests {
             videos: Settings::default().videos(&all),
             fps: 60,
             graphics: None,
+            shortcuts: Vec::new(),
             output: Vec::new(),
         };
         // The order and displays that were not chosen do not matter.
@@ -2310,6 +2480,115 @@ mod tests {
 
         assert!(cfg.follow(&all));
         assert_eq!(cfg.connected().count(), 3);
+    }
+
+    const fn key(key: u16, ctrl: bool, alt: bool, shift: bool) -> Shortcut {
+        Shortcut { key, ctrl, alt, shift }
+    }
+
+    #[test]
+    fn shortcuts_that_are_allowed() {
+        let (f1, f4, f24, a, tab, esc, space, delete, print) = (0x70, 0x73, 0x87, 0x41, 0x09, 0x1B, 0x20, 0x2E, 0x2C);
+        for s in [
+            key(f1, false, false, false),
+            key(f24, false, false, false),
+            key(f4, false, false, false),
+            key(f4, true, false, false),
+            key(a, true, false, false),
+            key(a, false, true, false),
+            key(a, true, true, true),
+            key(space, true, false, false),
+            key(delete, true, false, true),
+            key(tab, true, false, false),
+        ] {
+            assert_eq!(s.refused(), None, "{s:?}");
+        }
+        for s in [
+            key(a, false, false, false),
+            key(a, false, false, true),
+            key(f1, false, false, true),
+            key(f4, false, true, false),
+            key(f4, false, true, true),
+            key(delete, true, true, false),
+            key(delete, true, true, true),
+            key(tab, false, true, false),
+            key(tab, false, true, true),
+            key(tab, true, true, false),
+            key(esc, true, false, false),
+            key(esc, true, false, true),
+            key(esc, false, true, false),
+            key(space, false, true, false),
+            key(print, false, true, false),
+            // Only Ctrl, the Windows key, a mouse button.
+            key(0xA2, true, false, false),
+            key(0x5B, true, false, false),
+            key(1, true, false, false),
+        ] {
+            assert!(s.refused().is_some(), "{s:?}");
+        }
+        assert_eq!(key(a, true, true, true).text("A"), "Ctrl+Alt+Shift+A");
+        assert_eq!(key(f1, false, false, false).text("F1"), "F1");
+    }
+
+    #[test]
+    fn shortcuts_are_never_double_and_one_way_back_stays() {
+        let mut s = Shortcuts::default();
+        let usual = |n| key(n, true, false, true);
+        assert_eq!(Command::ALL.map(|c| s.get(c)), [0x75, 0x76, 0x77, 0x78].map(|n| Some(usual(n))));
+        assert!(s.set(Command::Pause, usual(0x78)).unwrap_err().contains("Stop"));
+        assert_eq!(s, Shortcuts::default());
+        // The same one again is fine.
+        s.set(Command::Stop, usual(0x78)).unwrap();
+        s.set(Command::Stop, key(0x41, true, true, false)).unwrap();
+        s.set(Command::Pause, usual(0x78)).unwrap();
+        assert!(s.set(Command::Pause, key(0x41, false, false, false)).is_err());
+
+        s.remove(Command::Stop);
+        assert!(s.get(Command::Stop).is_none() && !s.can_remove(Command::Stop));
+        s.remove(Command::Window);
+        assert!(s.get(Command::Window).is_some() && !s.can_remove(Command::Window));
+        s.remove(Command::Pause);
+        s.remove(Command::Webcam);
+        s.set(Command::Stop, usual(0x78)).unwrap();
+        assert!(s.can_remove(Command::Window) && s.can_remove(Command::Stop));
+    }
+
+    #[test]
+    fn shortcuts_are_saved_and_damage_costs_nothing_else() {
+        let mut s = Settings { fps: 30, ..Default::default() };
+        s.shortcuts.set(Command::Stop, key(0x41, true, true, false)).unwrap();
+        s.shortcuts.remove(Command::Webcam);
+        let again: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(again.shortcuts, s.shortcuts);
+        // Not part of a template.
+        assert!(!serde_json::to_string(&s.to_template()).unwrap().contains("shortcut"));
+        assert!(s.matches(&Settings { fps: 30, ..Default::default() }.to_template()));
+
+        let load = |shortcuts: &str| {
+            let s: Settings = serde_json::from_str(&format!(r#"{{"fps":30,"shortcuts":{shortcuts}}}"#)).unwrap();
+            assert_eq!(s.fps, 30);
+            s.shortcuts
+        };
+        assert_eq!(serde_json::from_str::<Settings>(r#"{"fps":30}"#).unwrap().shortcuts, Shortcuts::default());
+        let same = r#"{"key":65,"ctrl":true}"#;
+        for damaged in [
+            "null",
+            "7",
+            "\"x\"",
+            "[]",
+            "{}",
+            r#"{"stop":{"key":"F9"}}"#,
+            r#"{"stop":{"key":99999,"ctrl":true}}"#,
+            r#"{"stop":{"key":65}}"#,
+            r#"{"window":null,"stop":null}"#,
+            &format!(r#"{{"stop":{same},"pause":{same}}}"#),
+        ] {
+            assert_eq!(load(damaged), Shortcuts::default(), "{damaged}");
+        }
+        // Only the damaged one is replaced.
+        let one = load(&format!(r#"{{"stop":{same},"pause":{{"key":1}},"webcam":null}}"#));
+        assert_eq!((one.get(Command::Stop), one.get(Command::Webcam)), (Some(key(65, true, false, false)), None));
+        assert_eq!(one.get(Command::Pause), Shortcuts::default().get(Command::Pause));
     }
 
     #[test]
@@ -2877,6 +3156,7 @@ mod tests {
             videos: s.videos(displays),
             fps: 60,
             graphics: None,
+            shortcuts: Vec::new(),
             output: Vec::new(),
         }
     }

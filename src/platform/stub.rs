@@ -16,6 +16,30 @@ pub fn exclude_from_capture(_on: bool) {}
 pub fn animations() -> bool {
     true
 }
+/// Only F5 is taken, to see how that looks.
+pub fn shortcut_free(s: &Shortcut) -> bool {
+    s.key != 0x74
+}
+pub fn key_name(key: u16) -> String {
+    match key {
+        0x70..=0x87 => format!("F{}", key - 0x6F),
+        _ => char::from_u32(key as u32).filter(|c| c.is_ascii_alphanumeric()).map_or(format!("Key {key}"), String::from),
+    }
+}
+/// As on a German keyboard.
+pub fn types_character(s: &Shortcut) -> Option<String> {
+    (s.ctrl && s.alt && s.key == 0x51).then(|| "@".into())
+}
+/// Never reads a key.
+pub struct KeyReader;
+impl KeyReader {
+    pub fn new(_ctx: eframe::egui::Context) -> Self {
+        Self
+    }
+    pub fn next(&self) -> Option<Pressed> {
+        None
+    }
+}
 pub fn show_file(_p: &std::path::Path) {}
 
 pub fn audio_devices() -> Vec<Device> {

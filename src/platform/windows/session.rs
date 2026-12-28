@@ -4,6 +4,7 @@ use super::filter::{self, Filter, Verdict};
 use super::notifications::Quiet;
 use super::opened::Opened;
 use super::overlay::Overlay;
+use super::shortcuts::modifiers;
 use super::stage::{self, Action, Stage};
 use super::webcam::LiveWebcam;
 use super::{apps, capture, display, main_window};
@@ -432,35 +433,32 @@ impl Drop for Desktop {
 }
 
 struct HotKeys {
-    /// Another program already uses one of the shortcuts.
-    taken: Option<&'static str>,
+    ids: Vec<i32>,
+    /// Another program already uses these.
+    taken: Vec<String>,
 }
 impl HotKeys {
-    const STOP: i32 = 1;
-    const PAUSE: i32 = 2;
-    const WEBCAM: i32 = 3;
-    const WINDOW: i32 = 4;
-    const ALL: [(i32, VIRTUAL_KEY, &str); 4] = [
-        (Self::WINDOW, VK_F6, WINDOW_HOTKEY),
-        (Self::WEBCAM, VK_F7, WEBCAM_HOTKEY),
-        (Self::PAUSE, VK_F8, PAUSE_HOTKEY),
-        (Self::STOP, VK_F9, STOP_HOTKEY),
-    ];
-    fn new() -> Self {
-        let mut taken = None;
-        for (id, key, name) in Self::ALL {
-            if unsafe { RegisterHotKey(None, id, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, key.0 as u32) }.is_err() {
-                taken = Some(name);
+    fn new(list: &[(Command, Shortcut, String)]) -> Self {
+        let mut s = Self { ids: Vec::new(), taken: Vec::new() };
+        for (command, keys, name) in list {
+            let id = *command as i32 + 1;
+            match unsafe { RegisterHotKey(None, id, modifiers(keys), keys.key as u32) } {
+                Ok(_) => s.ids.push(id),
+                Err(_) => s.taken.push(name.clone()),
             }
         }
-        Self { taken }
+        s
+    }
+
+    fn command(id: usize) -> Option<Command> {
+        Command::ALL.into_iter().find(|c| *c as usize + 1 == id)
     }
 }
 impl Drop for HotKeys {
     fn drop(&mut self) {
-        for (id, ..) in Self::ALL {
+        for id in &self.ids {
             unsafe {
-                let _ = UnregisterHotKey(None, id);
+                let _ = UnregisterHotKey(None, *id);
             }
         }
     }
@@ -570,7 +568,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
     desk.set_quiet(cfg.hide_notifications);
     filter.set_hide_banners(cfg.hide_notifications);
     let mut stage = Stage::create(&cfg, &bar_heights)?;
-    let hotkeys = HotKeys::new();
+    let hotkeys = HotKeys::new(&cfg.shortcuts);
     // Starting a webcam takes a moment, so use the countdown for it.
     shared.webcam.sync();
     let mut overlay = Overlay::open(cfg.webcam_spots(), shared.webcam.clone());
@@ -593,7 +591,8 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
         bring_to(w, &screens);
     }
     // Shown after the countdown, hence the later time.
-    let mut note: Note = hotkeys.taken.map(|k| (format!("Another program uses {k}"), Instant::now() + Duration::from_secs(3)));
+    let mut note: Note = (!hotkeys.taken.is_empty())
+        .then(|| (format!("Another program uses {}", hotkeys.taken.join(" and ")), Instant::now() + Duration::from_secs(3)));
     for i in 0..cfg.apps.len() {
         if cfg.apps[i].choice.window == WindowMode::Open && !present.contains(&i) {
             launch(&cfg, i, &filter, &mut opened, &mut note);
@@ -611,16 +610,16 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
             MsgWaitForMultipleObjects(None, false, 30, QS_ALLINPUT);
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_HOTKEY {
-                    match msg.wParam.0 as i32 {
-                        HotKeys::PAUSE if !cfg.output.is_empty() && begin.elapsed() >= countdown => {
+                    match HotKeys::command(msg.wParam.0) {
+                        Some(Command::Pause) if !cfg.output.is_empty() && begin.elapsed() >= countdown => {
                             shared.pause.fetch_xor(true, Ordering::Relaxed);
                         }
-                        HotKeys::WEBCAM if shared.webcam.get().device.is_none() => {
+                        Some(Command::Webcam) if shared.webcam.get().device.is_none() => {
                             note = Some(("Choose a webcam first".into(), Instant::now()));
                         }
-                        HotKeys::WEBCAM => shared.webcam.change(|w| w.on = !w.on),
-                        HotKeys::WINDOW => toggle_main_window(),
-                        HotKeys::STOP => shared.stop.store(true, Ordering::Relaxed),
+                        Some(Command::Webcam) => shared.webcam.change(|w| w.on = !w.on),
+                        Some(Command::Window) => toggle_main_window(),
+                        Some(Command::Stop) => shared.stop.store(true, Ordering::Relaxed),
                         _ => {}
                     }
                 }
@@ -876,6 +875,7 @@ mod tests {
             videos: Settings::default().videos(&display::monitors()),
             fps: 60,
             graphics: None,
+            shortcuts: Vec::new(),
             output: Vec::new(),
         };
         let state = || {
