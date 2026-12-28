@@ -836,6 +836,7 @@ mod tests {
             webcam: Webcam::default(),
             videos: Settings::default().videos(&display::monitors()),
             fps: 60,
+            graphics: None,
             output: Vec::new(),
         };
         let state = || {

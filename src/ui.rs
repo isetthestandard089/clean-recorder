@@ -53,20 +53,23 @@ struct Scenery {
     backgrounds: Vec<Option<Arc<image::RgbaImage>>>,
 }
 
+/// Videos to write at the same time, and the graphics card for it.
+type Load = (Vec<VideoSpec>, Option<String>);
+
 struct Message {
     text: String,
     error: bool,
     file: Option<PathBuf>,
-    /// The graphics card cannot write a video for each display: offers one video.
-    one_video: bool,
+    /// The graphics card cannot write these: offers one video, until something is changed.
+    refused: Option<Load>,
 }
 
 impl Message {
     fn info(t: impl Into<String>) -> Self {
-        Self { text: t.into(), error: false, file: None, one_video: false }
+        Self { text: t.into(), error: false, file: None, refused: None }
     }
     fn error(t: impl Into<String>) -> Self {
-        Self { text: t.into(), error: true, file: None, one_video: false }
+        Self { text: t.into(), error: true, file: None, refused: None }
     }
 }
 
@@ -136,10 +139,12 @@ pub struct App {
     undo: Vec<(CanvasShape, Option<SavedArrangement>)>,
     /// Id of the display whose file is in the preview, with a video for each display.
     shown: Option<String>,
+    /// Names of the graphics cards.
+    cards: Vec<String>,
     /// Before the first recording with several files: running test whether the graphics card can write them.
-    trial: Option<(Vec<VideoSpec>, Receiver<bool>)>,
+    trial: Option<(Load, Receiver<Trial>)>,
     /// It can write these.
-    writable: Vec<VideoSpec>,
+    writable: Option<Load>,
     /// Display last changed with the keyboard. Several quick steps are undone together.
     nudged: Option<(String, Instant)>,
     session: Option<Session>,
@@ -300,7 +305,8 @@ impl App {
             nudged: None,
             shown: None,
             trial: None,
-            writable: Vec::new(),
+            writable: None,
+            cards: platform::graphics_cards(),
             session: None,
             recording: false,
             devices: platform::audio_devices(),
@@ -679,6 +685,41 @@ impl App {
         });
     }
 
+    /// Which graphics card records. Only there if there is a choice.
+    fn graphics_picker(&mut self, ui: &mut Ui, width: f32) {
+        if self.cards.len() < 2 {
+            return;
+        }
+        ui.vertical(|ui| {
+            caption(ui, "Graphics card");
+            let now = self.settings.graphics.clone().filter(|g| self.cards.contains(g));
+            let automatic = format!("Automatic: {}", self.cards[0]);
+            let mut chosen = now.clone();
+            // The maker is enough on the button, unless both cards have the same.
+            let maker = |name: &str| name.split(' ').next().unwrap_or_default().to_string();
+            let short = |name: &String| if self.cards.iter().filter(|c| maker(c) == maker(name)).count() > 1 { name.clone() } else { maker(name) };
+            let text = now.as_ref().map_or("Automatic".to_string(), short);
+            // In a row of its own, so that it is as high as the webcam next to it.
+            ui.horizontal(|ui| {
+                theme::select(ui, "Graphics card", width, 290.0, &text, |ui| {
+                    if theme::option(ui, now.is_none(), &automatic).clicked() {
+                        chosen = None;
+                    }
+                    for card in &self.cards {
+                        if theme::option(ui, now.as_ref() == Some(card), card).clicked() {
+                            chosen = Some(card.clone());
+                        }
+                    }
+                })
+                .on_hover_text(format!("Records and writes the video. Now: {}", now.as_ref().unwrap_or(&self.cards[0])));
+            });
+            if chosen != now {
+                self.settings.graphics = chosen;
+                self.dirty = true;
+            }
+        });
+    }
+
     /// Opens, switches or closes the webcam for the preview and fetches new pictures.
     fn update_camera(&mut self, ctx: &egui::Context) {
         let wanted = self.settings.webcam.device.as_ref().filter(|_| self.settings.webcam.on);
@@ -776,9 +817,6 @@ impl App {
     }
 
     fn displays_changed(&mut self) {
-        if self.msg.one_video {
-            self.msg = Message::info("");
-        }
         self.preview = None;
         self.live_at = None;
         self.dirty = true;
@@ -823,6 +861,7 @@ impl App {
             videos,
             sound: SoundConfig::new(s, &self.apps),
             separate_tracks: s.separate_tracks,
+            graphics: s.graphics.clone(),
             webcam: s.webcam.clone(),
             label_dark: scenery.dark,
             label_shadow: matches!(s.wallpaper, Wallpaper::File(_)),
@@ -840,49 +879,53 @@ impl App {
         })
     }
 
-    fn specs(&self) -> Vec<VideoSpec> {
-        self.settings.videos(&self.chosen()).iter().map(|v| v.spec).collect()
+    fn load(&self) -> Load {
+        (self.settings.videos(&self.chosen()).iter().map(|v| v.spec).collect(), self.settings.graphics.clone())
     }
 
     /// Whether the graphics card can write all files at the same time. If this is not known yet, it is tried
     /// out in the background and `follow_trial` starts the recording.
     fn can_write(&mut self, ctx: &egui::Context) -> bool {
-        let specs = self.specs();
-        if specs.len() < 2 || self.writable == specs {
+        let load = self.load();
+        let count = load.0.len();
+        if count < 2 || self.writable.as_ref() == Some(&load) {
             return true;
         }
         if self.trial.is_none() {
-            self.msg = Message::info(format!("Checking whether your graphics card can write {} videos at once…", specs.len()));
+            self.msg = Message::info(format!("Checking whether your graphics card can write {} videos at once…", count));
             let (tx, rx) = std::sync::mpsc::channel();
-            let (list, ctx) = (specs.clone(), ctx.clone());
+            let ((specs, card), ctx) = (load.clone(), ctx.clone());
             std::thread::spawn(move || {
-                let _ = tx.send(platform::can_write(&list));
+                let _ = tx.send(platform::try_writing(&specs, card.as_deref()));
                 ctx.request_repaint();
             });
-            self.trial = Some((specs, rx));
+            self.trial = Some((load, rx));
         }
         false
     }
 
     fn follow_trial(&mut self, ctx: &egui::Context) {
-        let Some((specs, rx)) = &self.trial else { return };
-        let works = match rx.try_recv() {
+        let Some((load, rx)) = &self.trial else { return };
+        let result = match rx.try_recv() {
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            answer => answer.unwrap_or(false),
+            answer => answer.unwrap_or(Trial::TooMany),
         };
-        let specs = specs.clone();
+        let load = load.clone();
         self.trial = None;
         self.msg = Message::info("");
         // Something was changed or opened meanwhile, so nobody waits for the start any more.
-        let waiting = specs == self.specs() && !self.overlay;
-        if works {
-            self.writable = specs;
+        let waiting = load == self.load() && !self.overlay;
+        if result == Trial::Works {
+            self.writable = Some(load);
             if waiting {
                 self.start(ctx, true);
             }
         } else if waiting {
-            let text = format!("Your graphics card cannot write {} videos at once. Use fewer displays or", specs.len());
-            self.msg = Message { one_video: true, ..Message::error(text) };
+            let text = match result {
+                Trial::TooMany => format!("Your graphics card cannot write {} videos at once. Choose fewer displays.", load.0.len()),
+                _ => format!("Your graphics card is too slow for {} videos of this size. Try a lower resolution or 30 fps.", load.0.len()),
+            };
+            self.msg = Message { refused: Some(load), ..Message::error(text) };
         }
     }
 
@@ -1618,6 +1661,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 24.0;
                 self.quality_picker(ui);
                 self.webcam_picker(ui, 160.0);
+                self.graphics_picker(ui, 126.0);
             });
         }
         ui.add_space(4.0);
@@ -1627,6 +1671,7 @@ impl App {
             self.pc_sound_picker(ui, 180.0);
             if wide {
                 self.webcam_picker(ui, 150.0);
+                self.graphics_picker(ui, 126.0);
             }
         });
         ui.add_space(4.0);
@@ -1652,6 +1697,9 @@ impl App {
             return;
         }
         let avail = ui.available_size() - vec2(0.0, 84.0);
+        if self.msg.refused.as_ref().is_some_and(|l| *l != self.load()) {
+            self.msg = Message::info("");
+        }
         let videos = self.settings.videos(&displays);
         // With a file for each display, one of them is shown.
         let at = displays.iter().position(|m| Some(&m.id) == self.shown.as_ref()).unwrap_or(0).min(videos.len() - 1);
@@ -1705,7 +1753,7 @@ impl App {
             {
                 platform::show_file(&p);
             }
-            one_video = self.msg.one_video && ui.add(pill("One video").small()).clicked();
+            one_video = self.msg.refused.is_some() && ui.add(pill("One video").small()).clicked();
             let tiny = |(p, m): (&FrameLayout, &MonitorInfo)| p.dst[2] * 3 < m.w as u32;
             if video.displays.len() > 1 && video.layout.places.iter().zip(&displays).any(tiny) {
                 ui.label(muted(ui, "Very small displays: try “One video per display”."));
@@ -1740,7 +1788,7 @@ impl App {
         let details = format!("{what}, {format}{ow} × {oh}, {} fps, MP4 {sound}{tracks}", self.settings.fps);
         let details = muted(ui, details);
         // The offer above needs the room.
-        if !self.msg.one_video {
+        if self.msg.refused.is_none() {
             ui.add(egui::Label::new(details).truncate());
         }
     }
@@ -1750,9 +1798,6 @@ impl App {
         self.picked = None;
         self.live_at = None;
         self.dirty = true;
-        if self.msg.one_video {
-            self.msg = Message::info("");
-        }
     }
 
     /// One video with all displays, or one for each.

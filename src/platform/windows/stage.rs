@@ -404,6 +404,7 @@ mod tests {
             webcam: Webcam::default(),
             videos: Vec::new(),
             fps: 60,
+            graphics: None,
             output: Vec::new(),
         }
     }

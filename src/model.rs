@@ -1219,6 +1219,9 @@ pub struct Settings {
     pub arrangements: BTreeMap<CanvasShape, SavedArrangement>,
     /// Matters only if several displays are chosen.
     pub files: Files,
+    /// Name of the graphics card that records; `None` leaves the choice to Windows. Belongs to the PC, so it
+    /// is not in templates.
+    pub graphics: Option<String>,
     /// As in `Template`.
     pub sections: BTreeMap<String, f32>,
     pub choices: BTreeMap<String, Choice>,
@@ -1258,6 +1261,7 @@ impl Default for Settings {
             section: middle(),
             arrangements: BTreeMap::new(),
             files: Files::default(),
+            graphics: None,
             sections: BTreeMap::new(),
             choices: BTreeMap::new(),
             templates: BTreeMap::new(),
@@ -1592,6 +1596,14 @@ pub struct VideoSpec {
     pub bitrate: u32,
 }
 
+/// Whether the graphics card can write several videos at the same time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Trial {
+    Works,
+    TooSlow,
+    TooMany,
+}
+
 /// One file of a recording: which displays are in it and how.
 #[derive(Clone)]
 pub struct Video {
@@ -1629,6 +1641,8 @@ pub struct SessionConfig {
     /// Never empty. All of them have the same pictures per second, length and sound.
     pub videos: Vec<Video>,
     pub fps: u32,
+    /// As in `Settings`.
+    pub graphics: Option<String>,
     /// One file for each video; empty for a test run without recording.
     pub output: Vec<PathBuf>,
 }
@@ -1900,6 +1914,7 @@ mod tests {
             webcam: Webcam::default(),
             videos: Settings::default().videos(&all),
             fps: 60,
+            graphics: None,
             output: Vec::new(),
         };
         // The order and displays that were not chosen do not matter.

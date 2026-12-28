@@ -16,7 +16,7 @@ mod webcam;
 
 pub use apps::{AppEvent, load_apps};
 pub use audio::audio_devices;
-pub use capture::can_write;
+pub use capture::{graphics_cards, try_writing};
 pub use display::monitors;
 pub use session::Session;
 pub use soundcheck::SoundCheck;

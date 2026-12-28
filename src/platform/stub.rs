@@ -115,10 +115,18 @@ impl Thumbnails {
     pub fn clear(&mut self) {}
 }
 
-/// As with a graphics card for at most three videos, so that the message can be seen.
-pub fn can_write(specs: &[VideoSpec]) -> bool {
+pub fn graphics_cards() -> Vec<String> {
+    vec!["Sample Graphics".into(), "Example GeForce RTX 4000 Laptop GPU".into()]
+}
+
+/// As with a graphics card for at most three videos and not much 4K, so that the messages can be seen.
+pub fn try_writing(specs: &[VideoSpec], _graphics: Option<&str>) -> Trial {
     std::thread::sleep(Duration::from_millis(600));
-    specs.len() <= 3
+    match specs {
+        _ if specs.len() > 3 => Trial::TooMany,
+        _ if specs.iter().filter(|s| s.size.0.min(s.size.1) >= 2160).count() > 1 => Trial::TooSlow,
+        _ => Trial::Works,
+    }
 }
 
 pub struct Session {
