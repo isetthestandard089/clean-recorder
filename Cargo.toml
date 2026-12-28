@@ -10,6 +10,8 @@ publish = false
 [features]
 # Sample displays and apps instead of the real ones, to view the user interface. Records nothing.
 sample = []
+# For tests with the real program: settings folder, webcam picture and more from environment variables.
+check = []
 
 [dependencies]
 eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "accesskit", "x11"] }
@@ -55,6 +57,7 @@ features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
     "Win32_System_Performance",
     "Win32_System_Registry",
     "Win32_System_SystemServices",
@@ -63,6 +66,7 @@ features = [
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

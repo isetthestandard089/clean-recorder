@@ -1,6 +1,7 @@
 //! Course of a recording: prepare the desktop, filter windows, record, restore everything.
 
 use super::filter::{self, Filter, Verdict};
+use super::notifications::Quiet;
 use super::opened::Opened;
 use super::overlay::Overlay;
 use super::stage::{self, Action, Stage};
@@ -216,7 +217,7 @@ impl WorkArea {
     }
 }
 
-/// After a crash: show the taskbar again.
+/// After a crash: show the taskbar and notifications again.
 pub fn recover() {
     if let Ok(text) = std::fs::read_to_string(marker()) {
         // Runs before the user interface has set this.
@@ -231,7 +232,13 @@ pub fn recover() {
         if let Some(state) = lines.next().and_then(|l| l.trim().parse().ok()) {
             appbar_state(Some(state));
         }
-        lines.filter_map(WorkArea::from_text).for_each(|w| w.apply());
+        for line in lines {
+            if let Some(w) = WorkArea::from_text(line) {
+                w.apply();
+            } else if let Some(q) = Quiet::from_text(line) {
+                q.restore();
+            }
+        }
         let _ = std::fs::remove_file(marker());
     }
 }
@@ -252,6 +259,8 @@ struct Desktop {
     touched: HashSet<isize>,
     /// All app windows before the recording, front to back.
     order: Vec<HWND>,
+    /// "Do not disturb" as it was before, if it is changed.
+    quiet: Option<Quiet>,
 }
 
 fn show_bar(h: HWND) {
@@ -263,7 +272,7 @@ fn show_bar(h: HWND) {
 impl Desktop {
     fn new(cfg: &SessionConfig, bar_heights: &[i32]) -> Self {
         let order = filter::app_windows();
-        let mut s = Self { bars: Vec::new(), areas: Vec::new(), minimized: Vec::new(), hidden: Vec::new(), touched: HashSet::new(), order };
+        let mut s = Self { bars: Vec::new(), areas: Vec::new(), minimized: Vec::new(), hidden: Vec::new(), touched: HashSet::new(), order, quiet: None };
         s.follow(cfg, bar_heights);
         s
     }
@@ -283,10 +292,7 @@ impl Desktop {
             let old = known.unwrap_or(now);
             self.areas.push((old, old.clean(*own_bar)));
         }
-        // Before anything changes, so that it can be repaired after a crash.
-        let text: Vec<String> = [appbar_state(None).to_string()].into_iter().chain(self.areas.iter().map(|(old, _)| old.to_text())).collect();
-        let _ = std::fs::create_dir_all(Settings::dir());
-        let _ = std::fs::write(marker(), text.join("\n"));
+        self.write_marker();
 
         let chosen = |h: HWND| monitors.iter().any(|m| m.0 == unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) });
         let (stay, back): (Vec<HWND>, Vec<HWND>) = self.bars.iter().partition(|h| chosen(**h));
@@ -298,6 +304,32 @@ impl Desktop {
             }
         }
         self.keep();
+    }
+
+    /// Before anything changes, so that it can be repaired after a crash. Older versions skip lines they do not know.
+    fn write_marker(&self) {
+        let areas = self.areas.iter().map(|(old, _)| old.to_text());
+        let text: Vec<String> = [appbar_state(None).to_string()].into_iter().chain(areas).chain(self.quiet.as_ref().map(Quiet::to_text)).collect();
+        let _ = std::fs::create_dir_all(Settings::dir());
+        let _ = std::fs::write(marker(), text.join("\n"));
+    }
+
+    /// Turns on "Do not disturb", or puts it back.
+    fn set_quiet(&mut self, on: bool) {
+        if !on {
+            if let Some(q) = self.quiet.take() {
+                q.restore();
+                self.write_marker();
+            }
+        } else if self.quiet.is_none() {
+            self.quiet = Quiet::needed();
+            if let Some(q) = self.quiet.clone() {
+                self.write_marker();
+                // If this is not allowed, the picture stops while a notification is shown. The old state is
+                // kept anyway, in case Windows was only slow.
+                q.turn_on();
+            }
+        }
     }
 
     /// Windows shows its taskbar again now and then, and takes the room for it when other windows are opened
@@ -388,6 +420,9 @@ impl Drop for Desktop {
             }
         }
         self.restore_order();
+        if let Some(q) = self.quiet.take() {
+            q.restore();
+        }
         let _ = std::fs::remove_file(marker());
     }
 }
@@ -528,6 +563,8 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
 
     let mut opened = Opened::new();
     let mut desk = Desktop::new(&cfg, &bar_heights);
+    desk.set_quiet(cfg.hide_notifications);
+    filter.set_hide_banners(cfg.hide_notifications);
     let mut stage = Stage::create(&cfg, &bar_heights)?;
     let hotkeys = HotKeys::new();
     // Starting a webcam takes a moment, so use the countdown for it.
@@ -624,6 +661,10 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
             cfg.sound.volumes = old.sound.volumes.clone();
             // First the filter: a window that was just removed must not get into the next frame.
             filter.set_modes(&cfg.apps);
+            filter.set_hide_banners(cfg.hide_notifications);
+            if cfg.hide_notifications != old.hide_notifications {
+                desk.set_quiet(cfg.hide_notifications);
+            }
             if let Some(r) = &recorder {
                 *r.control.update.lock().unwrap() = Some(cfg.clone());
             }
@@ -823,6 +864,7 @@ mod tests {
             apps: Vec::new(),
             taskbar: false,
             cursor: false,
+            hide_notifications: false,
             sound: SoundConfig::new(&Settings::default(), &[], &[]),
             separate_tracks: false,
             every_app: false,
@@ -835,7 +877,7 @@ mod tests {
         let state = || {
             let areas: Vec<_> = display::monitors().iter().map(|m| WorkArea::of(handle(m)).unwrap()).collect();
             let shown: Vec<_> = taskbars().into_iter().map(|h| (h.0 as isize, unsafe { IsWindowVisible(h) }.as_bool())).collect();
-            (areas, shown, appbar_state(None))
+            (areas, shown, appbar_state(None), super::super::notifications::profile())
         };
         let until = |done: &dyn Fn() -> bool| {
             let begin = Instant::now();
@@ -874,8 +916,11 @@ mod tests {
 
         // All of them, and a crash instead of a proper end.
         cfg.taskbar = false;
-        std::mem::forget(Desktop::new(&cfg, &heights));
+        let mut desk = Desktop::new(&cfg, &heights);
+        desk.set_quiet(true);
+        std::mem::forget(desk);
         assert!(until(&|| state().1.iter().all(|b| !b.1)));
+        assert_ne!(state().3, before.3, "“Do not disturb” was on already");
         recover();
         assert!(until(&|| state() == before), "after a crash: {:?} instead of {before:?}", state());
         assert!(!marker().exists());

@@ -399,6 +399,7 @@ mod tests {
             apps: vec![AppEntry { id: "a".into(), name: "A".into(), icon: Some(icon), ..Default::default() }],
             taskbar: false,
             cursor: false,
+            hide_notifications: false,
             sound: SoundConfig { microphone: None, system_audio: false, sound_from: SoundFrom::default(), volumes: Volumes::default() },
             separate_tracks: false,
             every_app: false,

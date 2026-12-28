@@ -7,6 +7,7 @@ mod capture;
 mod clock;
 mod display;
 mod filter;
+mod notifications;
 mod opened;
 mod overlay;
 mod session;

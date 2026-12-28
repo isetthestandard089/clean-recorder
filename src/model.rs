@@ -1233,6 +1233,9 @@ pub struct Template {
     pub app_files: bool,
     #[serde(default)]
     pub webcam: Webcam,
+    /// No notifications of Windows in the video.
+    #[serde(default = "on")]
+    pub hide_notifications: bool,
     #[serde(default)]
     pub format: Format,
     #[serde(default)]
@@ -1317,6 +1320,8 @@ pub struct Settings {
     /// make the separate tracks.
     pub app_files: bool,
     pub webcam: Webcam,
+    /// As in `Template`.
+    pub hide_notifications: bool,
     pub format: Format,
     pub fit: Fit,
     /// Visible part of the display with `Fit::Fill`.
@@ -1363,6 +1368,7 @@ impl Default for Settings {
             separate_tracks: false,
             app_files: false,
             webcam: Webcam::default(),
+            hide_notifications: on(),
             format: Format::Display,
             fit: Fit::Whole,
             section: middle(),
@@ -1382,6 +1388,14 @@ impl Default for Settings {
 
 impl Settings {
     pub fn dir() -> PathBuf {
+        // Tests must not touch the real settings, nor the note for a crash that is next to them.
+        if cfg!(test) {
+            return std::env::temp_dir().join(format!("clean-recorder-test-{}", std::process::id()));
+        }
+        #[cfg(feature = "check")]
+        if let Some(dir) = std::env::var_os("CLEAN_RECORDER_DIR") {
+            return dir.into();
+        }
         // The sample data must not get into the real settings.
         let name = if cfg!(feature = "sample") { "Clean Recorder Sample" } else { "Clean Recorder" };
         dirs::config_dir().unwrap_or_else(std::env::temp_dir).join(name)
@@ -1405,6 +1419,7 @@ impl Settings {
             separate_tracks: self.separate_tracks,
             app_files: self.app_files,
             webcam: self.webcam.clone(),
+            hide_notifications: self.hide_notifications,
             format: self.format,
             fit: self.fit,
             section: self.section,
@@ -1433,6 +1448,7 @@ impl Settings {
         self.separate_tracks = t.separate_tracks;
         self.app_files = t.app_files;
         self.webcam = t.webcam.clone();
+        self.hide_notifications = t.hide_notifications;
         self.format = t.format;
         self.fit = t.fit;
         self.section = t.section;
@@ -1788,6 +1804,8 @@ pub struct SessionConfig {
     pub apps: Vec<AppEntry>,
     pub taskbar: bool,
     pub cursor: bool,
+    /// As in `Settings`.
+    pub hide_notifications: bool,
     /// Volumes at the start; changes come through `Session::set_volumes`.
     pub sound: SoundConfig,
     /// Microphone and apps as tracks in the video. Cannot change while recording.
@@ -2041,6 +2059,7 @@ mod tests {
             fit: Fit::Fill,
             section: 0.3,
             webcam: Webcam { on: true, x: 0.1, y: 0.7, size: 0.33, ..Default::default() },
+            hide_notifications: false,
             ..Default::default()
         };
         s.choices.insert("a".into(), Choice { window: WindowMode::Open, volume: Volume { percent: 70, muted: false } });
@@ -2057,8 +2076,10 @@ mod tests {
             "fps":60,"quality":"High","audio":{"id":"a","name":"Mic"},
             "choices":{"x":{"icon":true,"window":"Open"}}}"#;
         let t: Template = serde_json::from_str(old).unwrap();
-        let mut s = Settings::default();
+        let mut s = Settings { hide_notifications: false, ..Default::default() };
         s.apply_template(&t);
+        // New in 1.7.0 and on by itself, also in settings from before.
+        assert!(s.hide_notifications && serde_json::from_str::<Settings>("{}").unwrap().hide_notifications);
         assert_eq!(s.microphone().unwrap().name, "Mic");
         assert!(!s.system_audio && !s.webcam.on);
         assert_eq!(s.sound_from, SoundFrom::Apps);
@@ -2156,6 +2177,7 @@ mod tests {
             apps: Vec::new(),
             taskbar: false,
             cursor: false,
+            hide_notifications: false,
             sound: SoundConfig::new(&Settings::default(), &[], &[]),
             separate_tracks: false,
             every_app: false,
@@ -2737,6 +2759,7 @@ mod tests {
             apps: Vec::new(),
             taskbar: false,
             cursor: false,
+            hide_notifications: false,
             sound: SoundConfig::new(&s, &[], &[]),
             separate_tracks: false,
             every_app: false,

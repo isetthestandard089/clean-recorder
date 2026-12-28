@@ -901,6 +901,7 @@ impl App {
             apps: self.apps.clone(),
             taskbar: s.taskbar,
             cursor: s.cursor,
+            hide_notifications: s.hide_notifications,
             fps: s.fps,
             output,
             displays: self
@@ -1562,7 +1563,8 @@ impl App {
     }
 
     fn desktop_switches(&mut self, ui: &mut Ui) {
-        for (name, on) in [("Show taskbar", &mut self.settings.taskbar), ("Show mouse pointer", &mut self.settings.cursor)] {
+        let s = &mut self.settings;
+        for (name, on) in [("Show taskbar", &mut s.taskbar), ("Show mouse pointer", &mut s.cursor), ("Hide notifications", &mut s.hide_notifications)] {
             self.dirty |= theme::switch_row(ui, on, name);
         }
     }

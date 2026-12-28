@@ -6,7 +6,7 @@
 use super::app_files::AppFiles;
 use super::audio::{self, Block, Channel, Input, Mixer, Packet, Recorder};
 use super::clock::Clock;
-use super::filter::{Filter, Program, settle};
+use super::filter::{Filter, Offender, Program, settle};
 use super::webcam::{CameraFrame, LiveWebcam};
 use crate::model::{ALL_SOUND_HINT, AUDIO_BITRATE, AUDIO_TRACKS, AppSound, FrameLayout, LOST_TRACKS_HINT, Levels, MonitorInfo, SIDE_FILES_HINT, SessionConfig, SoundConfig, SoundFrom, Trial, Video, VideoLayout, VideoSpec, Volumes, Webcam, audio_folder, side_files};
 use image::RgbaImage;
@@ -321,15 +321,18 @@ impl Screen {
 
     /// Takes over the newest picture if it is clean. `offender`: a window on this display that must not be seen.
     /// Returns what to tell about it.
-    fn accept(&mut self, gpu: &Gpu, now: Instant, offender: Option<String>, several: bool) -> Option<String> {
+    fn accept(&mut self, gpu: &Gpu, now: Instant, offender: Option<Offender>, several: bool) -> Option<String> {
         let mut note = None;
-        if let Some(title) = offender {
+        if let Some(offender) = offender {
             self.hold(now);
             let since = *self.blocked_since.get_or_insert(now);
             if since.elapsed() > Duration::from_secs(2) {
-                let title = if title.is_empty() { "A window".into() } else { format!("“{title}”") };
                 let what = if several { &self.name } else { "video" };
-                note = Some(format!("{title} cannot be hidden, {what} is frozen"));
+                note = Some(match offender {
+                    Offender::Banner => format!("A notification is open, {what} is frozen"),
+                    Offender::Window(title) if title.is_empty() => format!("A window cannot be hidden, {what} is frozen"),
+                    Offender::Window(title) => format!("“{title}” cannot be hidden, {what} is frozen"),
+                });
             }
         } else {
             self.blocked_since = None;
@@ -1664,6 +1667,7 @@ mod tests {
             apps: Vec::new(),
             taskbar: false,
             cursor: false,
+            hide_notifications: false,
             sound: SoundConfig { microphone: None, system_audio: true, sound_from: SoundFrom::All, volumes: Volumes::default() },
             separate_tracks: false,
             every_app: false,

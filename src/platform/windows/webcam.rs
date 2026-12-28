@@ -39,6 +39,12 @@ impl Camera {
         let (tx, done) = channel();
         let (s, d) = (shared.clone(), device.clone());
         std::thread::spawn(move || {
+            #[cfg(feature = "check")]
+            if let Some(path) = std::env::var_os("CLEAN_RECORDER_PICTURE") {
+                test_picture(&path, &s);
+                let _ = tx.send(());
+                return;
+            }
             let r = with_media_foundation(|| unsafe { run(&d, &s) });
             if let Err(e) = r {
                 let reason = e.message();
@@ -154,8 +160,27 @@ fn with_media_foundation<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     }
 }
 
+/// A picture from a file instead of a webcam, 30 times per second.
+#[cfg(feature = "check")]
+fn test_picture(path: &std::ffi::OsStr, shared: &Shared) {
+    let img = image::open(path).expect("test picture").to_rgba8();
+    let bgra: Arc<Vec<u8>> = Arc::new(img.pixels().flat_map(|p| [p.0[2], p.0[1], p.0[0], 255]).collect());
+    for number in 1.. {
+        if shared.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        *shared.frame.lock().unwrap() = Some(CameraFrame { w, h, bgra: bgra.clone(), number });
+        std::thread::sleep(Duration::from_millis(33));
+    }
+}
+
 /// All connected webcams.
 pub fn webcams() -> Vec<Device> {
+    #[cfg(feature = "check")]
+    if std::env::var_os("CLEAN_RECORDER_PICTURE").is_some() {
+        return vec![Device { id: "test".into(), name: "Test picture".into() }];
+    }
     std::thread::spawn(|| with_media_foundation(|| Ok(unsafe { list() }?.into_iter().map(|(d, _)| d).collect())).unwrap_or_default())
         .join()
         .unwrap_or_default()

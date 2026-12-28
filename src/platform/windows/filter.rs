@@ -1,8 +1,9 @@
 //! Maps windows to apps and decides what may be visible in the video.
 
+use super::notifications::{self, Banners};
 use crate::model::{AppEntry, AppSound, WindowMode};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
@@ -248,6 +249,19 @@ pub struct Filter {
     apps: Vec<Known>,
     windows_dir: String,
     learned: Mutex<Learned>,
+    /// Banners of notifications must not be in the video.
+    hide_banners: AtomicBool,
+    /// Only there once it is needed.
+    banners: Mutex<Option<Banners>>,
+}
+
+/// Why a display must not be recorded right now.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Offender {
+    /// A window that is not allowed, with its title.
+    Window(String),
+    /// A notification of Windows.
+    Banner,
 }
 
 const SYSTEM_CLASSES: [&str; 13] = [
@@ -434,6 +448,8 @@ impl Filter {
             apps: known,
             windows_dir,
             learned: Mutex::default(),
+            hide_banners: AtomicBool::new(false),
+            banners: Mutex::default(),
         }
     }
 
@@ -442,6 +458,25 @@ impl Filter {
         for (k, a) in self.apps.iter().zip(apps) {
             k.mode.store(index(a.choice.window), Ordering::Relaxed);
         }
+    }
+
+    pub fn set_hide_banners(&self, on: bool) {
+        self.hide_banners.store(on, Ordering::Relaxed);
+    }
+
+    /// Where a banner is visible right now. Its window belongs to `SYSTEM_CLASSES` and `SYSTEM_EXES`, and
+    /// `verdict` never sees it, so nothing else of Windows is affected.
+    fn banner_rects(&self) -> Vec<RECT> {
+        if !self.hide_banners.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let of_shell = |w: &HWND| file_name(&self.process(pid_of(*w)).path) == "shellexperiencehost.exe";
+        let visible = |w: &HWND| unsafe { IsWindowVisible(*w) }.as_bool() && !cloaked(*w) && frame_rect(*w).is_some();
+        let list: Vec<HWND> = notifications::core_windows().into_iter().filter(visible).filter(of_shell).collect();
+        let mut banners = self.banners.lock().unwrap();
+        let banners = banners.get_or_insert_with(Banners::new);
+        banners.forget_closed();
+        list.into_iter().filter(|w| banners.is_banner(*w)).filter_map(frame_rect).collect()
     }
 
     /// Remembers a launch so that unknown follow-up programs are matched too.
@@ -638,9 +673,10 @@ impl Filter {
         (programs, states)
     }
 
-    /// For each of these displays the title of the first window that must not be in the video.
-    pub fn offenders(&self, areas: &[RECT]) -> Vec<Option<String>> {
+    /// For each of these displays the first thing that must not be in the video.
+    pub fn offenders(&self, areas: &[RECT]) -> Vec<Option<Offender>> {
         let mut out = vec![None; areas.len()];
+        let overlaps = |r: &RECT, a: &RECT| r.left < a.right && r.right > a.left && r.top < a.bottom && r.bottom > a.top;
         for w in visible_windows() {
             if self.verdict(w) == Verdict::Show {
                 continue;
@@ -651,9 +687,14 @@ impl Filter {
                 continue;
             }
             for (found, a) in out.iter_mut().zip(areas) {
-                if found.is_none() && r.left < a.right && r.right > a.left && r.top < a.bottom && r.bottom > a.top {
-                    *found = Some(window_title(w));
+                if found.is_none() && overlaps(&r, a) {
+                    *found = Some(Offender::Window(window_title(w)));
                 }
+            }
+        }
+        for r in self.banner_rects() {
+            for (found, _) in out.iter_mut().zip(areas).filter(|(f, a)| f.is_none() && overlaps(&r, a)) {
+                *found = Some(Offender::Banner);
             }
         }
         out
@@ -680,6 +721,49 @@ mod tests {
             ..Default::default()
         }
     }
+    /// Shows a notification of Windows for a moment: `cargo test -- --ignored`
+    #[test]
+    #[ignore]
+    fn banners_are_found() {
+        const SEND: &str = r#"
+            [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+            [void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime]
+            $app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+            $x = New-Object Windows.Data.Xml.Dom.XmlDocument
+            $x.LoadXml("<toast><visual><binding template='ToastGeneric'><text>Clean Recorder test</text></binding></visual><audio silent='true'/></toast>")
+            $t = New-Object Windows.UI.Notifications.ToastNotification $x
+            $n = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app)
+            $n.Show($t); Start-Sleep -Seconds 2; $n.Hide($t)
+            [Windows.UI.Notifications.ToastNotificationManager]::History.Clear($app)"#;
+        crate::platform::windows::display::use_real_pixels();
+        let area = [RECT { left: -20000, top: -20000, right: 20000, bottom: 20000 }];
+        let banner = |f: &Filter| f.offenders(&area) == [Some(Offender::Banner)];
+        // Windows of the user are not the point here.
+        let all = |hide: bool| {
+            let mut f = Filter::new(&[]);
+            f.allow_all = true;
+            f.set_hide_banners(hide);
+            f
+        };
+        let (on, off) = (all(true), all(false));
+        assert!(!banner(&on), "there is a notification already");
+        let mut helper = std::process::Command::new("powershell").args(["-NoProfile", "-Command", SEND]).spawn().unwrap();
+        let begin = Instant::now();
+        let (mut seen, mut slowest) = (0, Duration::ZERO);
+        while begin.elapsed() < Duration::from_secs(15) && !(seen > 0 && helper.try_wait().unwrap().is_some()) {
+            let t = Instant::now();
+            seen += banner(&on) as u32;
+            slowest = slowest.max(t.elapsed());
+            assert!(!banner(&off));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        helper.wait().unwrap();
+        println!("seen {seen} times, the slowest check took {slowest:?}");
+        assert!(seen > 20, "seen {seen} times");
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!banner(&on), "the notification is still found");
+    }
+
     #[test]
     fn one_program_can_be_in_the_list_twice() {
         let folder = |id: &str| AppEntry { is_folder: true, on_desktop: true, ..app(id, "", WindowMode::Open) };
