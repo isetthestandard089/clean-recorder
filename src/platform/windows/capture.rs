@@ -2250,17 +2250,19 @@ mod tests {
     #[ignore]
     fn too_many_videos_are_noticed_before_a_recording() {
         let spec = |(w, h)| VideoSpec { size: (w, h), fps: 60, bitrate: Quality::High.bitrate(w, h, 60) };
-        // For comparison with `dropped_pictures`; what a card can do is different on every PC.
-        for card in graphics_cards() {
+        // For comparison with `dropped_pictures`; what a card can do is different on every PC. Not every time,
+        // the load would disturb the tests that measure times.
+        let measure = std::env::var_os("CLEAN_RECORDER_MEASURE").is_some();
+        for card in graphics_cards().iter().filter(|_| measure) {
             for sizes in [[(1920, 1080), (2560, 1440)], [(3840, 2160); 2]] {
                 let begin = Instant::now();
-                let speed = writing_speed(&sizes.map(spec), Some(&card));
+                let speed = writing_speed(&sizes.map(spec), Some(card));
                 println!("{card}, {sizes:?}: {speed:.0?} pictures per second, took {:.1?}", begin.elapsed());
             }
         }
         assert_eq!(try_writing(&[spec((1920, 1080)); 2], None), Trial::Works);
-        // Far more pixels per second than any card can write.
-        assert_ne!(try_writing(&[spec((4096, 2160)); 12], None), Trial::Works);
+        // 360 pictures in 4K per second.
+        assert_ne!(try_writing(&[spec((4096, 2160)); 6], None), Trial::Works);
     }
 
     /// Covers a display with moving bars, in front of everything, until it is dropped.
