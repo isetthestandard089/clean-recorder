@@ -1627,6 +1627,9 @@ pub fn record(
     drop(screens);
     if !started {
         // Without a single frame there is no usable file.
+        if let Some(f) = sound.files.take() {
+            f.discard();
+        }
         drop(films);
         remove();
         return result.and(Err("The recording was stopped before the first frame arrived.".into()));
@@ -2543,6 +2546,73 @@ mod tests {
                 println!("{}, {names:?}, {:?}: {count} of {expected} pictures in {seconds:.2} s, {left_out:.2} % left out", files.label(), v.spec.size);
             }
         }
+    }
+
+    /// An hour into a recording, three apps are heard for the first time, so three hours of silence are
+    /// written. Shows how many pictures are left out meanwhile, compared to a recording without that, and how
+    /// long finishing takes if this happens right before the end.
+    /// `CLEAN_RECORDER_MEASURE=1 cargo test --release late_apps -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn late_apps_cost_no_pictures() {
+        if std::env::var_os("CLEAN_RECORDER_MEASURE").is_none() {
+            return;
+        }
+        super::super::display::use_real_pixels();
+        let _rt = Runtime::new().unwrap();
+        let dir = std::env::temp_dir().join("clean-recorder-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let folder = dir.join("Late.audio");
+        let _ = std::fs::remove_dir_all(&folder);
+        let m = super::super::monitors().remove(0);
+        let late = |seconds: u64| {
+            let files = AppFiles::start(folder.clone(), [("a", "A"), ("b", "B"), ("c", "C")].map(|(id, name)| (id.into(), name.into())).into());
+            let at = seconds * audio::RATE as u64;
+            let part = |id: &str| audio::Part { channel: Channel::App(id.into()), pcm: 1000i16.to_le_bytes().repeat(9600), heard: true };
+            files.write(at, at + 4800, ["a", "b", "c"].map(part).into());
+            files
+        };
+        let _bars = Bars::show(&m);
+        std::thread::sleep(Duration::from_millis(500));
+        for with in [false, true, false, true] {
+            let mut cfg = config(Format::Display, Fit::Whole);
+            cfg.displays = vec![StageDisplay { monitor: m.clone(), wallpaper: Default::default(), gone: false }];
+            cfg.videos = Settings::default().videos(std::slice::from_ref(&m));
+            cfg.sound.system_audio = false;
+            cfg.output = vec![dir.join("Late.mp4")];
+            let control = Control::default();
+            let mut filled = None;
+            std::thread::scope(|s| {
+                let t = s.spawn(|| {
+                    super::super::display::use_real_pixels();
+                    let mut filter = Filter::new(&[]);
+                    filter.allow_all = true;
+                    record(&cfg, &Arc::new(filter), &LiveWebcam::new(Webcam::default()), &control, &Mutex::default())
+                });
+                std::thread::sleep(Duration::from_secs(2));
+                if with {
+                    let begin = Instant::now();
+                    assert_eq!(late(3600).finish(), None);
+                    filled = Some(begin.elapsed());
+                }
+                std::thread::sleep(Duration::from_secs(8).saturating_sub(filled.unwrap_or_default()));
+                control.stop.store(true, Ordering::Relaxed);
+                t.join().unwrap().unwrap();
+            });
+            let times: Vec<i64> = brightness(&cfg.output[0]).into_iter().map(|p| p.0).collect();
+            let gaps = times.windows(2).map(|w| ((w[1] - w[0]) as f64 * 60.0 / 1e7).round() as i64 - 1);
+            let (left_out, longest) = gaps.fold((0, 0), |(sum, max), gap| (sum + gap, max.max(gap)));
+            let expected = times.len() as i64 + left_out;
+            println!("Late apps: {with}, {left_out} of {expected} pictures left out, at most {longest} in a row, three hours written in {filled:?}");
+        }
+        for app in ["A", "B", "C"] {
+            let path = folder.join(app).with_extension("m4a");
+            let (_, seconds, _) = audio_times(&path);
+            println!("{app}: {seconds:.3} s, {} MB", std::fs::metadata(&path).unwrap().len() / 1_000_000);
+            assert!((seconds - 3600.1).abs() < 0.03);
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::remove_file(dir.join("Late.mp4")).unwrap();
     }
 
     /// One track of an MP4 as the file itself lists it, without the help of Windows.
