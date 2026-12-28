@@ -87,6 +87,27 @@ struct LiveCamera {
     reported: bool,
 }
 
+/// A display that is being dragged in the preview.
+struct Grab {
+    display: usize,
+    /// Left, top; `None` moves the whole display.
+    corner: Option<(bool, bool)>,
+    start: egui::Pos2,
+    /// Arrangement when it began, and as it is now. The mouse movement counts from the beginning, otherwise
+    /// a display could not leave a line it has snapped to.
+    from: Arrangement,
+    now: Arrangement,
+    guides: Guides,
+    /// What it belongs to. If that changes, the drag is over.
+    of: (Vec<MonitorInfo>, Format),
+}
+
+/// Half the length of the square handles at the corners of a display.
+const HANDLE: f32 = 5.0;
+
+/// Distance in points at which a display snaps to a line.
+const SNAP: f64 = 8.0;
+
 pub struct App {
     settings: Settings,
     monitors: Vec<MonitorInfo>,
@@ -106,6 +127,13 @@ pub struct App {
     live: Vec<LiveWindow>,
     live_at: Option<Instant>,
     thumbs: Thumbnails,
+    /// Id of the display last clicked in the preview.
+    picked: Option<String>,
+    grab: Option<Grab>,
+    /// Earlier arrangements, the latest one last.
+    undo: Vec<(CanvasShape, Option<SavedArrangement>)>,
+    /// Display last changed with the keyboard. Several quick steps are undone together.
+    nudged: Option<(String, Instant)>,
     session: Option<Session>,
     recording: bool,
     devices: Vec<Device>,
@@ -258,6 +286,10 @@ impl App {
             live: Vec::new(),
             live_at: None,
             thumbs: Thumbnails::default(),
+            picked: None,
+            grab: None,
+            undo: Vec::new(),
+            nudged: None,
             session: None,
             recording: false,
             devices: platform::audio_devices(),
@@ -308,6 +340,7 @@ impl App {
         self.settings.apply_template(&t);
         self.settings.template = Some(name.to_string());
         self.settings.adopt_displays(&self.monitors);
+        self.undo.clear();
         for a in &mut self.apps {
             a.choice = self.settings.choices.get(&a.id).copied().unwrap_or_default();
         }
@@ -1552,7 +1585,15 @@ impl App {
 
         // Set in a little, the corners of the card are round.
         let below = Rect::from_min_max(pos2(ui.max_rect().left() + 10.0, outer.bottom() + 10.0), ui.max_rect().max);
-        let ui = &mut ui.new_child(UiBuilder::new().max_rect(below).id_salt("details").layout(Layout::top_down(Align::Min)));
+        let mut text = below;
+        if displays.len() > 1 {
+            // At the right of the two lines at the bottom.
+            let place = Rect::from_min_max(pos2(below.right() - 116.0, below.top() + 32.0), below.right_bottom());
+            let ui = &mut ui.new_child(UiBuilder::new().max_rect(place).id_salt("layout").layout(Layout::right_to_left(Align::Min)));
+            self.layout_menu(ui, &displays);
+            text.max.x = place.left() - 8.0;
+        }
+        let ui = &mut ui.new_child(UiBuilder::new().max_rect(text).id_salt("details").layout(Layout::top_down(Align::Min)));
         ui.spacing_mut().item_spacing.y = 3.0;
         // As high as the button, so that the text next to it is centered.
         ui.spacing_mut().interact_size.y = if self.msg.file.is_some() { 30.0 } else { 18.0 };
@@ -1601,6 +1642,217 @@ impl App {
         let details = format!("{what}, {format}{ow} × {oh}, {} fps, MP4 {sound}{tracks}", self.settings.fps);
         let details = muted(ui, details);
         ui.add(egui::Label::new(details).truncate());
+    }
+
+    /// Ready-made layouts, and what can be done with the display that was clicked.
+    fn layout_menu(&mut self, ui: &mut Ui, displays: &[MonitorInfo]) {
+        let button = ui.add(pill("Layout").small().menu()).on_hover_text("Drag the displays in the preview, or choose a layout");
+        let picked = displays.iter().position(|m| Some(&m.id) == self.picked.as_ref());
+        let canvas = self.settings.format.size();
+        theme::menu(&button, 210.0, |ui| {
+            for preset in Preset::ALL {
+                if theme::option(ui, false, preset.label()).clicked() {
+                    let a = Arrangement::preset(preset, displays, canvas, picked.unwrap_or(0));
+                    self.rearrange(displays, &a);
+                }
+            }
+            if let Some(i) = picked {
+                ui.separator();
+                let mut a = self.settings.arrangement(displays);
+                let name = &displays[i].name;
+                let front = theme::option(ui, false, &format!("{name} to front")).clicked();
+                if front {
+                    a.to_front(i);
+                }
+                let back = theme::option(ui, false, &format!("{name} to back")).clicked();
+                if back {
+                    a.to_back(i);
+                }
+                if front || back {
+                    self.rearrange(displays, &a);
+                }
+            }
+            let shape = self.settings.format.shape();
+            if self.settings.arrangements.contains_key(&shape) {
+                ui.separator();
+                if theme::option(ui, false, "Reset layout").clicked() {
+                    self.remember();
+                    self.settings.arrangements.remove(&shape);
+                    self.dirty = true;
+                }
+            }
+        });
+    }
+
+    /// Takes over a new arrangement; Ctrl+Z goes back to the one before.
+    fn rearrange(&mut self, displays: &[MonitorInfo], a: &Arrangement) {
+        if *a != self.settings.arrangement(displays) {
+            self.remember();
+            self.settings.arrange(displays, a);
+            self.dirty = true;
+        }
+    }
+
+    fn remember(&mut self) {
+        let shape = self.settings.format.shape();
+        self.undo.push((shape, self.settings.arrangements.get(&shape).cloned()));
+        if self.undo.len() > 100 {
+            self.undo.remove(0);
+        }
+        self.nudged = None;
+    }
+
+    /// Goes back one step in the shape that is visible.
+    fn undo_layout(&mut self) {
+        let shape = self.settings.format.shape();
+        let Some(at) = self.undo.iter().rposition(|u| u.0 == shape) else { return };
+        match self.undo.remove(at).1 {
+            Some(a) => drop(self.settings.arrangements.insert(shape, a)),
+            None => drop(self.settings.arrangements.remove(&shape)),
+        }
+        self.nudged = None;
+        self.dirty = true;
+    }
+
+    /// Mouse and keyboard on the displays in the preview. `places`: where they are, `per_point`: units of the
+    /// arrangement for one point on the screen.
+    fn arrange_displays(&mut self, ui: &mut Ui, canvas: Rect, displays: &[MonitorInfo], order: &[usize], places: &[Rect], per_point: f64) {
+        // Without the focus: a click next to the displays.
+        if ui.interact(canvas, ui.id().with("beside"), Sense::CLICK).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.picked = None;
+            self.grab = None;
+        }
+        let typing = ui.ctx().memory(|m| m.focused()).is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
+        if !typing && self.grab.is_none() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
+            self.undo_layout();
+        }
+        let mut parts = Vec::new();
+        for &i in order {
+            let m = &displays[i];
+            let r = ui.interact(places[i], ui.id().with(("place", &m.id)), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Move);
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{} in the video", m.name)));
+            if r.clicked() || r.drag_started() {
+                r.request_focus();
+            }
+            if r.clicked() || r.drag_started() || r.gained_focus() {
+                self.picked = Some(m.id.clone());
+            }
+            if r.has_focus() {
+                let filter = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+                ui.memory_mut(|mem| mem.set_focus_lock_filter(r.id, filter));
+                self.nudge(ui, displays, i);
+            }
+            parts.push((i, None, r));
+        }
+        // The handles are above all displays, also if another one covers the corner.
+        if let Some(i) = displays.iter().position(|m| Some(&m.id) == self.picked.as_ref()) {
+            let hit = places[i].size().min_elem().min(48.0) / 2.0;
+            for (left, top) in [(true, true), (false, true), (true, false), (false, false)] {
+                let at = Rect::from_center_size(corner(places[i], left, top), Vec2::splat(hit));
+                let cursor = if left == top { egui::CursorIcon::ResizeNwSe } else { egui::CursorIcon::ResizeNeSw };
+                let r = ui.interact(at, ui.id().with(("corner", left, top)), Sense::DRAG).on_hover_cursor(cursor);
+                parts.push((i, Some((left, top)), r));
+            }
+        }
+        for (i, corner, r) in parts {
+            if r.drag_started()
+                && let Some(start) = ui.input(|i| i.pointer.press_origin())
+            {
+                let from = self.settings.arrangement(displays);
+                let of = (displays.to_vec(), self.settings.format);
+                self.grab = Some(Grab { display: i, corner, start, now: from.clone(), from, guides: [None, None], of });
+            }
+            let Some(grab) = self.grab.as_mut().filter(|g| g.display == i && g.corner == corner) else { continue };
+            if r.dragged() || r.drag_stopped() {
+                let (to, alt) = ui.input(|i| (i.pointer.latest_pos(), i.modifiers.alt));
+                if let Some(to) = to {
+                    let by = ((to.x - grab.start.x) as f64 * per_point, (to.y - grab.start.y) as f64 * per_point);
+                    let reach = (!alt).then_some(SNAP * per_point);
+                    grab.now = grab.from.clone();
+                    grab.guides = match corner {
+                        Some(c) => grab.now.resize(i, c, by, reach),
+                        None => grab.now.shift(i, by, reach),
+                    };
+                }
+            }
+            if r.drag_stopped()
+                && let Some(mut grab) = self.grab.take()
+            {
+                grab.now.settle();
+                self.rearrange(displays, &grab.now);
+            }
+        }
+        // For example if the window lost the mouse.
+        if self.grab.as_ref().is_some_and(|g| g.of.0 != displays || g.of.1 != self.settings.format) || !ui.input(|i| i.pointer.any_down()) {
+            self.grab = None;
+        }
+    }
+
+    /// Arrow keys move a display, plus and minus change its size.
+    fn nudge(&mut self, ui: &Ui, displays: &[MonitorInfo], i: usize) {
+        use egui::Key;
+        let (x, y, size) = ui.input(|input| {
+            if input.modifiers.command || input.modifiers.alt {
+                return (0, 0, 0);
+            }
+            let n = |key: Key| input.num_presses(key) as i32;
+            (n(Key::ArrowRight) - n(Key::ArrowLeft), n(Key::ArrowDown) - n(Key::ArrowUp), n(Key::Plus) + n(Key::Equals) - n(Key::Minus))
+        });
+        if (x, y, size) == (0, 0, 0) || self.grab.is_some() {
+            return;
+        }
+        let mut a = self.settings.arrangement(displays);
+        let before = a.clone();
+        let step = a.size.0.max(a.size.1) / 100.0;
+        a.shift(i, (x as f64 * step, y as f64 * step), None);
+        if size != 0 {
+            a.scale(i, 1.03f64.powi(size));
+        }
+        a.settle();
+        if a == before {
+            return;
+        }
+        let id = &displays[i].id;
+        if self.nudged.as_ref().is_some_and(|(last, at)| last == id && at.elapsed() < Duration::from_secs(1)) {
+            self.settings.arrange(displays, &a);
+            self.dirty = true;
+        } else {
+            self.rearrange(displays, &a);
+        }
+        self.nudged = Some((id.clone(), Instant::now()));
+    }
+
+    /// Frame, handles and name of the display that was clicked, and the lines it has snapped to.
+    /// `id`: the one `arrange_displays` works with.
+    fn paint_handles(&self, ui: &Ui, id: egui::Id, canvas: Rect, displays: &[MonitorInfo], places: &[Rect], per_point: f64) {
+        let p = ui.painter();
+        if let Some(g) = &self.grab {
+            for (axis, at) in g.guides.iter().enumerate().filter_map(|(axis, g)| g.map(|at| (axis, (at / per_point) as f32))) {
+                let line_at = |stroke| match axis {
+                    0 => p.vline(canvas.left() + at, canvas.y_range(), stroke),
+                    _ => p.hline(canvas.x_range(), canvas.top() + at, stroke),
+                };
+                line_at(line(3.0, video::INK));
+                line_at(line(1.0, video::PAPER));
+            }
+        }
+        let Some(i) = displays.iter().position(|m| Some(&m.id) == self.picked.as_ref()) else { return };
+        let rect = places[i];
+        p.rect_stroke(rect, CornerRadius::ZERO, line(2.0, video::PAPER), StrokeKind::Inside);
+        if ui.ctx().memory(|m| m.has_focus(id.with(("place", &displays[i].id)))) {
+            theme::focus(p, rect, 0.0);
+        }
+        for (left, top) in [(true, true), (false, true), (true, false), (false, false)] {
+            let handle = Rect::from_center_size(corner(rect, left, top), Vec2::splat(2.0 * HANDLE));
+            p.rect(handle, CornerRadius::same(1), video::PAPER, line(1.5, video::INK), StrokeKind::Inside);
+        }
+        let name = p.layout_no_wrap(displays[i].name.clone(), bold(12.0), video::PAPER);
+        let tag = name_tag(rect);
+        if name.size().x + 12.0 <= tag.width() {
+            let tag = Rect::from_min_size(tag.min, vec2(name.size().x + 12.0, tag.height()));
+            p.rect_filled(tag, CornerRadius::same(4), video::INK);
+            p.galley(tag.center() - name.size() / 2.0, name, video::PAPER);
+        }
     }
 
     fn target_row(&mut self, ui: &mut Ui) {
@@ -1670,7 +1922,7 @@ impl App {
         }
         let Some(preview) = &mut self.preview else { return };
         let out = layout.out;
-        if !layout.covers() {
+        if !layout.covers() || self.grab.is_some() {
             let shape = (out.0 / 8, out.1 / 8);
             if preview.backdrop.as_ref().is_none_or(|b| b.1 != shape) {
                 let img = wallpaper::backdrop(&preview.image, shape.0, shape.1);
@@ -1682,7 +1934,7 @@ impl App {
         }
         // Each whole display in preview coordinates; with "Fill" it sticks out of the video.
         let to_canvas = canvas.width() / out.0 as f32;
-        let places: Vec<(Rect, Rect)> = displays
+        let mut places: Vec<(Rect, Rect)> = displays
             .iter()
             .zip(&layout.places)
             .map(|(m, place)| {
@@ -1698,17 +1950,51 @@ impl App {
         if let ([m], [place]) = (displays, &layout.places[..]) {
             self.drag_section(ui, canvas, place, m, places[0].0.width() / m.w as f32);
         }
+        let several = displays.len() > 1;
+        let per_point = self.settings.arrangement(displays).size.0 / canvas.width() as f64;
+        if several {
+            let visible: Vec<Rect> = places.iter().map(|p| p.1).collect();
+            self.arrange_displays(ui, canvas, displays, &layout.order, &visible, per_point);
+        }
+        if let Some(g) = &self.grab {
+            let [x, y, w, h] = g.now.places[g.display].map(|v| (v / per_point) as f32);
+            let place = Rect::from_min_size(canvas.min + vec2(x, y), vec2(w, h));
+            places[g.display] = (place, place);
+        }
         // The webcam moves on the first display, or in the whole video if there is only one.
         let [x, y, w, h] = layout.webcam.map(|v| v as f32 * to_canvas);
-        let webcam_area = Rect::from_min_size(canvas.min + vec2(x, y), vec2(w, h));
+        let webcam_area = if several { places[0].1 } else { Rect::from_min_size(canvas.min + vec2(x, y), vec2(w, h)) };
         let webcam_out = (layout.webcam[2], layout.webcam[3]);
-        let live = self.update_live(ui, &places, self.webcam_rect(webcam_area, webcam_out), displays);
-        for (i, (m, (whole, visible))) in displays.iter().zip(&places).enumerate() {
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(canvas).id_salt(("display", i)));
-            child.set_clip_rect(ui.clip_rect().intersect(*visible));
-            self.paint_display(&mut child, i, *whole, m, live);
+        // Windows draws live thumbnails on top of everything, so they must not touch any of this.
+        let mut above: Vec<Rect> = self.webcam_rect(webcam_area, webcam_out).into_iter().collect();
+        if let Some(i) = displays.iter().position(|m| several && Some(&m.id) == self.picked.as_ref()) {
+            let handle = |(left, top)| Rect::from_center_size(corner(places[i].1, left, top), Vec2::splat(2.0 * HANDLE));
+            above.extend([(true, true), (false, true), (true, false), (false, false)].map(handle));
+            above.push(name_tag(places[i].1));
         }
-        self.paint_webcam(ui, webcam_area, webcam_out);
+        let live = self.update_live(ui, &places, &layout.order, &above, displays);
+        // If the video adapts, a display can be dragged out of it and is then above everything else.
+        let outside = self.grab.as_ref().map(|g| g.display).filter(|&i| !canvas.expand(1.0).contains_rect(places[i].1));
+        let id = ui.id();
+        let mut above = outside.map(|_| {
+            let layer = egui::LayerId::new(egui::Order::Foreground, id.with("dragged"));
+            let mut above = ui.new_child(UiBuilder::new().max_rect(canvas).id_salt("dragged").layer_id(layer));
+            above.set_clip_rect(ui.ctx().viewport_rect());
+            above
+        });
+        for &i in &layout.order {
+            let (whole, visible) = places[i];
+            let on = above.as_mut().filter(|_| outside == Some(i)).unwrap_or(&mut *ui);
+            let mut child = on.new_child(UiBuilder::new().max_rect(canvas).id_salt(("display", i)));
+            child.set_clip_rect(on.clip_rect().intersect(visible));
+            self.paint_display(&mut child, i, whole, &displays[i], live);
+        }
+        let on = above.as_mut().unwrap_or(&mut *ui);
+        self.paint_webcam(on, webcam_area, webcam_out);
+        if several {
+            let visible: Vec<Rect> = places.iter().map(|p| p.1).collect();
+            self.paint_handles(on, id, canvas, displays, &visible, per_point);
+        }
         ui.painter().rect_stroke(canvas, CornerRadius::ZERO, line(1.0, palette(ui).muted.gamma_multiply(0.5)), StrokeKind::Outside);
     }
 
@@ -1772,21 +2058,25 @@ impl App {
     }
 
     /// Reads which windows are open and updates their live thumbnails. Returns whether those are visible.
-    /// `places`: each display as a whole and the part of it that is in the video.
-    fn update_live(&mut self, ui: &Ui, places: &[(Rect, Rect)], webcam: Option<Rect>, displays: &[MonitorInfo]) -> bool {
+    /// `places`: each display as a whole and the part of it that is in the video. `order`: from back to front.
+    /// `above`: what is drawn on top of the windows.
+    fn update_live(&mut self, ui: &Ui, places: &[(Rect, Rect)], order: &[usize], above: &[Rect], displays: &[MonitorInfo]) -> bool {
         if self.live_at.is_none_or(|t| t.elapsed() > Duration::from_millis(400)) {
             self.live = platform::live_windows(&self.apps, displays);
             self.live_at = Some(Instant::now());
         }
-        // Windows draws live thumbnails on top of everything, so they must not touch the webcam.
+        let covered = |l: &LiveWindow| {
+            let Some((whole, visible)) = places.get(l.display) else { return false };
+            // A little smaller: displays next to each other share an edge.
+            let r = live_rect(*whole, l).intersect(*visible).shrink(1.0);
+            let in_front = order.iter().skip_while(|&&i| i != l.display).skip(1).map(|&i| places[i].1);
+            r.is_positive() && above.iter().copied().chain(in_front).any(|other| r.intersects(other))
+        };
         let blocked = self.overlay
             || self.saved.is_some()
+            || self.grab.is_some()
             || egui::Popup::is_any_open(ui.ctx())
-            || webcam.is_some_and(|w| {
-                self.live.iter().any(|l| {
-                    places.get(l.display).is_some_and(|(whole, visible)| live_rect(*whole, l).intersect(*visible).intersects(w))
-                })
-            });
+            || self.live.iter().any(covered);
         if blocked {
             self.thumbs.clear();
             return false;
@@ -1846,6 +2136,15 @@ impl App {
             }
         }
     }
+}
+
+fn corner(r: Rect, left: bool, top: bool) -> egui::Pos2 {
+    pos2(if left { r.left() } else { r.right() }, if top { r.top() } else { r.bottom() })
+}
+
+/// Room for the name of a display in the preview.
+fn name_tag(r: Rect) -> Rect {
+    Rect::from_min_size(r.min + vec2(9.0, 9.0), vec2((r.width() - 18.0).clamp(0.0, 90.0), 18.0))
 }
 
 /// An open window in the preview; `display` is its whole display there.

@@ -458,7 +458,7 @@ impl DisplayLayer {
 struct Composer {
     canvas: ID3D11Texture2D,
     background: Option<ID3D11Texture2D>,
-    /// From back to front.
+    /// In the order of the displays.
     displays: Vec<DisplayLayer>,
     webcam: Option<WebcamLayer>,
     layout: VideoLayout,
@@ -517,6 +517,8 @@ impl Composer {
                 d.scaler.run(&d.scaled, 0)?;
                 d.empty = false;
             }
+        }
+        for d in self.layout.order.iter().map(|&i| &self.displays[i]) {
             gpu.place(&self.canvas, d.at, &d.scaled);
         }
         let Some((settings, frame)) = webcam else { return Ok(()) };
@@ -1572,6 +1574,58 @@ mod tests {
             c.run(&gpu, &[false, true, false], None).unwrap();
             assert!(near(pixel(&gpu, &c.canvas, x + w / 2, y + h / 2), white));
             gpu.upload(&pictures[1], 2560, 1440, &[0, 200, 0, 255].repeat(2560 * 1440));
+        }
+    }
+
+    /// Displays that lie on top of each other, arranged by hand: every pixel shows the one in front.
+    #[test]
+    #[ignore]
+    fn overlapping_displays_are_put_together_as_calculated() {
+        let _rt = Runtime::new().unwrap();
+        let gpu = Gpu::new().unwrap();
+        let displays: Vec<MonitorInfo> = [(0, 0, 1920, 1080), (-2560, 0, 2560, 1440), (1920, -200, 1080, 1920)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (x, y, w, h))| MonitorInfo { id: format!("d{i}"), x, y, w, h, scale: 1.0, ..Default::default() })
+            .collect();
+        let colors = [[200, 0, 0], [0, 200, 0], [200, 200, 0]];
+        let pictures: Vec<_> = displays.iter().zip(colors).map(|(m, c)| plain(&gpu, m.w as u32, m.h as u32, c)).collect();
+        let list: Vec<_> = pictures.iter().zip(&displays).map(|(t, m)| (t, (m.w as u32, m.h as u32))).collect();
+        for format in [Format::Display, Format::TikTok, Format::InstagramFeed, Format::Square, Format::YouTube] {
+            for front in 0..3 {
+                let mut s = Settings { format, ..Default::default() };
+                let mut a = s.arrangement(&displays);
+                // All of them towards the middle, so that they overlap, and in different sizes.
+                for i in 0..3 {
+                    a.scale(i, 0.6 + 0.15 * i as f64);
+                    let [x, y, w, h] = a.places[i];
+                    a.shift(i, ((a.size.0 / 2.0 - x - w / 2.0) * 0.6, (a.size.1 / 2.0 - y - h / 2.0) * 0.6), None);
+                }
+                a.to_front(front);
+                a.settle();
+                s.arrange(&displays, &a);
+                let mut cfg = config(format, Fit::Whole);
+                cfg.layout = s.video_layout(&displays);
+                assert_eq!(cfg.layout.order[2], front);
+                let out = cfg.layout.out;
+                cfg.background = Some(Arc::new(image::RgbaImage::from_pixel(out.0, out.1, image::Rgba([0, 0, 200, 255]))));
+                let mut c = Composer::new(&gpu, &list, &cfg).unwrap();
+                c.run(&gpu, &[true; 3], None).unwrap();
+                let inside = |r: [u32; 4], x: u32, y: u32| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3];
+                let expected = |x: u32, y: u32| {
+                    let shown = cfg.layout.order.iter().rev().find(|&&i| inside(cfg.layout.places[i].dst, x, y));
+                    shown.map_or([0, 0, 200], |&i| colors[i])
+                };
+                let mut covered = 0;
+                for x in (0..12).map(|k| (2 * k + 1) * out.0 / 24) {
+                    for y in (0..12).map(|k| (2 * k + 1) * out.1 / 24) {
+                        covered += (cfg.layout.places.iter().filter(|p| inside(p.dst, x, y)).count() > 1) as u32;
+                        let (got, want) = (pixel(&gpu, &c.canvas, x, y), expected(x, y));
+                        assert!(near(got, want), "{format:?} {x},{y}: {got:?} instead of {want:?}, {:?}", cfg.layout);
+                    }
+                }
+                assert!(covered > 5, "{format:?}: they do not overlap");
+            }
         }
     }
 

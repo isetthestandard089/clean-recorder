@@ -393,6 +393,16 @@ impl Format {
         ),
     ];
 
+    pub fn shape(self) -> CanvasShape {
+        match self.size() {
+            None => CanvasShape::Display,
+            Some((w, h)) if w > h => CanvasShape::Landscape,
+            Some((w, h)) if w == h => CanvasShape::Square,
+            Some((w, h)) if w * 5 == h * 4 => CanvasShape::FourFive,
+            Some(_) => CanvasShape::Portrait,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Format::Display => "Same as display",
@@ -546,15 +556,360 @@ fn reading_order(displays: &[MonitorInfo]) -> Vec<usize> {
     rows.concat()
 }
 
+/// Shapes of a video. Each one has its own arrangement of the displays.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+pub enum CanvasShape {
+    /// Adapts to the displays.
+    Display,
+    Landscape,
+    Portrait,
+    FourFive,
+    Square,
+}
+
+/// An arrangement as it is saved.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct SavedArrangement {
+    /// Only `CanvasShape::Display` needs it: the size of the video in pixels, before any limits.
+    size: (f64, f64),
+    /// From back to front.
+    places: Vec<SavedPlace>,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+struct SavedPlace {
+    /// `MonitorInfo::id`
+    id: String,
+    /// x, y, width, height relative to the video.
+    rect: [f64; 4],
+}
+
+/// Ready-made arrangements.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Preset {
+    SideBySide,
+    Stacked,
+    Windows,
+    LargeAndSmall,
+}
+
+impl Preset {
+    pub const ALL: [Preset; 4] = [Preset::SideBySide, Preset::Stacked, Preset::Windows, Preset::LargeAndSmall];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Preset::SideBySide => "Side by side",
+            Preset::Stacked => "Stacked",
+            Preset::Windows => "Like in Windows",
+            Preset::LargeAndSmall => "Large and small",
+        }
+    }
+}
+
+/// Lines a display has snapped to: x of a vertical one, y of a horizontal one.
+pub type Guides = [Option<f64>; 2];
+
+/// Smallest display: this share of the width or of the height of the video.
+const MIN_SHARE: f64 = 0.15;
+
+fn overlapping(a: &[f64; 4], b: &[f64; 4]) -> bool {
+    // Neighbours may touch, also after rounding.
+    let e = 1e-6 * (a[2] + b[2]);
+    a[0] + e < b[0] + b[2] && b[0] + e < a[0] + a[2] && a[1] + e < b[1] + b[3] && b[1] + e < a[1] + a[3]
+}
+
+/// Smallest rectangle around all of them: left, top, right, bottom.
+fn bounds(places: &[[f64; 4]]) -> [f64; 4] {
+    places.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| {
+        [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0] + p[2]), b[3].max(p[1] + p[3])]
+    })
+}
+
 /// Several displays in one picture, never distorted. In any unit, only the proportions count.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Arrangement {
     pub size: (f64, f64),
     /// x, y, width, height in the order of the displays.
     pub places: Vec<[f64; 4]>,
+    /// From back to front. Numbers from `places.len()` on stand for `absent`.
+    order: Vec<usize>,
+    /// Displays with a saved place that are not there right now, by id.
+    absent: Vec<(String, [f64; 4])>,
+    /// The video adapts to the displays, otherwise its size is fixed.
+    pub adapts: bool,
 }
 
 impl Arrangement {
+    fn new(size: (f64, f64), places: Vec<[f64; 4]>, adapts: bool) -> Self {
+        Self { size, order: (0..places.len()).collect(), places, absent: Vec::new(), adapts }
+    }
+
+    /// `large`: the display that gets most of the room in `Preset::LargeAndSmall`.
+    pub fn preset(preset: Preset, displays: &[MonitorInfo], canvas: Option<(u32, u32)>, large: usize) -> Self {
+        let shape = |i: usize| displays[i].w as f64 / displays[i].h as f64;
+        let mut order: Vec<usize> = (0..displays.len()).collect();
+        match preset {
+            Preset::SideBySide => {
+                order.sort_by_key(|&i| (displays[i].x, displays[i].y));
+                let row = (order.iter().map(|&i| shape(i)).sum(), order);
+                Self::from_rows(displays, &[row], canvas).0
+            }
+            Preset::Stacked => {
+                order.sort_by_key(|&i| (displays[i].y, displays[i].x));
+                let rows: Vec<_> = order.into_iter().map(|i| (shape(i), vec![i])).collect();
+                Self::from_rows(displays, &rows, canvas).0
+            }
+            Preset::Windows => {
+                Self::fitted(displays.iter().map(|m| [m.x as f64, m.y as f64, m.w as f64, m.h as f64]).collect(), canvas).0
+            }
+            Preset::LargeAndSmall => {
+                let (w, h) = (displays[large].w as f64, displays[large].h as f64);
+                let small: Vec<usize> = reading_order(displays).into_iter().filter(|&i| i != large).collect();
+                // The others in a strip beside or below, at most a third as high or as wide as the large one.
+                let sum = |f: &dyn Fn(usize) -> f64| small.iter().map(|&i| f(i)).sum::<f64>();
+                let (narrowest, widest) = small.iter().fold((f64::MAX, 0.0f64), |(a, b), &i| (a.min(shape(i)), b.max(shape(i))));
+                let column = (h / sum(&|i| 1.0 / shape(i))).min(h / 3.0 * narrowest);
+                let row = (w / sum(&|i| shape(i))).min(w / 3.0 / widest);
+                let mut beside = vec![[0.0, 0.0, w, h]; displays.len()];
+                let mut below = beside.clone();
+                let mut y = (h - sum(&|i| column / shape(i))) / 2.0;
+                let mut x = (w - sum(&|i| row * shape(i))) / 2.0;
+                for &i in &small {
+                    beside[i] = [w, y, column, column / shape(i)];
+                    below[i] = [x, h, row * shape(i), row];
+                    y += column / shape(i);
+                    x += row * shape(i);
+                }
+                let (beside, below) = (Self::fitted(beside, canvas), Self::fitted(below, canvas));
+                if below.1 > beside.1 * 1.001 { below.0 } else { beside.0 }
+            }
+        }
+    }
+
+    /// Puts any rectangles into the middle of the video, or the video around them. Also how much they were scaled,
+    /// including the limits of a video.
+    fn fitted(places: Vec<[f64; 4]>, canvas: Option<(u32, u32)>) -> (Self, f64) {
+        let [left, top, right, bottom] = bounds(&places);
+        let (w, h) = (right - left, bottom - top);
+        let (size, k) = match canvas {
+            Some((cw, ch)) => ((cw as f64, ch as f64), (cw as f64 / w).min(ch as f64 / h)),
+            None => ((w, h), 1.0),
+        };
+        let (dx, dy) = ((size.0 - w * k) / 2.0, (size.1 - h * k) / 2.0);
+        let places = places.into_iter().map(|[x, y, w, h]| [(x - left) * k + dx, (y - top) * k + dy, w * k, h * k]).collect();
+        let scale = if canvas.is_some() { k } else { Self::shrink(size) };
+        (Self::new(size, places, canvas.is_none()), scale)
+    }
+
+    /// What is left of a size once the video is within its limits.
+    fn shrink((w, h): (f64, f64)) -> f64 {
+        (LIMIT / w).min(LIMIT / h).min(f64::sqrt(LEVEL as f64 * 256.0 / w / h)).min(1.0)
+    }
+
+    fn from_rows(displays: &[MonitorInfo], rows: &[(f64, Vec<usize>)], canvas: Option<(u32, u32)>) -> (Self, f64, bool) {
+        match canvas {
+            Some((w, h)) => Self::centered(displays, rows, (w as f64, h as f64)),
+            None => Self::filled(displays, rows),
+        }
+    }
+
+    /// Displays from back to front.
+    pub fn order(&self) -> Vec<usize> {
+        self.order.iter().copied().filter(|&i| i < self.places.len()).collect()
+    }
+
+    pub fn to_front(&mut self, i: usize) {
+        self.order.retain(|&x| x != i);
+        self.order.push(i);
+    }
+
+    pub fn to_back(&mut self, i: usize) {
+        self.order.retain(|&x| x != i);
+        self.order.insert(0, i);
+    }
+
+    /// Moves a display by this much from where it is. `reach`: how far away it snaps, `None` for not at all.
+    /// If the video adapts, the display may leave it until `settle`, but not further than to its edge.
+    pub fn shift(&mut self, i: usize, by: (f64, f64), reach: Option<f64>) -> Guides {
+        let start = self.places[i];
+        let [x, y, w, h] = start;
+        let mut guides = [None, None];
+        let mut to = [x + by.0, y + by.1];
+        for axis in 0..2 {
+            let (length, end) = ([w, h][axis], [self.size.0, self.size.1][axis]);
+            let snapped = reach.and_then(|reach| {
+                let at = to[axis];
+                self.targets(i, axis)
+                    .into_iter()
+                    .flat_map(|(line, middle)| if middle { vec![(line, line - length / 2.0)] } else { vec![(line, line), (line, line - length)] })
+                    .filter(|(_, new)| (new - at).abs() <= reach)
+                    .min_by(|a, b| (a.1 - at).abs().total_cmp(&(b.1 - at).abs()))
+            });
+            if let Some((_, new)) = snapped {
+                to[axis] = new;
+            }
+            let (least, most) = if self.adapts { (-length, end) } else { (0.0, (end - length).max(0.0)) };
+            let free = to[axis];
+            to[axis] = free.clamp(least, most);
+            guides[axis] = snapped.filter(|_| to[axis] == free).map(|s| s.0);
+        }
+        let place = |t: f64| [x + (to[0] - x) * t, y + (to[1] - y) * t, w, h];
+        let t = self.allowed(i, place);
+        self.places[i] = place(t);
+        if t < 1.0 { [None, None] } else { guides }
+    }
+
+    /// Drags a corner (left, top) by this much; the opposite one stays where it is.
+    pub fn resize(&mut self, i: usize, (left, top): (bool, bool), by: (f64, f64), reach: Option<f64>) -> Guides {
+        let [x, y, w, h] = self.places[i];
+        let aspect = w / h;
+        let (dx, dy) = (if left { -by.0 } else { by.0 }, if top { -by.1 } else { by.1 } * aspect);
+        let mut width = w + if dx.abs() > dy.abs() { dx } else { dy };
+        // The corner that stays, and the width at which an edge reaches a line.
+        let fixed = (if left { x + w } else { x }, if top { y + h } else { y });
+        let to_x = |line: f64| if left { fixed.0 - line } else { line - fixed.0 };
+        let to_y = |line: f64| (if top { fixed.1 - line } else { line - fixed.1 }) * aspect;
+        let mut guides = [None, None];
+        if let Some(reach) = reach {
+            // An edge can snap to the middle of the video, but not to the middle of another display.
+            let lines = |axis: usize| {
+                let middle = [self.size.0, self.size.1][axis] / 2.0;
+                self.targets(i, axis).into_iter().filter(move |t| !t.1 || t.0 == middle).map(|t| t.0)
+            };
+            let best = lines(0)
+                .map(|line| (0, line, to_x(line), reach))
+                .chain(lines(1).map(|line| (1, line, to_y(line), reach * aspect)))
+                .filter(|(_, _, new, reach)| (new - width).abs() <= *reach)
+                .min_by(|a, b| (a.2 - width).abs().total_cmp(&(b.2 - width).abs()));
+            if let Some((axis, line, new, _)) = best {
+                width = new;
+                guides[axis] = Some(line);
+            }
+        }
+        // If the video adapts, there is half of it as room on each side.
+        let out = if self.adapts { 0.5 } else { 0.0 };
+        let ends = |size: f64| (-out * size, (1.0 + out) * size);
+        let (across, down) = (ends(self.size.0), ends(self.size.1));
+        let most = to_x(if left { across.0 } else { across.1 }).min(to_y(if top { down.0 } else { down.1 }));
+        let least = self.least_width(i).min(most);
+        let wanted = width.clamp(least, most);
+        let place = |t: f64| {
+            let w = w + (wanted - w) * t;
+            let h = w / aspect;
+            [if left { fixed.0 - w } else { fixed.0 }, if top { fixed.1 - h } else { fixed.1 }, w, h]
+        };
+        let t = self.allowed(i, place);
+        self.places[i] = place(t);
+        if t < 1.0 || wanted != width { [None, None] } else { guides }
+    }
+
+    /// Makes a display larger or smaller around its middle.
+    pub fn scale(&mut self, i: usize, factor: f64) {
+        let [x, y, w, h] = self.places[i];
+        let mut most = w.max(self.size.0.min(self.size.1 * w / h));
+        if self.adapts {
+            most *= 2.0;
+        }
+        let wanted = (w * factor).clamp(self.least_width(i), most);
+        let (size, adapts) = (self.size, self.adapts);
+        let place = |t: f64| {
+            let k = 1.0 + (wanted / w - 1.0) * t;
+            let (nw, nh) = (w * k, h * k);
+            let (nx, ny) = (x + (w - nw) / 2.0, y + (h - nh) / 2.0);
+            match adapts {
+                true => [nx, ny, nw, nh],
+                false => [nx.clamp(0.0, (size.0 - nw).max(0.0)), ny.clamp(0.0, (size.1 - nh).max(0.0)), nw, nh],
+            }
+        };
+        let t = self.allowed(i, place);
+        self.places[i] = place(t);
+    }
+
+    fn least_width(&self, i: usize) -> f64 {
+        let [_, _, w, h] = self.places[i];
+        // One that is smaller already may stay so.
+        (MIN_SHARE * self.size.0).min(MIN_SHARE * self.size.1 * w / h).min(w)
+    }
+
+    /// Lines to snap to, and whether they are for the middle of a display instead of its edges.
+    fn targets(&self, i: usize, axis: usize) -> Vec<(f64, bool)> {
+        let end = [self.size.0, self.size.1][axis];
+        let others = self.places.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, p)| (p[axis], p[axis + 2]));
+        [(0.0, false), (end, false), (end / 2.0, true)]
+            .into_iter()
+            .chain(others.flat_map(|(at, length)| [(at, false), (at + length, false), (at + length / 2.0, true)]))
+            .collect()
+    }
+
+    /// If the video adapts, a large or distant display makes all others smaller. How far on its way (0 to 1) a
+    /// display can go until one of them would fall below the smallest size.
+    fn allowed(&self, i: usize, place: impl Fn(f64) -> [f64; 4]) -> f64 {
+        if !self.adapts {
+            return 1.0;
+        }
+        let share = |p: &[f64; 4], size: (f64, f64)| (p[2] / size.0).max(p[3] / size.1);
+        let fine = |t: f64| {
+            let mut places = self.places.clone();
+            places[i] = place(t);
+            let [left, top, right, bottom] = bounds(&places);
+            places.iter().zip(&self.places).all(|(new, old)| share(new, (right - left, bottom - top)) >= MIN_SHARE.min(share(old, self.size)) - 1e-9)
+        };
+        if fine(1.0) {
+            return 1.0;
+        }
+        let (mut good, mut bad) = (0.0, 1.0);
+        for _ in 0..24 {
+            let t = (good + bad) / 2.0;
+            if fine(t) { good = t } else { bad = t }
+        }
+        good
+    }
+
+    /// After a change: the video adapts to the displays, or every display goes back into the video.
+    pub fn settle(&mut self) {
+        if self.adapts {
+            let [left, top, right, bottom] = bounds(&self.places);
+            for p in self.places.iter_mut().chain(self.absent.iter_mut().map(|a| &mut a.1)) {
+                (p[0], p[1]) = (p[0] - left, p[1] - top);
+            }
+            self.size = (right - left, bottom - top);
+            return;
+        }
+        for [x, y, w, h] in &mut self.places {
+            let k = (self.size.0 / *w).min(self.size.1 / *h).min(1.0);
+            (*w, *h) = (*w * k, *h * k);
+            (*x, *y) = (x.clamp(0.0, (self.size.0 - *w).max(0.0)), y.clamp(0.0, (self.size.1 - *h).max(0.0)));
+        }
+    }
+
+    /// The largest free place for a display of this shape, if it is not much smaller than the others.
+    fn free_place(size: (f64, f64), taken: &[[f64; 4]], aspect: f64) -> Option<[f64; 4]> {
+        let lines = |axis: usize, end: f64| {
+            let mut list: Vec<f64> = taken.iter().flat_map(|p| [p[axis], p[axis] + p[axis + 2]]).chain([0.0, end]).filter(|v| (0.0..=end).contains(v)).collect();
+            list.sort_by(f64::total_cmp);
+            list.dedup();
+            list
+        };
+        let (xs, ys) = (lines(0, size.0), lines(1, size.1));
+        let mut best: Option<[f64; 4]> = None;
+        for (a, &left) in xs.iter().enumerate() {
+            for &right in &xs[a + 1..] {
+                for (b, &top) in ys.iter().enumerate() {
+                    for &bottom in &ys[b + 1..] {
+                        let w = (right - left).min((bottom - top) * aspect);
+                        if best.is_none_or(|p| w > p[2]) && !taken.iter().any(|p| overlapping(p, &[left, top, right - left, bottom - top])) {
+                            let h = w / aspect;
+                            best = Some([(left + right - w) / 2.0, (top + bottom - h) / 2.0, w, h]);
+                        }
+                    }
+                }
+            }
+        }
+        let area = |p: &[f64; 4]| p[2] * p[3];
+        let smallest = taken.iter().map(area).fold(f64::MAX, f64::min);
+        best.filter(|p| area(p) >= smallest / 4.0)
+    }
+
     /// Rows and columns so that the displays get as large as possible; side by side if that makes no difference.
     /// `canvas`: the size of the video, `None` if it adapts to the displays. Then one unit is one pixel and no
     /// display is smaller than in reality.
@@ -577,17 +932,14 @@ impl Arrangement {
                     _ => rows.push((shape(i), vec![i])),
                 }
             }
-            let (arrangement, value, blown_up) = match canvas {
-                Some((w, h)) => Self::centered(displays, &rows, (w as f64, h as f64)),
-                None => Self::filled(displays, &rows),
-            };
+            let (arrangement, value, blown_up) = Self::from_rows(displays, &rows, canvas);
             // The first ones have the fewest rows.
             let better = best.as_ref().is_none_or(|(_, v, b)| value > v * 1.001 || value > v * 0.999 && *b && !blown_up);
             if better {
                 best = Some((arrangement, value, blown_up));
             }
         }
-        best.map_or(Self { size: (1.0, 1.0), places: Vec::new() }, |b| b.0)
+        best.map_or(Self::new((1.0, 1.0), Vec::new(), canvas.is_none()), |b| b.0)
     }
 
     /// Each row as high as possible, all of them in the middle. The more is better: the average height of a
@@ -603,7 +955,7 @@ impl Arrangement {
         }
         let sum: f64 = rows.iter().zip(&heights).map(|((_, row), h)| row.len() as f64 * h.ln()).sum();
         let value = (sum / displays.len() as f64).exp();
-        (Self::rows(displays, rows, &heights, left / 2.0, size), value, false)
+        (Self::new(size, Self::rows(displays, rows, &heights, left / 2.0, size), false), value, false)
     }
 
     /// All rows have the same width, so nothing stays empty. The more is better: how large the displays still are
@@ -614,11 +966,10 @@ impl Arrangement {
         let heights: Vec<f64> = rows.iter().map(|(sum, _)| width / sum).collect();
         let size: (f64, f64) = (width, heights.iter().sum());
         let blown_up = rows.iter().zip(&heights).any(|((_, row), h)| row.iter().any(|&i| h / real(i) > 1.5));
-        let scale = (LIMIT / size.0).min(LIMIT / size.1).min(f64::sqrt(LEVEL as f64 * 256.0 / size.0 / size.1)).min(1.0);
-        (Self::rows(displays, rows, &heights, 0.0, size), scale, blown_up)
+        (Self::new(size, Self::rows(displays, rows, &heights, 0.0, size), true), Self::shrink(size), blown_up)
     }
 
-    fn rows(displays: &[MonitorInfo], rows: &[(f64, Vec<usize>)], heights: &[f64], top: f64, size: (f64, f64)) -> Self {
+    fn rows(displays: &[MonitorInfo], rows: &[(f64, Vec<usize>)], heights: &[f64], top: f64, size: (f64, f64)) -> Vec<[f64; 4]> {
         let mut places = vec![[0.0; 4]; displays.len()];
         let mut y = top;
         for ((sum, row), &h) in rows.iter().zip(heights) {
@@ -630,7 +981,7 @@ impl Arrangement {
             }
             y += h;
         }
-        Self { size, places }
+        places
     }
 
     /// The same in pixels of the video. Displays next to each other stay without a gap.
@@ -649,15 +1000,17 @@ impl Arrangement {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct VideoLayout {
     pub out: (u32, u32),
-    /// In the order of the displays; later ones are in front.
+    /// In the order of the displays.
     pub places: Vec<FrameLayout>,
+    /// The same from back to front.
+    pub order: Vec<usize>,
     /// The part of the video in which the webcam moves: x, y, width, height.
     pub webcam: [u32; 4],
 }
 
 impl VideoLayout {
     pub fn single(place: FrameLayout, out: (u32, u32)) -> Self {
-        Self { out, places: vec![place], webcam: [0, 0, out.0, out.1] }
+        Self { out, places: vec![place], order: vec![0], webcam: [0, 0, out.0, out.1] }
     }
 
     /// Is there no room left for the background?
@@ -784,6 +1137,9 @@ pub struct Template {
     pub fit: Fit,
     #[serde(default = "middle")]
     pub section: f32,
+    /// How several displays are arranged; shapes without an entry are arranged automatically.
+    #[serde(default)]
+    pub arrangements: BTreeMap<CanvasShape, SavedArrangement>,
     pub choices: BTreeMap<String, Choice>,
 }
 
@@ -835,6 +1191,8 @@ pub struct Settings {
     pub fit: Fit,
     /// Visible part of the display with `Fit::Fill`.
     pub section: f32,
+    /// As in `Template`.
+    pub arrangements: BTreeMap<CanvasShape, SavedArrangement>,
     pub choices: BTreeMap<String, Choice>,
     pub templates: BTreeMap<String, Template>,
     /// Most recently loaded or saved template.
@@ -870,6 +1228,7 @@ impl Default for Settings {
             format: Format::Display,
             fit: Fit::Whole,
             section: middle(),
+            arrangements: BTreeMap::new(),
             choices: BTreeMap::new(),
             templates: BTreeMap::new(),
             template: None,
@@ -907,6 +1266,7 @@ impl Settings {
             format: self.format,
             fit: self.fit,
             section: self.section,
+            arrangements: self.arrangements.clone(),
             choices: self.choices.clone(),
         }
     }
@@ -931,6 +1291,7 @@ impl Settings {
         self.format = t.format;
         self.fit = t.fit;
         self.section = t.section;
+        self.arrangements = t.arrangements.clone();
         self.choices = t.choices.clone();
     }
 
@@ -1002,13 +1363,75 @@ impl Settings {
             let out = self.output_size(display.0, display.1);
             return VideoLayout::single(FrameLayout::new(display, out, self.fit, self.section), out);
         }
-        let arrangement = Arrangement::automatic(displays, self.format.size());
+        let arrangement = self.arrangement(displays);
         let out = self.format.size().unwrap_or_else(|| {
             let (w, h) = arrangement.size;
             within_level(self.resolution.output_size(w.round() as u32, h.round() as u32), self.fps)
         });
         let places = arrangement.layouts(displays, out);
-        VideoLayout { out, webcam: places.first().map_or([0, 0, out.0, out.1], |p| p.dst), places }
+        VideoLayout { out, webcam: places.first().map_or([0, 0, out.0, out.1], |p| p.dst), places, order: arrangement.order() }
+    }
+
+    /// How several displays are arranged in the video: as saved for this shape, otherwise automatically.
+    pub fn arrangement(&self, displays: &[MonitorInfo]) -> Arrangement {
+        let canvas = self.format.size();
+        self.saved_arrangement(displays, canvas).unwrap_or_else(|| Arrangement::automatic(displays, canvas))
+    }
+
+    /// `None` if nothing is saved for these displays, or if there is no room for one that was added.
+    fn saved_arrangement(&self, displays: &[MonitorInfo], canvas: Option<(u32, u32)>) -> Option<Arrangement> {
+        let saved = self.arrangements.get(&self.format.shape())?;
+        let size = canvas.map_or(saved.size, |(w, h)| (w as f64, h as f64));
+        let usable = |v: f64| v.is_finite() && v > 0.0;
+        if !usable(size.0) || !usable(size.1) {
+            return None;
+        }
+        let mut known = vec![None; displays.len()];
+        let (mut absent, mut order) = (Vec::new(), Vec::new());
+        for p in &saved.places {
+            let [x, y, w, h] = [p.rect[0] * size.0, p.rect[1] * size.1, p.rect[2] * size.0, p.rect[3] * size.1];
+            if !x.is_finite() || !y.is_finite() || !usable(w) || !usable(h) {
+                continue;
+            }
+            match displays.iter().position(|m| m.id == p.id) {
+                Some(i) if known[i].is_none() => {
+                    // Another resolution or turned by now: as large as possible in the same place.
+                    let aspect = displays[i].w as f64 / displays[i].h as f64;
+                    let (nw, nh) = if (w / h / aspect - 1.0).abs() < 1e-6 { (w, h) } else { (w.min(h * aspect), h.min(w / aspect)) };
+                    known[i] = Some([x + (w - nw) / 2.0, y + (h - nh) / 2.0, nw, nh]);
+                    order.push(i);
+                }
+                Some(_) => {}
+                None => {
+                    order.push(displays.len() + absent.len());
+                    absent.push((p.id.clone(), [x, y, w, h]));
+                }
+            }
+        }
+        if known.iter().all(|p| p.is_none()) {
+            return None;
+        }
+        for (i, m) in displays.iter().enumerate() {
+            if known[i].is_none() {
+                let taken: Vec<[f64; 4]> = known.iter().flatten().copied().collect();
+                known[i] = Some(Arrangement::free_place(size, &taken, m.w as f64 / m.h as f64)?);
+                order.push(i);
+            }
+        }
+        let mut a = Arrangement { size, places: known.into_iter().flatten().collect(), order, absent, adapts: canvas.is_none() };
+        a.settle();
+        Some(a)
+    }
+
+    /// Saves an arrangement for the current shape. Displays that are chosen but not connected keep their place.
+    pub fn arrange(&mut self, displays: &[MonitorInfo], a: &Arrangement) {
+        let relative = |[x, y, w, h]: [f64; 4]| [x / a.size.0, y / a.size.1, w / a.size.0, h / a.size.1];
+        let place = |i: usize| match displays.get(i) {
+            Some(m) => Some((&m.id, a.places[i])),
+            None => a.absent.get(i - displays.len()).filter(|(id, _)| self.displays.contains(id)).map(|(id, p)| (id, *p)),
+        };
+        let places = a.order.iter().filter_map(|&i| place(i)).map(|(id, p)| SavedPlace { id: id.clone(), rect: relative(p) }).collect();
+        self.arrangements.insert(self.format.shape(), SavedArrangement { size: a.size, places });
     }
 
     /// Size of the video for a display of this size.
@@ -1541,6 +1964,274 @@ mod tests {
         assert_eq!(within_level((4096, 2304), 30), (4096, 2304));
         let (w, h) = within_level((4096, 4096), 60);
         assert!(w == h && (2900..3008).contains(&w), "{w}");
+    }
+
+    /// What must be true for every arrangement.
+    fn check(a: &Arrangement, displays: &[MonitorInfo], what: &str) {
+        assert_eq!(a.places.len(), displays.len(), "{what}");
+        let mut order = a.order();
+        order.sort();
+        assert_eq!(order, (0..displays.len()).collect::<Vec<_>>(), "{what}");
+        let e = 1e-6 * (a.size.0 + a.size.1);
+        for ([x, y, w, h], m) in a.places.iter().zip(displays) {
+            assert!((w / h * m.h as f64 / m.w as f64 - 1.0).abs() < 1e-6, "distorted, {what}: {a:?}");
+            assert!(*x >= -e && *y >= -e && x + w <= a.size.0 + e && y + h <= a.size.1 + e, "outside, {what}: {a:?}");
+        }
+        if a.adapts {
+            let [left, top, right, bottom] = bounds(&a.places);
+            assert!(left.abs() < e && top.abs() < e && (right - a.size.0).abs() < e && (bottom - a.size.1).abs() < e, "empty border, {what}: {a:?}");
+        }
+    }
+
+    const SHAPES: [Format; 5] = [Format::Display, Format::TikTok, Format::InstagramFeed, Format::Square, Format::YouTube];
+
+    #[test]
+    fn presets_never_overlap() {
+        for displays in setups() {
+            for format in SHAPES {
+                for preset in Preset::ALL {
+                    for large in 0..displays.len() {
+                        let a = Arrangement::preset(preset, &displays, format.size(), large);
+                        let what = format!("{} displays, {format:?}, {preset:?}, {large}", displays.len());
+                        check(&a, &displays, &what);
+                        for (i, p) in a.places.iter().enumerate() {
+                            // The displays of the setups with real gaps between them do not overlap in Windows either.
+                            let real = |i: usize| [displays[i].x, displays[i].y, displays[i].w, displays[i].h].map(f64::from);
+                            assert!(a.places[..i].iter().enumerate().all(|(k, o)| !overlapping(o, p) || preset == Preset::Windows && overlapping(&real(k), &real(i))), "{what}: {a:?}");
+                            assert!(preset != Preset::LargeAndSmall || i == large || p[3] * p[2] < a.places[large][2] * a.places[large][3] / 2.0, "{what}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn presets_look_like_their_names() {
+        let two = placed(&[(0, 0, 1920, 1080), (-2560, 0, 2560, 1440)]);
+        let places = |p, canvas, large| Arrangement::preset(p, &two, canvas, large);
+        let a = places(Preset::SideBySide, None, 0);
+        assert_eq!((a.size, a.places), ((5120.0, 1440.0), vec![[2560.0, 0.0, 2560.0, 1440.0], [0.0, 0.0, 2560.0, 1440.0]]));
+        let a = places(Preset::Stacked, None, 0);
+        assert_eq!((a.size, a.places), ((2560.0, 2880.0), vec![[0.0, 1440.0, 2560.0, 1440.0], [0.0, 0.0, 2560.0, 1440.0]]));
+        let a = places(Preset::Windows, None, 0);
+        assert_eq!((a.size, a.places), ((4480.0, 1440.0), vec![[2560.0, 0.0, 1920.0, 1080.0], [0.0, 0.0, 2560.0, 1440.0]]));
+        // In a high video the small one is below, in a wide one beside the large one.
+        let a = places(Preset::LargeAndSmall, Some((1080, 1920)), 1);
+        assert!(a.places[1][2] > 1079.9 && a.places[0][1] >= a.places[1][1] + a.places[1][3] - 0.1, "{a:?}");
+        let a = places(Preset::LargeAndSmall, Some((1920, 1080)), 0);
+        assert!((a.places[0][0], a.places[1][0]) == (0.0, a.places[0][2]) && (a.places[1][3] * 3.0 - a.places[0][3]).abs() < 0.1, "{a:?}");
+    }
+
+    #[test]
+    fn displays_snap_to_edges_middle_and_each_other() {
+        let displays = placed(&[(0, 0, 1600, 900), (1600, 0, 1600, 900)]);
+        let mut start = Arrangement::automatic(&displays, Some((1920, 1080)));
+        start.places = vec![[100.0, 100.0, 800.0, 450.0], [1000.0, 500.0, 640.0, 360.0]];
+        let moved = |x: f64, y: f64, reach: Option<f64>| {
+            let mut a = start.clone();
+            let guides = a.shift(1, (x - 1000.0, y - 500.0), reach);
+            (a.places[1][0], a.places[1][1], guides)
+        };
+        // Edge of the video, right and bottom; its middle; the edge and the middle of the other display.
+        assert_eq!(moved(1275.0, 725.0, Some(10.0)), (1280.0, 720.0, [Some(1920.0), Some(1080.0)]));
+        assert_eq!(moved(645.0, 600.0, Some(10.0)), (640.0, 600.0, [Some(960.0), None]));
+        assert_eq!(moved(907.0, 141.0, Some(10.0)), (900.0, 145.0, [Some(900.0), Some(325.0)]));
+        // Not with the Alt key, and not from further away.
+        assert_eq!(moved(1275.0, 725.0, None), (1275.0, 720.0, [None, None]));
+        assert_eq!(moved(1265.0, 600.0, Some(10.0)), (1265.0, 600.0, [None, None]));
+        // Never outside.
+        assert_eq!(moved(5000.0, -400.0, None), (1280.0, 0.0, [None, None]));
+
+        // The lower right corner snaps to the edge of the video, the upper left one stays.
+        let mut a = start.clone();
+        assert_eq!(a.resize(1, (false, false), (276.0, 0.0), Some(10.0)), [Some(1920.0), None]);
+        assert_eq!(a.places[1], [1000.0, 500.0, 920.0, 517.5]);
+        // The upper left corner; the lower right one stays.
+        let mut a = start.clone();
+        assert_eq!(a.resize(1, (true, true), (-96.0, 0.0), Some(10.0)), [Some(900.0), None]);
+        assert_eq!(a.places[1], [900.0, 443.75, 740.0, 416.25]);
+    }
+
+    #[test]
+    fn displays_keep_a_smallest_size() {
+        let displays = placed(&[(0, 0, 1920, 1080), (1920, 0, 1920, 1080)]);
+        for canvas in [None, Some((1080, 1920)), Some((1920, 1080))] {
+            let mut a = Arrangement::automatic(&displays, canvas);
+            for _ in 0..80 {
+                a.scale(0, 0.9);
+                a.settle();
+            }
+            a.resize(0, (false, false), (-9e9, -9e9), None);
+            a.settle();
+            check(&a, &displays, "smallest");
+            let share = (a.places[0][2] / a.size.0).max(a.places[0][3] / a.size.1);
+            assert!((0.14..0.3).contains(&share), "{share}: {a:?}");
+        }
+        // Growing without end does not make the other one tiny, neither does moving away again and again.
+        let mut a = Arrangement::automatic(&displays, None);
+        for n in 0..60 {
+            a.resize(0, (true, true), (-9e9, -9e9), None);
+            a.settle();
+            a.shift(n % 2, (9e9, 0.0), None);
+            a.settle();
+            a.scale(0, 1.5);
+            a.settle();
+        }
+        check(&a, &displays, "largest");
+        let share = (a.places[1][2] / a.size.0).max(a.places[1][3] / a.size.1);
+        assert!(share >= MIN_SHARE - 1e-6, "{share}: {a:?}");
+    }
+
+    /// Many random steps, always the same ones, with every kind of display.
+    #[test]
+    fn displays_stay_whole_whatever_happens() {
+        let mut seed = 1u64;
+        let mut random = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 40) as f64 / (1u64 << 24) as f64
+        };
+        for displays in setups().into_iter().filter(|d| d.len() > 1) {
+            for format in SHAPES {
+                let mut s = Settings { format, ..Default::default() };
+                for step in 0..60 {
+                    let mut a = s.arrangement(&displays);
+                    let i = (random() * displays.len() as f64) as usize;
+                    let by = ((random() - 0.5) * 2.0 * a.size.0, (random() - 0.5) * 2.0 * a.size.1);
+                    let reach = (random() < 0.5).then_some(a.size.0 / 50.0);
+                    match (random() * 5.0) as u32 {
+                        0 => drop(a.shift(i, by, reach)),
+                        1 => drop(a.resize(i, (random() < 0.5, random() < 0.5), by, reach)),
+                        2 => a.scale(i, 0.5 + random() * 1.5),
+                        3 => a.to_front(i),
+                        _ => a.to_back(i),
+                    }
+                    a.settle();
+                    let what = format!("{} displays, {format:?}, step {step}", displays.len());
+                    check(&a, &displays, &what);
+                    s.arrange(&displays, &a);
+                    let v = s.video_layout(&displays);
+                    assert!(v.out.0 <= 4096 && v.out.1 <= 4096, "{what}");
+                    assert!(v.places.iter().all(|p| p.dst[0] + p.dst[2] <= v.out.0 && p.dst[1] + p.dst[3] <= v.out.1), "{what}");
+                    assert_eq!(v.order, a.order());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn video_adapts_to_the_arrangement() {
+        let displays = placed(&[(0, 0, 1920, 1080), (1920, 0, 1920, 1080)]);
+        let mut s = Settings::default();
+        // One display goes from the right side to below the other one.
+        let mut a = s.arrangement(&displays);
+        a.shift(1, (-1915.0, 1072.0), Some(20.0));
+        assert_eq!(a.places[1], [0.0, 1080.0, 1920.0, 1080.0]);
+        a.settle();
+        s.arrange(&displays, &a);
+        let v = s.video_layout(&displays);
+        assert_eq!((v.out, v.covers()), ((1920, 2160), true));
+        // Smaller only where it was made smaller; the other one keeps every pixel.
+        let mut a = s.arrangement(&displays);
+        a.resize(1, (false, false), (-960.0, 0.0), None);
+        a.settle();
+        s.arrange(&displays, &a);
+        let v = s.video_layout(&displays);
+        assert_eq!((v.out, v.places[0].dst, v.places[1].dst), ((1920, 1620), [0, 0, 1920, 1080], [0, 1080, 960, 540]));
+        // Moved into the other one, the video gets smaller again. The first one can go to the back and to the front.
+        let mut a = s.arrangement(&displays);
+        a.shift(1, (960.0, -540.0), None);
+        a.settle();
+        a.to_front(0);
+        s.arrange(&displays, &a);
+        let v = s.video_layout(&displays);
+        assert_eq!((v.out, v.places[1].dst, v.order.clone(), v.covers()), ((1920, 1080), [960, 540, 960, 540], vec![1, 0], true));
+    }
+
+    #[test]
+    fn every_shape_has_its_own_arrangement() {
+        let displays = placed(&[(0, 0, 1920, 1080), (1920, 0, 1920, 1080)]);
+        let shapes: std::collections::BTreeSet<CanvasShape> = SHAPES.iter().map(|f| f.shape()).collect();
+        assert_eq!(shapes.len(), 5);
+        assert_eq!(Format::InstagramStory.shape(), Format::TikTok.shape());
+        let mut s = Settings { format: Format::TikTok, ..Default::default() };
+        let mut a = s.arrangement(&displays);
+        a.shift(0, (0.0, -9e9), None);
+        a.settle();
+        s.arrange(&displays, &a);
+        assert_eq!(s.arrangement(&displays).places[0][1], 0.0);
+        s.format = Format::Square;
+        assert_eq!(s.arrangement(&displays), Arrangement::automatic(&displays, Some((1080, 1080))));
+        // Saved, loaded and part of a template.
+        let read: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(read.arrangements.len(), 1);
+        let t = s.to_template();
+        let mut other = Settings::default();
+        assert!(!other.matches(&t));
+        other.apply_template(&t);
+        assert!(other.matches(&t));
+        assert_eq!(other.arrangements, s.arrangements);
+    }
+
+    #[test]
+    fn missing_and_new_displays_leave_the_others_in_place() {
+        let all = placed(&[(0, 0, 1920, 1080), (1920, 0, 1920, 1080), (3840, 0, 1080, 1920)]);
+        for format in SHAPES {
+            let mut s = Settings { format, displays: all.iter().map(|m| m.id.clone()).collect(), ..Default::default() };
+            let mut a = Arrangement::preset(Preset::Windows, &all, format.size(), 0);
+            a.scale(0, 0.8);
+            a.settle();
+            s.arrange(&all, &a);
+            let before = s.arrangement(&all);
+            // The first one is unplugged: the others stay as they are to each other.
+            let left = s.arrangement(&all[1..]);
+            check(&left, &all[1..], "one is missing");
+            let between = |a: &[f64; 4], b: &[f64; 4]| [b[0] - a[0], b[1] - a[1], a[2], b[2]];
+            let same = |a: [f64; 4], b: [f64; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6 * before.size.0);
+            assert!(same(between(&left.places[0], &left.places[1]), between(&before.places[1], &before.places[2])), "{format:?}");
+            // A change in the meantime does not take its place away.
+            let mut changed = left.clone();
+            changed.to_front(0);
+            s.arrange(&all[1..], &changed);
+            let back = s.arrangement(&all);
+            assert!(same(between(&back.places[0], &back.places[1]), between(&before.places[0], &before.places[1])), "{format:?}");
+            // No longer chosen and something changed: its place is forgotten.
+            s.displays.remove(&all[0].id);
+            let left = s.arrangement(&all[1..]);
+            s.arrange(&all[1..], &left);
+            assert_eq!(s.arrangements[&format.shape()].places.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_new_display_gets_a_free_place() {
+        let all = placed(&[(0, 0, 1920, 1080), (1920, 0, 1920, 1080), (3840, 0, 1920, 1080)]);
+        // Two in the corners of a square leave room at the right and below.
+        let mut s = Settings { format: Format::Square, ..Default::default() };
+        let mut a = Arrangement::preset(Preset::Stacked, &all[..2], Format::Square.size(), 0);
+        a.shift(0, (0.0, -9e9), None);
+        a.scale(1, 0.5);
+        a.shift(1, (-9e9, 9e9), None);
+        a.settle();
+        s.arrange(&all[..2], &a);
+        let two = s.arrangement(&all[..2]);
+        let three = s.arrangement(&all);
+        check(&three, &all, "a new one");
+        assert_eq!(three.places[..2], two.places[..]);
+        assert!(!three.places[..2].iter().any(|p| overlapping(p, &three.places[2])), "{three:?}");
+        assert_eq!(three.order(), [0, 1, 2]);
+        // Side by side nothing is free, so all of them are arranged again. The saved one stays.
+        let mut s = Settings::default();
+        s.arrange(&all[..2], &Arrangement::preset(Preset::SideBySide, &all[..2], None, 0));
+        assert_eq!(s.arrangement(&all), Arrangement::automatic(&all, None));
+        assert_eq!(s.arrangement(&all[..2]).size, (3840.0, 1080.0));
+        // Turned by now: not distorted and still in the same place.
+        let turned = placed(&[(0, 0, 1080, 1920), (1920, 0, 1920, 1080)]);
+        check(&s.arrangement(&turned), &turned, "turned");
+        // Damaged values are ignored.
+        let broken = SavedArrangement { size: (0.0, 1.0), places: Vec::new() };
+        s.arrangements.insert(CanvasShape::Display, broken);
+        assert_eq!(s.arrangement(&all), Arrangement::automatic(&all, None));
     }
 
     #[test]
