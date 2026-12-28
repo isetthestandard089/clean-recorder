@@ -155,6 +155,9 @@ impl Gpu {
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            // Nobody shares them, but once Direct2D has drawn something, the video processor of AMD cards goes on
+            // showing old pictures of all other textures (measured; neither flushing nor waiting helps).
+            MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
             ..Default::default()
         };
         let mut t = None;
@@ -1855,6 +1858,57 @@ mod tests {
         for (x, y) in [(2, 2), (1077, 2), (2, 1917), (1077, 1917)] {
             assert!(near(pixel(&gpu, &c.canvas, x, y), green));
         }
+    }
+
+    /// The display behind the webcam keeps moving, whatever the webcam looks like and looked like before. With a real
+    /// display and moving bars, pictures in memory do not show the mistake. Reads only the last picture, because
+    /// reading helps the graphics card to notice a new one.
+    #[test]
+    #[ignore]
+    fn display_keeps_moving_behind_every_outline() {
+        super::super::display::use_real_pixels();
+        let _rt = Runtime::new().unwrap();
+        let m = super::super::monitors().remove(0);
+        let _bars = Bars::show(&m);
+        std::thread::sleep(Duration::from_millis(500));
+        let cfg = {
+            let mut cfg = config(Format::Display, Fit::Whole);
+            cfg.videos = Settings::default().videos(std::slice::from_ref(&m));
+            cfg
+        };
+        let plain = (Outline::Rectangle, false);
+        let mut wrong = Vec::new();
+        for (before, after) in [(plain, plain), (plain, (Outline::Circle, false)), ((Outline::Circle, false), plain), ((Outline::Rounded, true), plain), (plain, (Outline::Rectangle, true))] {
+            let gpu = Gpu::new(None).unwrap();
+            let mut screen = [Screen::open(&gpu, &m, false).unwrap()];
+            let (conv, mut c) = Film::compose(&gpu, &screen, &cfg.videos[0]).unwrap();
+            let file = std::env::temp_dir().join("clean-recorder-test-outline.mp4");
+            let writer = Writer::start(&gpu, &file, cfg.videos[0].spec, false, false).unwrap();
+            let mut n = 0;
+            // Until shortly after the change: some cards notice new pictures again after about 200 ms.
+            while n < 12 {
+                let s = &mut screen[0];
+                s.pending |= s.source.latest(&gpu, &s.latest).unwrap();
+                let _ = s.accept(&gpu, Instant::now(), None, false);
+                if s.has_clean {
+                    let (outline, mirror) = if n < 4 { before } else { after };
+                    let w = Webcam { on: true, outline, mirror, ..Default::default() };
+                    c.run(&gpu, &[std::mem::take(&mut s.changed)], Some((0, &w, &frame(1)))).unwrap();
+                    write_frames([(&writer, &conv)].into_iter(), n, 60).unwrap();
+                    n += 1;
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            let (seen, there) = (picture(&gpu, &c.canvas), picture(&gpu, &screen[0].clean));
+            let differ = seen.rows().zip(there.rows()).take(300).flat_map(|(a, b)| a.zip(b)).filter(|(a, b)| a.0[0].abs_diff(b.0[0]) > 40).count();
+            println!("{before:?} then {after:?}: {differ} pixels are old");
+            if differ > 500 {
+                wrong.push((before, after, differ));
+            }
+            drop(writer);
+            let _ = std::fs::remove_file(&file);
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     /// The outline of the webcam, its mirror and its soft edge, measured in the finished picture.
