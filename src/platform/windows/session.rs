@@ -823,7 +823,7 @@ mod tests {
             apps: Vec::new(),
             taskbar: false,
             cursor: false,
-            sound: SoundConfig::new(&Settings::default(), &[]),
+            sound: SoundConfig::new(&Settings::default(), &[], &[]),
             separate_tracks: false,
             webcam: Webcam::default(),
             videos: Settings::default().videos(&display::monitors()),

@@ -118,6 +118,8 @@ const HANDLE: f32 = 5.0;
 
 /// Distance in points at which a display snaps to a line.
 const SNAP: f64 = 8.0;
+/// Stands below the preview until there is something else to say.
+const TIP: &str = "Double-click an icon to start the app in your video.";
 
 pub struct App {
     settings: Settings,
@@ -157,6 +159,8 @@ pub struct App {
     session: Option<Session>,
     recording: bool,
     devices: Vec<Device>,
+    /// A look at which microphones are connected, on its way.
+    devices_soon: Option<Receiver<Vec<Device>>>,
     webcams: Vec<Device>,
     camera: Option<LiveCamera>,
     /// Width to height of the webcam picture.
@@ -201,10 +205,12 @@ fn texture(ctx: &egui::Context, name: &str, img: &image::RgbaImage) -> TextureHa
 }
 
 /// Menu to choose a device. The list is refreshed on opening in case something was just plugged in.
-fn device_menu(ui: &mut Ui, name: &str, width: f32, chosen: &mut Option<Device>, list: &mut Vec<Device>, refresh: fn() -> Vec<Device>) -> bool {
+/// `used`: takes the place of a chosen device that is missing.
+fn device_menu(ui: &mut Ui, name: &str, width: f32, chosen: &mut Option<Device>, used: Option<Device>, list: &mut Vec<Device>, refresh: fn() -> Vec<Device>) -> bool {
     let text = match &*chosen {
         None => "None chosen".to_string(),
-        Some(d) if !list.iter().any(|x| x.id == d.id) => format!("{} (not connected)", d.name),
+        // First the important part, the end of a long name is cut off.
+        Some(d) if !list.iter().any(|x| x.id == d.id) => used.map_or(format!("Not connected: {}", d.name), |u| u.name),
         Some(d) => d.name.clone(),
     };
     let mut changed = false;
@@ -318,6 +324,7 @@ impl App {
             session: None,
             recording: false,
             devices: platform::audio_devices(),
+            devices_soon: None,
             webcams: platform::webcams(),
             camera: None,
             camera_aspect: 16.0 / 9.0,
@@ -335,7 +342,7 @@ impl App {
             control_placed: egui::Pos2::ZERO,
             control_at: None,
             staged: Vec::new(),
-            msg: Message::info("Double-click an icon to start the app in your video."),
+            msg: Message::info(TIP),
             dirty: false,
             video_height: 220.0,
             countdown: None,
@@ -496,7 +503,7 @@ impl App {
     }
 
     fn open_sound_check(&mut self) {
-        let cfg = SoundConfig::new(&self.settings, &self.apps);
+        let cfg = SoundConfig::new(&self.settings, &self.devices, &self.apps);
         self.opening.clear();
         self.msg = Message::info("");
         self.check = Some((SoundCheck::open(cfg.clone(), self.apps.clone()), cfg));
@@ -537,7 +544,7 @@ impl App {
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let sound = self.settings.microphone().is_some() || self.settings.system_audio;
+                let sound = self.settings.microphone_among(&self.devices).is_some() || self.settings.system_audio;
                 if live {
                     let r = ui.add_enabled(sound, pill("Record test"));
                     if r.on_hover_text(format!("{CHECK_SECONDS} seconds, only kept until you close this window")).clicked() {
@@ -549,7 +556,7 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| done = ui.add(pill("Done")).clicked());
             });
         });
-        let cfg = SoundConfig::new(&self.settings, &self.apps);
+        let cfg = SoundConfig::new(&self.settings, &self.devices, &self.apps);
         if cfg != known {
             self.dirty = true;
             if cfg.volumes != known.volumes {
@@ -639,7 +646,8 @@ impl App {
                     }
                     self.dirty = true;
                 }
-                if device_menu(ui, "Microphone device", width, &mut self.settings.audio, &mut self.devices, platform::audio_devices) {
+                let used = self.settings.microphone_among(&self.devices).cloned();
+                if device_menu(ui, "Microphone device", width, &mut self.settings.audio, used, &mut self.devices, platform::audio_devices) {
                     self.settings.mic = true;
                     self.dirty = true;
                 }
@@ -688,7 +696,7 @@ impl App {
                     }
                     self.dirty = true;
                 }
-                self.dirty |= device_menu(ui, "Webcam device", width, &mut w.device, &mut self.webcams, platform::webcams);
+                self.dirty |= device_menu(ui, "Webcam device", width, &mut w.device, None, &mut self.webcams, platform::webcams);
             });
         });
     }
@@ -824,6 +832,20 @@ impl App {
         self.displays_changed();
     }
 
+    /// Notices microphones that were plugged in or unplugged. In the background, because Windows may take a while.
+    fn update_devices(&mut self) {
+        if let Some(rx) = &self.devices_soon {
+            match rx.try_recv() {
+                Ok(list) => self.devices = list,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(_) => {}
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(platform::audio_devices()));
+        self.devices_soon = Some(rx);
+    }
+
     fn displays_changed(&mut self) {
         self.preview = None;
         self.live_at = None;
@@ -867,7 +889,7 @@ impl App {
         }
         Ok(SessionConfig {
             videos,
-            sound: SoundConfig::new(s, &self.apps),
+            sound: SoundConfig::new(s, &self.devices, &self.apps),
             separate_tracks: s.separate_tracks,
             graphics: s.graphics.clone(),
             webcam: s.webcam.clone(),
@@ -951,6 +973,10 @@ impl App {
         if record && !self.can_write(ctx) {
             return;
         }
+        if self.settings.microphone().is_some() {
+            self.devices_soon = None;
+            self.devices = platform::audio_devices();
+        }
         self.scenery = None;
         let names: Vec<&str> = match self.settings.files {
             Files::PerDisplay if self.staged.len() > 1 => self.staged.iter().map(|m| m.name.as_str()).collect(),
@@ -974,7 +1000,9 @@ impl App {
         self.page = Page::Apps;
         self.opening.clear();
         self.search.clear();
-        self.msg = Message::info("");
+        // Without any microphone the control window says so all the time, another one is mentioned at the sound.
+        let silent = record && self.settings.microphone().is_some() && cfg.sound.microphone.is_none();
+        self.msg = self.settings.microphone_note(&self.devices).filter(|_| silent).map_or(Message::info(""), Message::error);
 
         // The main window becomes the control window, which does not appear in the video.
         let ppp = ctx.pixels_per_point();
@@ -1263,6 +1291,9 @@ impl App {
         ui.add_space(4.0);
         ui.add_enabled_ui(free, |ui| self.microphone_picker(ui, 230.0));
         if self.settings.microphone().is_some() {
+            if let Some(note) = self.settings.microphone_note(&self.devices) {
+                ui.label(muted(ui, note));
+            }
             volume(ui, &mut self.settings.mic_volume, "Microphone");
             meter(ui, "Microphone", levels.map(|l| l.microphone));
         }
@@ -1741,6 +1772,7 @@ impl App {
         // As high as the button, so that the text next to it is centered.
         ui.spacing_mut().interact_size.y = if self.msg.file.is_some() { 30.0 } else { 18.0 };
         let mut one_video = false;
+        let microphone = self.settings.microphone_note(&self.devices);
         ui.horizontal_wrapped(|ui| {
             let missing: Vec<&str> = self
                 .apps
@@ -1753,7 +1785,7 @@ impl App {
             if self.msg.error {
                 theme::warning_sign(ui);
                 ui.label(RichText::new(&self.msg.text).font(bold(14.5)));
-            } else {
+            } else if microphone.is_none() || self.msg.text != TIP {
                 ui.label(&self.msg.text);
             }
             if let Some(p) = self.msg.file.clone()
@@ -1766,6 +1798,9 @@ impl App {
             if video.displays.len() > 1 && video.layout.places.iter().zip(&displays).any(tiny) {
                 ui.label(muted(ui, "Very small displays: try “One video per display”."));
             }
+            if let Some(note) = &microphone {
+                ui.label(muted(ui, note));
+            }
             if !missing.is_empty() {
                 ui.label(muted(ui, format!("Opens when you start: {}", missing.join(", "))));
             }
@@ -1777,7 +1812,7 @@ impl App {
             Format::Display => String::new(),
             f => format!("{}, ", f.label()),
         };
-        let sound = match (self.settings.microphone().is_some(), self.settings.system_audio) {
+        let sound = match (self.settings.microphone_among(&self.devices).is_some(), self.settings.system_audio) {
             (true, true) => "with microphone and PC sound",
             (true, false) => "with microphone",
             (false, true) => "with PC sound",
@@ -2476,6 +2511,7 @@ impl eframe::App for App {
 
         if self.monitors_at.elapsed() > Duration::from_secs(1) {
             self.update_monitors();
+            self.update_devices();
         }
         self.follow_trial(ctx);
         if self.session.is_some() {

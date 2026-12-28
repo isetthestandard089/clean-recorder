@@ -108,6 +108,7 @@ Choose the platform under **Format**, and the video gets the right size:
 ## Sound and webcam
 
 - **Microphone** and **PC sound** have their own switches. Both end up in one audio track, which is silent if both are off, unless you choose separate tracks. Use headphones, otherwise the microphone picks up the PC sound again.
+- If the chosen microphone is not connected, the default one of Windows is used, and a line below the preview tells you so. As soon as you plug yours in again, it is back.
 - For PC sound, choose what is recorded:
   - **Only apps in the video**: apps set to **On launch** or **Open**, even while their window is closed. Apps set to **Hidden**, File Explorer and the sounds of Windows itself stay silent. Apps you add or remove while recording are heard or silent from then on.
   - **All sound**: everything Windows plays.

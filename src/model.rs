@@ -266,8 +266,9 @@ pub struct SoundConfig {
 }
 
 impl SoundConfig {
-    pub fn new(s: &Settings, apps: &[AppEntry]) -> Self {
-        Self { microphone: s.microphone().cloned(), system_audio: s.system_audio, sound_from: s.sound_from, volumes: Volumes::new(s, apps) }
+    /// `microphones`: the ones that are connected.
+    pub fn new(s: &Settings, microphones: &[Device], apps: &[AppEntry]) -> Self {
+        Self { microphone: s.microphone_among(microphones).cloned(), system_audio: s.system_audio, sound_from: s.sound_from, volumes: Volumes::new(s, apps) }
     }
 }
 
@@ -1451,9 +1452,28 @@ impl Settings {
         self.choose_displays(all, &list);
     }
 
-    /// The microphone to record, if it is switched on.
+    /// The chosen microphone, if it is switched on. Perhaps it is not connected.
     pub fn microphone(&self) -> Option<&Device> {
         self.audio.as_ref().filter(|_| self.mic)
+    }
+
+    /// The microphone that is really recorded. If the chosen one is missing, the first of `connected` takes its
+    /// place, the default one of Windows. The choice stays, so it is back as soon as it is plugged in.
+    pub fn microphone_among<'a>(&self, connected: &'a [Device]) -> Option<&'a Device> {
+        let chosen = self.microphone()?;
+        let same = connected.iter().find(|d| d.id == chosen.id);
+        // At another USB port Windows takes it for a new device.
+        same.or_else(|| connected.iter().find(|d| d.name == chosen.name)).or(connected.first())
+    }
+
+    /// What to tell if the chosen microphone is not the one that is recorded.
+    pub fn microphone_note(&self, connected: &[Device]) -> Option<String> {
+        let chosen = &self.microphone()?.name;
+        match self.microphone_among(connected) {
+            Some(d) if d.name == *chosen || self.audio.as_ref().is_some_and(|a| a.id == d.id) => None,
+            Some(d) => Some(format!("“{chosen}” is not connected. “{}” is used instead.", d.name)),
+            None => Some(format!("“{chosen}” is not connected. No microphone is recorded.")),
+        }
     }
 
     /// The files of a recording of these displays, still without background. Preview, estimate and recording
@@ -1805,6 +1825,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn another_microphone_is_used_if_the_chosen_one_is_missing() {
+        let mic = |id: &str, name: &str| Device { id: id.into(), name: name.into() };
+        let (usb, laptop) = (mic("usb", "USB Mic"), mic("laptop", "Laptop"));
+        let mut s = Settings { audio: Some(usb.clone()), mic: true, ..Default::default() };
+        let used = |s: &Settings, list: &[Device]| (SoundConfig::new(s, list, &[]).microphone, s.microphone_note(list));
+
+        assert_eq!(used(&s, &[laptop.clone(), usb.clone()]), (Some(usb.clone()), None));
+        let (d, note) = used(&s, std::slice::from_ref(&laptop));
+        assert_eq!((d, note.unwrap()), (Some(laptop.clone()), "“USB Mic” is not connected. “Laptop” is used instead.".into()));
+        assert_eq!(s.audio, Some(usb.clone()), "the choice stays");
+        // Without any microphone the recording works too, but says so.
+        let (d, note) = used(&s, &[]);
+        assert_eq!((d, note.unwrap()), (None, "“USB Mic” is not connected. No microphone is recorded.".into()));
+        // The same one at another port, and one with a new name.
+        let other_port = mic("usb.2", "USB Mic");
+        assert_eq!(used(&s, &[laptop.clone(), other_port.clone()]), (Some(other_port), None));
+        assert_eq!(used(&s, &[laptop.clone(), mic("usb", "Renamed")]), (Some(mic("usb", "Renamed")), None));
+        s.mic = false;
+        assert_eq!(used(&s, &[laptop]), (None, None));
+    }
+
+    #[test]
     fn output_size_keeps_ratio_and_is_even() {
         assert_eq!(Resolution::P1080.output_size(2560, 1440), (1920, 1080));
         assert_eq!(Resolution::Original.output_size(1920, 1200), (1920, 1200));
@@ -1987,7 +2029,7 @@ mod tests {
             apps: Vec::new(),
             taskbar: false,
             cursor: false,
-            sound: SoundConfig::new(&Settings::default(), &[]),
+            sound: SoundConfig::new(&Settings::default(), &[], &[]),
             separate_tracks: false,
             webcam: Webcam::default(),
             videos: Settings::default().videos(&all),
@@ -2543,7 +2585,7 @@ mod tests {
             apps: Vec::new(),
             taskbar: false,
             cursor: false,
-            sound: SoundConfig::new(&s, &[]),
+            sound: SoundConfig::new(&s, &[], &[]),
             separate_tracks: false,
             webcam: Webcam::default(),
             videos: s.videos(displays),
