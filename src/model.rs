@@ -282,6 +282,10 @@ impl Volumes {
         Self { microphone: s.mic_volume, pc: s.pc_volume, apps: changed.map(|a| (a.id.clone(), a.choice.volume)).collect() }
     }
 
+    pub fn muted(&self, app: &str) -> bool {
+        self.apps.get(app).is_some_and(|v| v.muted)
+    }
+
     /// Volume of an app; the one of all PC sound comes on top.
     pub fn app(&self, id: &str) -> f32 {
         self.apps.get(id).copied().unwrap_or_default().factor()
@@ -1786,8 +1790,10 @@ pub struct SessionConfig {
     pub cursor: bool,
     /// Volumes at the start; changes come through `Session::set_volumes`.
     pub sound: SoundConfig,
-    /// Cannot change while recording.
+    /// Microphone and apps as tracks in the video. Cannot change while recording.
     pub separate_tracks: bool,
+    /// A file for the microphone and for each app, in the `audio_folder`. Cannot change either.
+    pub every_app: bool,
     pub webcam: Webcam,
     /// Never empty. All of them have the same pictures per second, length and sound.
     pub videos: Vec<Video>,
@@ -1850,8 +1856,16 @@ pub enum SessionState {
     Countdown(u32),
     Running { seconds: u64, paused: bool, note: Option<String> },
     Finishing,
-    /// With the saved files; none after a test run.
-    Done(Result<Vec<PathBuf>, String>),
+    Done(Result<Saved, String>),
+}
+
+/// What a recording has left behind.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Saved {
+    /// The videos; none after a test run.
+    pub files: Vec<PathBuf>,
+    /// What went wrong with the audio files next to them.
+    pub note: Option<String>,
 }
 
 /// A running window for the preview, coordinates relative to its display (0..1).
@@ -2144,6 +2158,7 @@ mod tests {
             cursor: false,
             sound: SoundConfig::new(&Settings::default(), &[], &[]),
             separate_tracks: false,
+            every_app: false,
             webcam: Webcam::default(),
             videos: Settings::default().videos(&all),
             fps: 60,
@@ -2724,6 +2739,7 @@ mod tests {
             cursor: false,
             sound: SoundConfig::new(&s, &[], &[]),
             separate_tracks: false,
+            every_app: false,
             webcam: Webcam::default(),
             videos: s.videos(displays),
             fps: 60,

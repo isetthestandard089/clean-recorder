@@ -1,5 +1,6 @@
 //! Windows part: installed apps, clean desktop, window filter, recording.
 
+mod app_files;
 mod apps;
 mod audio;
 mod capture;

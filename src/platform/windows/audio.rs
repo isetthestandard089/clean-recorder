@@ -329,7 +329,7 @@ fn process_client(pid: u32) -> windows::core::Result<IAudioClient> {
 
 /// Whether Windows can record the sound of single apps.
 pub fn can_separate_apps() -> bool {
-    let own = Program { pid: std::process::id(), created: None, app: String::new(), name: String::new() };
+    let own = Program { pid: std::process::id(), created: None, ..Default::default() };
     let _com = ComMta::new();
     Connection::open(&Input::App(own)).is_ok()
 }
@@ -478,10 +478,19 @@ pub struct Block {
     /// Only with separate tracks: the microphone as it was recorded, and the PC sound with the volume of
     /// each app, but without the one for all PC sound. What is muted is silent here as well.
     pub separate: Option<[Vec<u8>; 2]>,
+    /// Only with files for every app: the sound of each one that is not silent, of the same length as `pcm`.
+    pub parts: Vec<Part>,
+}
+
+/// Sound of one app or of the microphone as it was recorded, without any volume. What is muted is silent.
+pub struct Part {
+    pub channel: Channel,
+    pub pcm: Vec<u8>,
+    /// More than the noise some programs play all the time.
+    pub heard: bool,
 }
 
 impl Block {
-    #[cfg(test)]
     pub fn end(&self) -> u64 {
         self.start + (self.pcm.len() / BLOCK) as u64
     }
@@ -511,6 +520,40 @@ struct Waiting {
     volume: Fader,
     /// The same for the separate track.
     apart: Fader,
+    /// The same for the file of its own, where it is only on or off.
+    own: Fader,
+    /// Already part of the source of this app: not in the mix once more.
+    within: Option<String>,
+    /// Whose file the sound belongs to, in the order of `pcm`: number of values and channel. `None`: nobody's.
+    owners: VecDeque<(usize, Option<Channel>)>,
+}
+
+impl Waiting {
+    /// Adds the next values to the files they belong to.
+    fn share(&mut self, have: usize, n: usize, files: &mut BTreeMap<Channel, Vec<i32>>) {
+        let raw = &self.pcm.make_contiguous()[..have];
+        let mut at = 0;
+        while at < have {
+            let (left, owner) = self.owners.front_mut().map_or((have - at, None), |(left, owner)| (*left, owner.clone()));
+            let end = have.min(at + left);
+            let volumes: Vec<f32> = (at..end).step_by(2).map(|_| self.own.next()).collect();
+            if let Some(channel) = owner {
+                let to = files.entry(channel).or_insert_with(|| vec![0; n]);
+                for (i, volume) in (at..end).step_by(2).zip(volumes) {
+                    for k in i..(i + 2).min(end) {
+                        to[k] += scaled(raw[k], volume);
+                    }
+                }
+            }
+            if let Some((left, _)) = self.owners.front_mut() {
+                *left -= end - at;
+                if *left == 0 {
+                    self.owners.pop_front();
+                }
+            }
+            at = end;
+        }
+    }
 }
 
 /// Remembers for a moment how loud a channel was. It is shown a little later than it was mixed: the
@@ -628,6 +671,10 @@ impl Loop {
 pub struct Mixer {
     /// Also make the separate tracks.
     pub separate: bool,
+    /// Also make a part for the file of every app. Only sound that was assigned with `assign` gets into it.
+    pub files: bool,
+    /// Several processes of an app can be too loud together.
+    file_limiters: BTreeMap<Channel, Limiter>,
     waiting: BTreeMap<usize, Waiting>,
     /// Volume of all PC sound, on top of the volume of each source.
     pc: Fader,
@@ -646,6 +693,8 @@ impl Mixer {
             waiting: BTreeMap::new(),
             pc: Fader::new(),
             separate: false,
+            files: false,
+            file_limiters: BTreeMap::new(),
             limiter: Limiter { gain: 1.0 },
             apps_limiter: Limiter { gain: 1.0 },
             meters: BTreeMap::new(),
@@ -656,7 +705,29 @@ impl Mixer {
 
     /// From now on the track waits for sound from this source.
     pub fn start(&mut self, source: usize) {
-        self.waiting.insert(source, Waiting { pcm: VecDeque::new(), channel: Channel::Microphone, volume: Fader::new(), apart: Fader::new() });
+        let (pcm, owners) = (VecDeque::new(), VecDeque::new());
+        let [volume, apart, own] = [(); 3].map(|_| Fader::new());
+        self.waiting.insert(source, Waiting { pcm, channel: Channel::Microphone, volume, apart, own, within: None, owners });
+    }
+
+    /// `within`: the source is already heard as part of this app.
+    pub fn set_within(&mut self, source: usize, within: Option<String>) {
+        if let Some(w) = self.waiting.get_mut(&source) {
+            w.within = within;
+        }
+    }
+
+    /// Whose file everything belongs to that was added since the last call. It stays like that, even if the
+    /// source belongs to another app before it is written.
+    pub fn assign(&mut self, source: usize, owner: Option<Channel>) {
+        if let Some(w) = self.waiting.get_mut(&source).filter(|_| self.files) {
+            let new = w.pcm.len() - w.owners.iter().map(|o| o.0).sum::<usize>();
+            match w.owners.back_mut() {
+                Some((n, last)) if *last == owner => *n += new,
+                _ if new > 0 => w.owners.push_back((new, owner)),
+                _ => {}
+            }
+        }
     }
 
     pub fn set_channel(&mut self, source: usize, channel: Channel) {
@@ -675,8 +746,14 @@ impl Mixer {
                 Channel::App(id) => (v.app(id), v.app(id) * unless(v.pc.muted)),
                 Channel::Pc | Channel::Mix => (1.0, unless(v.pc.muted)),
             };
+            let own = match &w.channel {
+                Channel::Microphone => v.microphone.muted,
+                Channel::App(id) => v.pc.muted || v.muted(id) || w.within.as_ref().is_some_and(|a| v.muted(a)),
+                Channel::Pc | Channel::Mix => v.pc.muted,
+            };
             w.volume.set(volume);
             w.apart.set(apart);
+            w.own.set(unless(own));
         }
     }
 
@@ -726,8 +803,16 @@ impl Mixer {
         let mut sums: BTreeMap<Channel, Vec<i32>> = BTreeMap::from([(Channel::Mix, vec![0; n])]);
         // Microphone and apps.
         let mut separate = self.separate.then(|| [vec![0i32; n], vec![0; n]]);
+        let mut files = BTreeMap::new();
         for (source, w) in &mut self.waiting {
             let have = w.pcm.len().min(n);
+            if self.files {
+                w.share(have, n, &mut files);
+            }
+            if w.within.is_some() {
+                w.pcm.drain(..have);
+                continue;
+            }
             if let Some(t) = &mut self.tape {
                 let (a, b) = w.pcm.as_slices();
                 let a = &a[..a.len().min(have)];
@@ -779,8 +864,14 @@ impl Mixer {
             let microphone = microphone.into_iter().map(|v| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16).collect();
             [bytes(microphone), bytes(self.apps_limiter.run(&apps))]
         });
+        files.retain(|_, sum| sum.iter().any(|v| *v != 0));
+        let parts = files.into_iter().map(|(channel, sum)| {
+            let sum = self.file_limiters.entry(channel.clone()).or_insert(Limiter { gain: 1.0 }).run(&sum);
+            Part { channel, heard: sum.iter().any(|v| v.unsigned_abs() > Meter::SILENCE), pcm: bytes(sum) }
+        });
+        let parts = parts.collect();
         self.written += (n * 2 / BLOCK) as u64;
-        Some(Block { start, pcm, separate })
+        Some(Block { start, pcm, separate, parts })
     }
 
     /// `at`: position in the track, in frames.
@@ -955,7 +1046,7 @@ pub mod tests {
     fn sound_per_app_is_in_sync() {
         let _com = ComMta::new();
         assert!(can_separate_apps());
-        let own = Program { pid: std::process::id(), created: None, app: String::new(), name: String::new() };
+        let own = Program { pid: std::process::id(), created: None, ..Default::default() };
         // Keeps the output running; its start would take a moment.
         let _idle = Tone::play();
         let sources = [Connection::open(&Input::App(own)).unwrap(), Connection::open(&Input::System).unwrap()];
@@ -1091,6 +1182,86 @@ pub mod tests {
             m.add(source, &Packet { start: m.written, ..packet(&[v; 4800]) });
         }
         assert_eq!(ends(&m.take(false, 0).unwrap()), [2000, 1000, 2000]);
+    }
+
+    /// The files have the original level: sliders change only the mix, but muted is silent.
+    #[test]
+    fn files_of_apps_have_no_volume() {
+        use crate::model::Volume;
+        let volume = |percent| Volume { percent, muted: false };
+        let muted = Volume { percent: 100, muted: true };
+        let app = |id: &str| Channel::App(id.into());
+        let mut m = Mixer::new();
+        m.files = true;
+        // Two processes of app a; app c runs inside of app b, which is only in the mix.
+        for (source, channel) in [Channel::Microphone, app("a"), app("a"), app("b"), app("c")].into_iter().enumerate() {
+            m.start(source);
+            m.set_channel(source, channel);
+        }
+        m.set_within(4, Some("b".into()));
+        let mut play = |microphone, pc, a, b, c| {
+            m.set_volumes(&Volumes { microphone, pc, apps: [("a".into(), a), ("b".into(), b), ("c".into(), c)].into() });
+            for (source, v) in [1000i16, 2000, 3000, 7000, 5000].into_iter().enumerate() {
+                m.add(source, &Packet { start: m.written, ..packet(&[v; 4800]) });
+                m.assign(source, [Some(Channel::Microphone), Some(app("a")), Some(app("a")), None, Some(app("c"))][source].clone());
+            }
+            let b = m.take(false, 0).unwrap();
+            assert!(b.parts.iter().all(|p| p.pcm.len() == b.pcm.len()));
+            let end = |pcm: &[u8]| i16::from_le_bytes(pcm[pcm.len() - BLOCK..][..2].try_into().unwrap());
+            let of = |c: Channel| b.parts.iter().find(|p| p.channel == c).map(|p| end(&p.pcm));
+            assert_eq!(of(app("b")), None);
+            (end(&b.pcm), of(Channel::Microphone), of(app("a")), of(app("c")))
+        };
+        let full = volume(100);
+        let all = (Some(1000), Some(5000), Some(5000));
+        let with = |mix, (m, a, c): (Option<i16>, Option<i16>, Option<i16>)| (mix, m, a, c);
+        assert_eq!(play(full, full, full, full, full), with(13_000, all));
+        assert_eq!(play(volume(50), volume(50), volume(20), full, volume(10)), with(500 + 500 + 3500, all));
+        assert_eq!(play(volume(0), volume(0), full, full, full), with(0, all));
+        // Muting fades out first, so a part is there once more.
+        play(muted, full, muted, full, full);
+        assert_eq!(play(muted, full, muted, full, full), (7000, None, None, Some(5000)));
+        play(full, full, full, muted, full);
+        assert_eq!(play(full, full, full, muted, full), (6000, Some(1000), Some(5000), None));
+        play(full, muted, full, full, full);
+        assert_eq!(play(full, muted, full, full, full), (1000, Some(1000), None, None));
+    }
+
+    /// Several processes of an app together must not crackle, and sound stays with the app it was assigned to.
+    #[test]
+    fn files_of_apps_are_limited_and_keep_their_owner() {
+        let app = |id: &str| Some(Channel::App(id.into()));
+        let mut m = Mixer::new();
+        m.files = true;
+        for source in 0..2 {
+            m.start(source);
+            m.set_channel(source, Channel::App("a".into()));
+            m.add(source, &packet(&[30_000; 960]));
+            m.assign(source, app("a"));
+        }
+        let b = m.take(false, 0).unwrap();
+        let all = |pcm: &[u8], v: i16| pcm.chunks_exact(2).all(|x| i16::from_le_bytes([x[0], x[1]]).abs_diff(v) < 2);
+        assert!(b.parts.len() == 1 && b.parts[0].heard && all(&b.parts[0].pcm, i16::MAX));
+        // Assigned to a, to nobody, and then the source belongs to b, all before it is written.
+        let mut m = Mixer::new();
+        m.files = true;
+        m.start(0);
+        for (v, owner) in [(100, app("a")), (200, None), (300, app("b"))] {
+            m.add(0, &Packet { start: m.written + (v as u64 / 100 - 1) * 480, ..packet(&[v; 960]) });
+            m.assign(0, owner);
+        }
+        m.set_channel(0, Channel::App("b".into()));
+        let b = m.take(false, 0).unwrap();
+        let values = |pcm: &[u8]| pcm.chunks_exact(BLOCK * 480).map(|x| i16::from_le_bytes([x[1916], x[1917]])).collect::<Vec<_>>();
+        assert_eq!(values(&b.pcm), [100, 200, 300]);
+        assert_eq!(b.parts.iter().map(|p| (p.channel.clone(), values(&p.pcm))).collect::<Vec<_>>(), [
+            (app("a").unwrap(), vec![100, 0, 0]),
+            (app("b").unwrap(), vec![0, 0, 300]),
+        ]);
+        // Without files there are no parts.
+        m.files = false;
+        m.add(0, &Packet { start: m.written, ..packet(&[100; 960]) });
+        assert!(m.take(false, 0).unwrap().parts.is_empty());
     }
 
     /// Sources come, go and pause; at the end some have more than others.

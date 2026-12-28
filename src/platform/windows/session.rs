@@ -479,7 +479,7 @@ fn bring_to(w: HWND, areas: &[RECT]) {
 struct Recorder {
     control: Arc<capture::Control>,
     progress: Arc<Mutex<capture::Progress>>,
-    thread: JoinHandle<Result<(), String>>,
+    thread: JoinHandle<Result<Option<String>, String>>,
 }
 
 type Note = Option<(String, Instant)>;
@@ -514,7 +514,7 @@ fn raise(w: HWND) {
     }
 }
 
-fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Result<Vec<PathBuf>, String> {
+fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Result<Saved, String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -713,7 +713,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
         let t = begin.elapsed();
         if t < countdown {
             if stop {
-                break Ok(Vec::new());
+                break Ok(Saved::default());
             }
             let left = 3 - t.as_secs() as u32;
             set_state(shared, ctx, SessionState::Countdown(left));
@@ -721,7 +721,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
         }
         if cfg.output.is_empty() {
             if stop {
-                break Ok(Vec::new());
+                break Ok(Saved::default());
             }
             let seconds = (t - countdown).as_secs();
             let note = note.as_ref().map(|n| n.0.clone()).or_else(|| shared.webcam.error().filter(|_| shared.webcam.get().on));
@@ -747,7 +747,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
                 wait();
             }
             break match rec.thread.join() {
-                Ok(Ok(())) => Ok(cfg.output.clone()),
+                Ok(Ok(note)) => Ok(Saved { files: cfg.output.clone(), note }),
                 Ok(Err(e)) => Err(e),
                 Err(_) => Err("The recording stopped because of an internal error.".into()),
             };
@@ -825,6 +825,7 @@ mod tests {
             cursor: false,
             sound: SoundConfig::new(&Settings::default(), &[], &[]),
             separate_tracks: false,
+            every_app: false,
             webcam: Webcam::default(),
             videos: Settings::default().videos(&display::monitors()),
             fps: 60,

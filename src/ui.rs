@@ -893,6 +893,7 @@ impl App {
             videos,
             sound: SoundConfig::new(s, &self.devices, &self.apps),
             separate_tracks: s.tracks() == Tracks::MicAndApps,
+            every_app: s.tracks() == Tracks::EveryApp,
             graphics: s.graphics.clone(),
             webcam: s.webcam.clone(),
             label_dark: scenery.dark,
@@ -1043,7 +1044,7 @@ impl App {
         self.session = Some(Session::start(cfg, ctx.clone()));
     }
 
-    fn finish(&mut self, ctx: &egui::Context, result: Result<Vec<PathBuf>, String>) {
+    fn finish(&mut self, ctx: &egui::Context, result: Result<Saved, String>) {
         let webcam = self.session.take().map(|s| s.webcam());
         if let Some((settings, choices)) = self.before.take() {
             if settings.wallpaper != self.settings.wallpaper {
@@ -1063,15 +1064,23 @@ impl App {
         self.scenery = None;
         self.search.clear();
         self.msg = match result {
-            Ok(files) if files.is_empty() => Message::info("Test run finished. Nothing was recorded."),
-            Ok(mut files) => {
+            Ok(saved) if saved.files.is_empty() => Message::info("Test run finished. Nothing was recorded."),
+            Ok(Saved { mut files, note }) => {
                 let names: Vec<_> = files.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy()).collect();
-                let side = if side_files(&files[0]).iter().all(|f| f.exists()) { ", microphone and apps as .m4a files next to it" } else { "" };
+                let folder = audio_folder(&files);
+                let side = if side_files(&files[0]).iter().all(|f| f.exists()) {
+                    ", microphone and apps as .m4a files next to it".to_string()
+                } else if folder.exists() {
+                    format!(", audio files in the folder {}", folder.file_name().unwrap_or_default().to_string_lossy())
+                } else {
+                    String::new()
+                };
                 let text = match &names[..] {
                     [one] => format!("Saved: {one}{side}"),
                     [first, rest @ ..] => format!("Saved {} videos: {first} and {} more{side}", names.len(), rest.len()),
                     [] => String::new(),
                 };
+                let text = [Some(text), note].into_iter().flatten().collect::<Vec<_>>().join(". ");
                 Message { file: Some(files.swap_remove(0)), ..Message::info(text) }
             }
             Err(e) => Message::error(e),

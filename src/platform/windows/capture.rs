@@ -3,11 +3,12 @@
 //! The picture runs at a constant frame rate. If a window shows up that must not be in the
 //! video, the last clean frame stays until the window is gone.
 
+use super::app_files::AppFiles;
 use super::audio::{self, Block, Channel, Input, Mixer, Packet, Recorder};
 use super::clock::Clock;
-use super::filter::{Filter, Program};
+use super::filter::{Filter, Program, settle};
 use super::webcam::{CameraFrame, LiveWebcam};
-use crate::model::{ALL_SOUND_HINT, AUDIO_BITRATE, AUDIO_TRACKS, AppSound, FrameLayout, LOST_TRACKS_HINT, Levels, MonitorInfo, SIDE_FILES_HINT, SessionConfig, SoundConfig, SoundFrom, Trial, Video, VideoLayout, VideoSpec, Volumes, Webcam, side_files};
+use crate::model::{ALL_SOUND_HINT, AUDIO_BITRATE, AUDIO_TRACKS, AppSound, FrameLayout, LOST_TRACKS_HINT, Levels, MonitorInfo, SIDE_FILES_HINT, SessionConfig, SoundConfig, SoundFrom, Trial, Video, VideoLayout, VideoSpec, Volumes, Webcam, audio_folder, side_files};
 use image::RgbaImage;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -647,7 +648,7 @@ fn first_that_works<T, E>(tracks: usize, mut attempt: impl FnMut(bool, usize) ->
     result
 }
 
-fn write_pcm(sink: &IMFSinkWriter, stream: u32, start: u64, pcm: &[u8]) -> windows::core::Result<()> {
+pub fn write_pcm(sink: &IMFSinkWriter, stream: u32, start: u64, pcm: &[u8]) -> windows::core::Result<()> {
     unsafe {
         let buf = MFCreateMemoryBuffer(pcm.len() as u32)?;
         let mut data = std::ptr::null_mut();
@@ -666,7 +667,7 @@ fn write_pcm(sink: &IMFSinkWriter, stream: u32, start: u64, pcm: &[u8]) -> windo
 }
 
 /// An audio file with one track, on the same time as the video.
-fn audio_file(path: &Path) -> windows::core::Result<(IMFSinkWriter, u32)> {
+pub fn audio_file(path: &Path) -> windows::core::Result<(IMFSinkWriter, u32)> {
     unsafe {
         let mut attrs = None;
         MFCreateAttributes(&mut attrs, 1)?;
@@ -1080,10 +1081,15 @@ impl Watch {
         std::thread::spawn(move || {
             let _com = audio::ComMta::new();
             let separate = audio::can_separate_apps();
+            let mut before = Vec::new();
             loop {
                 // First the time, then the check: later sound is not confirmed yet.
                 let until = frames(&clock);
-                let (programs, apps) = separate.then(|| filter.listen()).unzip();
+                let (mut programs, apps) = separate.then(|| filter.listen()).unzip();
+                if let Some(now) = &mut programs {
+                    settle(&before, now, until);
+                    before.clone_from(now);
+                }
                 *out.lock().unwrap() = Some(Check { until, programs, apps: apps.unwrap_or_default() });
                 if !separate || stopped.recv_timeout(Self::PAUSE) != Err(RecvTimeoutError::Timeout) {
                     return;
@@ -1125,6 +1131,8 @@ pub struct Sound {
     check: Option<Check>,
     /// Sources that are just being closed.
     closing: Vec<JoinHandle<()>>,
+    /// Gets the sound of every app.
+    files: Option<AppFiles>,
 }
 
 impl Sound {
@@ -1142,14 +1150,21 @@ impl Sound {
             watch: None,
             check: None,
             closing: Vec::new(),
+            files: None,
         };
         s.change(cfg);
         s
     }
 
-    /// Before the recording: waits for the devices and reports errors.
+    #[cfg(test)]
     fn open(cfg: &SoundConfig, clock: &Arc<Clock>, filter: &Arc<Filter>) -> Res<Self> {
+        Self::open_for(cfg, clock, filter, false)
+    }
+
+    /// Before the recording: waits for the devices and reports errors. `files`: every app gets one of its own.
+    fn open_for(cfg: &SoundConfig, clock: &Arc<Clock>, filter: &Arc<Filter>, files: bool) -> Res<Self> {
         let mut s = Self::new(cfg, clock, filter);
+        s.mixer.files = files;
         let begin = Instant::now();
         loop {
             s.follow();
@@ -1197,7 +1212,10 @@ impl Sound {
     fn wanted(&self) -> Vec<Input> {
         let mut out: Vec<Input> = self.microphone.iter().cloned().collect();
         match &self.check {
-            Some(Check { programs: Some(list), .. }) => out.extend(list.iter().cloned().map(Input::App)),
+            Some(Check { programs: Some(list), .. }) => {
+                // An app inside of another one is needed only for its own file.
+                out.extend(list.iter().filter(|p| p.within.is_none() || self.mixer.files).cloned().map(Input::App))
+            }
             Some(Check { programs: None, .. }) => out.push(Input::System),
             None if self.everything => out.push(Input::System),
             None => {}
@@ -1258,7 +1276,13 @@ impl Sound {
     }
 
     pub fn error(&self) -> Option<String> {
-        self.tracks.iter().find_map(Track::error)
+        self.tracks.iter().filter(|t| t.only_for_file().is_none()).find_map(Track::error)
+    }
+
+    /// Problems that concern only the files of the apps.
+    fn file_hint(&self) -> Option<String> {
+        let failed = self.tracks.iter().filter(|t| matches!(t.state, Sounding::Failed(_))).find_map(Track::only_for_file);
+        failed.map(|name| format!("Cannot record {name} by itself. Its sound is only in the video.")).or_else(|| self.files.as_ref()?.problem())
     }
 
     fn hint(&self) -> Option<&'static str> {
@@ -1279,11 +1303,17 @@ impl Sound {
                 Input::System => Channel::Pc,
                 Input::App(p) => Channel::App(p.app.clone()),
             };
-            self.mixer.set_channel(t.id, channel);
+            let (within, own_from) = match &t.input {
+                Input::App(p) => (p.within.clone(), p.own_from),
+                _ => (None, Some(0)),
+            };
+            self.mixer.set_channel(t.id, channel.clone());
+            self.mixer.set_within(t.id, within);
             t.held.extend(r.packets.try_iter());
             let until = if matches!(t.input, Input::App(_)) { confirmed } else { u64::MAX };
             while let Some(p) = t.held.pop_front_if(|p| p.end() <= until) {
                 self.mixer.add(t.id, &p);
+                self.mixer.assign(t.id, own_from.filter(|from| p.start >= *from).map(|_| channel.clone()));
             }
         }
         self.mixer.set_volumes(&self.volumes);
@@ -1311,7 +1341,11 @@ impl Sound {
 
     /// The same sound for every file.
     fn write<'a>(&mut self, mut writers: impl Iterator<Item = &'a Writer>, rest: bool) -> Res<()> {
-        self.next(rest).map_or(Ok(()), |p| writers.try_for_each(|w| w.write_audio(&p)))
+        let Some(mut p) = self.next(rest) else { return Ok(()) };
+        if let Some(f) = &self.files {
+            f.write(p.start, p.end(), std::mem::take(&mut p.parts));
+        }
+        writers.try_for_each(|w| w.write_audio(&p))
     }
 
     fn finish(&mut self) {
@@ -1322,9 +1356,13 @@ impl Sound {
             }
         }
         // One last check confirms the end of the recording.
-        self.watch = None;
+        if let Some(w) = self.watch.take() {
+            self.check = w.latest.lock().unwrap().clone().or(self.check.take());
+        }
         if let Some(Check { until, programs: Some(list), .. }) = &mut self.check {
-            (*until, *list) = (u64::MAX, self.filter.audible());
+            let mut now = self.filter.audible();
+            settle(list, &mut now, u64::MAX);
+            (*until, *list) = (u64::MAX, now);
             self.update_tracks(false);
         }
     }
@@ -1347,6 +1385,14 @@ impl Track {
     fn close(self) {
         if let Sounding::Opening(rx) = &self.state {
             drop(rx.recv());
+        }
+    }
+
+    /// Name of the app if it is heard as part of another one already.
+    fn only_for_file(&self) -> Option<&str> {
+        match &self.input {
+            Input::App(p) if p.within.is_some() => Some(&p.name),
+            _ => None,
         }
     }
 
@@ -1396,21 +1442,22 @@ fn names(paths: &[PathBuf]) -> String {
     }
 }
 
-/// Records all videos of `cfg` into the files of `cfg.output`.
+/// Records all videos of `cfg` into the files of `cfg.output`. Returns what the user should know about the
+/// audio files next to them.
 pub fn record(
     cfg: &SessionConfig,
     filter: &Arc<Filter>,
     webcam: &LiveWebcam,
     control: &Control,
     progress: &Mutex<Progress>,
-) -> Res<()> {
+) -> Res<Option<String>> {
     let _rt = Runtime::new()?;
     let gpu = Gpu::new(cfg.graphics.as_deref())?;
     let mut screens = cfg.displays.iter().map(|d| Screen::open(&gpu, &d.monitor, cfg.cursor)).collect::<Res<Vec<_>>>()?;
     let several = screens.len() > 1;
     let mut videos = cfg.videos.clone();
     let clock = Arc::new(Clock::default());
-    let mut sound = Sound::open(&cfg.sound, &clock, filter)?;
+    let mut sound = Sound::open_for(&cfg.sound, &clock, filter, cfg.every_app)?;
     sound.mixer.separate = cfg.separate_tracks;
     let remove = || {
         for p in &cfg.output {
@@ -1438,6 +1485,11 @@ pub fn record(
                 return Err(e);
             }
         }
+    }
+
+    if cfg.every_app {
+        let names = cfg.apps.iter().map(|a| (a.id.clone(), a.name.clone())).collect();
+        sound.files = Some(AppFiles::start(audio_folder(&cfg.output), names));
     }
 
     let opened = Instant::now();
@@ -1552,7 +1604,7 @@ pub fn record(
         }
         let position = clock.position(Instant::now()).unwrap_or(0.0);
         let writing = films.iter().find_map(|f| f.writer.hint.get());
-        let hints: Vec<&str> = [sound.hint(), writing].into_iter().flatten().collect();
+        let hints: Vec<String> = [sound.hint(), writing].into_iter().flatten().map(String::from).chain(sound.file_hint()).collect();
         let hint = (!hints.is_empty()).then(|| hints.join(" "));
         *progress.lock().unwrap() = Progress { seconds: position as u64, paused, note: note.or_else(|| sound.error()), hint };
         if paused {
@@ -1579,12 +1631,16 @@ pub fn record(
         remove();
         return result.and(Err("The recording was stopped before the first frame arrived.".into()));
     }
+    // They are finished in the background meanwhile.
+    let mut files = sound.files.take();
+    files.iter_mut().for_each(AppFiles::end);
     // Each file is finished, even if there is a problem with another one.
     let done = films.into_iter().zip(&cfg.output).map(|(f, path)| f.writer.finish(path)).fold(Ok(()), |all: Res<()>, one| all.and(one));
+    let problem = files.and_then(AppFiles::finish);
     match (result, done) {
         (Err(e), Ok(())) => Err(format!("{e}. What was recorded until then is in {}.", names(&cfg.output))),
         (Err(e), Err(_)) | (Ok(()), Err(e)) => Err(e),
-        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Ok(())) => Ok(problem),
     }
 }
 
@@ -1607,6 +1663,7 @@ mod tests {
             cursor: false,
             sound: SoundConfig { microphone: None, system_audio: true, sound_from: SoundFrom::All, volumes: Volumes::default() },
             separate_tracks: false,
+            every_app: false,
             webcam: Webcam::default(),
             videos: vec![Video {
                 displays: vec![0],
@@ -1976,7 +2033,7 @@ mod tests {
     #[test]
     fn volumes_change_without_opening_anything_again() {
         let volume = |percent| Volume { percent, muted: false };
-        let program = |pid, app: &str| Program { pid, created: Some(1), app: app.into(), name: "Same name".into() };
+        let program = |pid, app: &str| Program { pid, created: Some(1), app: app.into(), name: "Same name".into(), ..Default::default() };
         let clock = Arc::new(Clock::default());
         let mut cfg = config(Format::Square, Fit::Whole);
         cfg.sound.system_audio = false;
@@ -2028,7 +2085,7 @@ mod tests {
     /// Sound that arrived after the last check waits for the next one.
     #[test]
     fn unconfirmed_sound_is_held_back() {
-        let program = |pid| Program { pid, created: Some(1), app: "app".into(), name: "App".into() };
+        let program = |pid| Program { pid, created: Some(1), app: "app".into(), name: "App".into(), ..Default::default() };
         let clock = Arc::new(Clock::default());
         let mut cfg = config(Format::Square, Fit::Whole);
         cfg.sound.system_audio = false;
@@ -2057,6 +2114,121 @@ mod tests {
         assert_eq!(s.hint(), None);
         s.check = Some(Check { until: 0, programs: None, apps: BTreeMap::new() });
         assert!(s.wanted() == [Input::System] && s.hint().is_some());
+    }
+
+    /// Sound of a launcher goes to its file only while no other app runs inside of it, and never what was
+    /// played between two checks of which only one says so.
+    #[test]
+    fn unclear_sound_is_in_no_file() {
+        let clock = Arc::new(Clock::default());
+        let mut cfg = config(Format::Square, Fit::Whole);
+        cfg.sound.system_audio = false;
+        let mut s = Sound::open_for(&cfg.sound, &clock, &Arc::new(Filter::new(&[])), true).unwrap();
+        let program = |pid, own, within: Option<&str>| Program {
+            pid,
+            created: Some(1),
+            app: if pid == 1 { "launcher" } else { "game" }.into(),
+            own_from: own,
+            within: within.map(String::from),
+            ..Default::default()
+        };
+        let mut senders = Vec::new();
+        for id in [1, 2] {
+            let (tx, packets) = channel();
+            senders.push(tx);
+            s.tracks.push(Track { id, input: Input::App(program(id as u32, None, None)), state: Sounding::On(Recorder::fake(packets)), held: VecDeque::new() });
+            s.mixer.start(id);
+        }
+        s.next_id = 3;
+        let mut before = Vec::new();
+        let mut start = 0;
+        // 0.2 s each: values of the launcher and of the game, and what the check at the end of it says.
+        let mut play = |launcher: i16, mut now: Vec<Program>| {
+            for (tx, v) in senders.iter().zip([launcher, 2000]) {
+                for i in 0..20 {
+                    let _ = tx.send(Packet { start: start + i * 480, pcm: v.to_le_bytes().repeat(960) });
+                }
+            }
+            start += 9600;
+            settle(&before, &mut now, start);
+            before.clone_from(&now);
+            s.check = Some(Check { until: start, programs: Some(now), apps: BTreeMap::new() });
+            let b = s.next(false).unwrap();
+            assert_eq!(b.end(), start);
+            let first = |pcm: &[u8]| i16::from_le_bytes([pcm[0], pcm[1]]);
+            let last = |pcm: &[u8]| i16::from_le_bytes([pcm[pcm.len() - 2], pcm[pcm.len() - 1]]);
+            let of = |id: &str| b.parts.iter().find(|p| p.channel == Channel::App(id.into())).map(|p| (first(&p.pcm), last(&p.pcm)));
+            (last(&b.pcm), of("launcher"), of("game"))
+        };
+        let (alone, both) = (program(1, Some(0), None), program(1, None, None));
+        let game = program(2, Some(0), Some("launcher"));
+        // The first check says nothing about what was played before it.
+        play(1000, vec![alone.clone(), game.clone()]);
+        // The game is not in the mix a second time.
+        assert_eq!(play(3000, vec![both.clone(), game.clone()]), (3000, None, Some((2000, 2000))));
+        assert_eq!(play(3000, vec![both, game.clone()]), (3000, None, Some((2000, 2000))));
+        // The game is no longer inside: neither the sound since the last check nor what comes a little late.
+        assert_eq!(play(1000, vec![alone.clone(), game.clone()]).1, None);
+        assert_eq!(play(1000, vec![alone.clone(), game.clone()]).1, Some((0, 1000)));
+        assert_eq!(play(1000, vec![alone, game]).1, Some((1000, 1000)));
+    }
+
+    /// Three programs with different tones: two apps, and a hidden one that the second app has started. Each
+    /// file has only its own tone, the video both. A third app runs inside of the first one and is heard there.
+    #[test]
+    #[ignore]
+    fn every_app_has_its_own_file() {
+        let _rt = Runtime::new().unwrap();
+        let dir = std::env::temp_dir().join("clean-recorder-test").join("Every app");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = config(Format::Square, Fit::Whole);
+        cfg.sound.sound_from = SoundFrom::Apps;
+        cfg.sound.volumes.apps.insert("alone".into(), Volume { percent: 50, muted: false });
+        let list = [("alone", WindowMode::Open), ("launcher", WindowMode::Open), ("game", WindowMode::Launchable), ("blocked", WindowMode::Open), ("secret", WindowMode::Off)];
+        cfg.apps = list.map(|(folder, window)| player(folder, window)).to_vec();
+        let _players = [
+            Player::start("alone", 700, None),
+            Player::start("launcher", 1100, Some(("game", 1700))),
+            Player::start("blocked", 2600, Some(("secret", 2900))),
+        ];
+        std::thread::sleep(Duration::from_millis(1000));
+        let clock = Arc::new(Clock::default());
+        let mut sound = Sound::open_for(&cfg.sound, &clock, &Arc::new(Filter::new(&cfg.apps)), true).unwrap();
+        let names = cfg.apps.iter().map(|a| (a.id.clone(), a.name.clone())).collect();
+        sound.files = Some(AppFiles::start(dir.clone(), names));
+        clock.run(Instant::now());
+        let mut mix = Vec::new();
+        let mut take = |sound: &mut Sound, rest| {
+            if let Some(b) = sound.next(rest) {
+                sound.files.as_ref().unwrap().write(b.start, b.end(), b.parts);
+                mix.extend(b.pcm);
+            }
+        };
+        while clock.position(Instant::now()).unwrap() < 3.0 {
+            take(&mut sound, false);
+            assert_eq!((sound.error(), sound.file_hint()), (None, None));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        clock.pause(Instant::now());
+        sound.finish();
+        take(&mut sound, true);
+        assert_eq!(sound.files.take().unwrap().finish(), None);
+        let mut found: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        found.sort();
+        let second = audio::RATE as usize * audio::BLOCK;
+        let levels = |pcm: &[u8]| [700.0, 1100.0, 1700.0, 2600.0, 2900.0].map(|hz| audio::tests::level(&pcm[second..second * 2], hz));
+        println!("Mix: {:.1?}", levels(&mix));
+        // The launcher cannot be separated from its game, and the hidden app leaves no trace.
+        assert_eq!(found, ["alone.m4a", "game.m4a"]);
+        for (name, own) in [("alone.m4a", 0), ("game.m4a", 2)] {
+            let (first, pcm) = read_audio(&dir.join(name)).remove(0);
+            println!("{name}: from {first} s, {:.3} s, {:.1?}", pcm.len() as f64 / second as f64, levels(&pcm));
+            assert!(first == 0.0 && pcm.len().abs_diff(mix.len()) <= 1024 * audio::BLOCK);
+            assert!(levels(&pcm).iter().enumerate().all(|(i, l)| if i == own { *l > 50.0 } else { *l < 2.0 }));
+        }
+        let [alone, launcher, game, blocked, secret] = levels(&mix);
+        assert!((25.0..40.0).contains(&alone) && launcher > 50.0 && game > 50.0 && blocked < 1.0 && secret < 1.0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Writes one video per shape with a pause in the middle, to check with a player:
