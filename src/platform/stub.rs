@@ -203,6 +203,9 @@ impl Session {
     pub fn webcam(&self) -> Webcam {
         self.webcam.clone()
     }
+    pub fn camera_aspect(&self) -> Option<f32> {
+        None
+    }
     pub fn set_webcam(&mut self, w: Webcam) {
         self.webcam = w;
     }

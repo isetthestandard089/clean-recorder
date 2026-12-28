@@ -90,6 +90,10 @@ impl Session {
     pub fn webcam(&self) -> Webcam {
         self.shared.webcam.get()
     }
+    /// Width to height of the camera picture, as soon as there is one.
+    pub fn camera_aspect(&self) -> Option<f32> {
+        self.shared.webcam.frame().map(|f| f.w as f32 / f.h as f32)
+    }
     pub fn set_webcam(&mut self, w: Webcam) {
         self.shared.webcam.change(|x| *x = w);
     }

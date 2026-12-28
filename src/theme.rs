@@ -370,6 +370,44 @@ pub fn ring(p: &Painter, center: Pos2, radius: f32, width: f32, from: f32, to: f
     p.circle_filled(at(from + share), width / 2.0, color);
 }
 
+/// Rectangle with corners of any radius, filled with a picture or with one color, with a soft edge.
+/// `part`: the visible part of the picture; from right to left for a mirror.
+pub fn cutout(p: &Painter, rect: Rect, radius: f32, picture: Option<&egui::TextureHandle>, part: Rect, color: Color32) {
+    let soft = 0.5 / p.pixels_per_point();
+    let mut mesh = egui::Mesh::with_texture(picture.map_or_else(Default::default, |t| t.id()));
+    let mut add = |at: Pos2, color| {
+        let uv = match picture {
+            Some(_) => pos2(egui::remap(at.x, rect.x_range(), part.x_range()), egui::remap(at.y, rect.y_range(), part.y_range())),
+            None => egui::epaint::WHITE_UV,
+        };
+        mesh.vertices.push(egui::epaint::Vertex { pos: at, uv, color });
+    };
+    add(rect.center(), color);
+    let (inner, outer) = (outline(rect.shrink(soft), radius - soft), outline(rect.expand(soft), radius + soft));
+    let n = inner.len() as u32;
+    for (i, o) in inner.into_iter().zip(outer) {
+        add(i, color);
+        add(o, Color32::TRANSPARENT);
+    }
+    for i in 0..n {
+        let (a, b) = (1 + 2 * i, 1 + 2 * ((i + 1) % n));
+        mesh.add_triangle(0, a, b);
+        mesh.add_triangle(a, a + 1, b + 1);
+        mesh.add_triangle(a, b + 1, b);
+    }
+    p.add(mesh);
+}
+
+/// Points around a rectangle with corners of any radius, always the same number.
+pub fn outline(rect: Rect, radius: f32) -> Vec<Pos2> {
+    const STEPS: usize = 24;
+    let r = radius.clamp(0.0, rect.width().min(rect.height()) / 2.0);
+    let inner = rect.shrink(r);
+    let corners = [inner.right_bottom(), inner.left_bottom(), inner.left_top(), inner.right_top()];
+    let turn = |corner: usize, step: usize| (corner as f32 + step as f32 / STEPS as f32) * FRAC_PI_2;
+    corners.iter().enumerate().flat_map(|(i, c)| (0..=STEPS).map(move |s| *c + r * Vec2::angled(turn(i, s)))).collect()
+}
+
 /// Round groove with a raised button-like middle and a red ring between them.
 /// Returns the middle for whatever belongs in there. `track` shows the whole circle faintly.
 pub fn dial(p: &Painter, center: Pos2, radius: f32, share: f32, track: bool) -> Rect {

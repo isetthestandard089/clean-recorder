@@ -486,6 +486,57 @@ pub enum Fit {
     Fill,
 }
 
+/// Outline of the webcam picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Outline {
+    #[default]
+    Rectangle,
+    Rounded,
+    /// The middle of the picture.
+    Circle,
+}
+
+impl Outline {
+    pub const ALL: [Outline; 3] = [Outline::Rectangle, Outline::Rounded, Outline::Circle];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Outline::Rectangle => "Rectangle",
+            Outline::Rounded => "Rounded",
+            Outline::Circle => "Circle",
+        }
+    }
+
+    /// Radius of the corners for this size.
+    pub fn radius(self, w: f32, h: f32) -> f32 {
+        w.min(h)
+            * match self {
+                Outline::Rectangle => 0.0,
+                Outline::Rounded => 0.12,
+                Outline::Circle => 0.5,
+            }
+    }
+
+    /// How much of the pixel around this point belongs to the picture, from 0 to 1. `edge` moves the outline
+    /// inwards. Preview, screen and video are the same because they all use `radius`.
+    pub fn coverage(self, w: f32, h: f32, x: f32, y: f32, edge: f32) -> f32 {
+        let r = self.radius(w, h);
+        let (dx, dy) = ((x - w / 2.0).abs() - w / 2.0 + r, (y - h / 2.0).abs() - h / 2.0 + r);
+        let distance = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+        (0.5 - distance - edge).clamp(0.0, 1.0)
+    }
+
+    pub fn contains(self, w: f32, h: f32, x: f32, y: f32) -> bool {
+        self.coverage(w, h, x, y, 0.0) >= 0.5
+    }
+
+    /// Where the handle for a corner (left, top) is: on the visible edge.
+    pub fn handle(self, w: f32, h: f32, (left, top): (bool, bool)) -> (f32, f32) {
+        let inset = self.radius(w, h) * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
+        (if left { inset } else { w - inset }, if top { inset } else { h - inset })
+    }
+}
+
 /// Webcam picture in the video.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -501,26 +552,72 @@ pub struct Webcam {
     pub y: f32,
     /// Width, relative to the same.
     pub size: f32,
+    pub outline: Outline,
+    /// Like in a mirror.
+    pub mirror: bool,
 }
 
 impl Default for Webcam {
     fn default() -> Self {
-        Self { on: false, device: None, display: String::new(), x: 0.98, y: 0.96, size: 0.25 }
+        Self { on: false, device: None, display: String::new(), x: 0.98, y: 0.96, size: 0.25, outline: Outline::Rectangle, mirror: false }
     }
 }
 
 impl Webcam {
-    pub const MIN: f32 = 0.08;
+    const MIN: f32 = 0.08;
+
+    /// A circle is as high as the picture was, so it may be narrower.
+    fn smallest(&self) -> f32 {
+        if self.outline == Outline::Circle { Self::MIN * 9.0 / 16.0 } else { Self::MIN }
+    }
+
+    /// Width to height in the video. `camera`: of the whole picture.
+    pub fn aspect(&self, camera: f32) -> f32 {
+        if self.outline == Outline::Circle { 1.0 } else { camera }
+    }
+
+    /// The part of a camera picture of this size that is visible, as x, y, width, height.
+    pub fn part(&self, w: u32, h: u32) -> [u32; 4] {
+        if self.outline != Outline::Circle {
+            return [0, 0, w, h];
+        }
+        let side = w.min(h);
+        [(w - side) / 2, (h - side) / 2, side, side]
+    }
+
+    /// Another outline around the same middle. A circle is as large as the short side of the picture.
+    /// `out`: where it can move, as in `rect`.
+    pub fn set_outline(&mut self, to: Outline, camera: f32, out: (u32, u32)) {
+        if (self.outline == Outline::Circle) == (to == Outline::Circle) {
+            self.outline = to;
+            return;
+        }
+        let (ow, oh) = (out.0 as f32, out.1 as f32);
+        let size = |w: &Self| {
+            let aspect = w.aspect(camera);
+            let width = (ow * w.size.clamp(w.smallest(), 1.0)).min(oh * aspect);
+            (width, width / aspect)
+        };
+        let (w, h) = size(self);
+        let middle = (self.x.clamp(0.0, 1.0) * (ow - w) + w / 2.0, self.y.clamp(0.0, 1.0) * (oh - h) + h / 2.0);
+        self.outline = to;
+        self.size = w.min(h) * self.aspect(camera).max(1.0) / ow;
+        let (w, h) = size(self);
+        let at = |middle: f32, size: f32, room: f32, old: f32| if room > size + 0.5 { ((middle - size / 2.0) / (room - size)).clamp(0.0, 1.0) } else { old };
+        self.x = at(middle.0, w, ow, self.x);
+        self.y = at(middle.1, h, oh, self.y);
+    }
 
     /// Which of these displays it lies on.
     pub fn home<'a>(&self, mut ids: impl Iterator<Item = &'a str>) -> usize {
         ids.position(|id| id == self.display).unwrap_or(0)
     }
 
-    /// Place in the video as x, y, width, height. Never sticks out.
-    pub fn rect(&self, aspect: f32, out: (u32, u32)) -> [u32; 4] {
+    /// Place in the video as x, y, width, height. Never sticks out. `camera`: width to height of its picture.
+    pub fn rect(&self, camera: f32, out: (u32, u32)) -> [u32; 4] {
+        let aspect = self.aspect(camera);
         let (ow, oh) = (out.0 as f32, out.1 as f32);
-        let w = (ow * self.size.clamp(Self::MIN, 1.0)).min(oh * aspect);
+        let w = (ow * self.size.clamp(self.smallest(), 1.0)).min(oh * aspect);
         let even = |v: f32, max: u32| (((v / 2.0).round() as u32) * 2).clamp(2, max);
         let (w, h) = (even(w, out.0), even(w / aspect, out.1));
         let at = |pos: f32, free: u32| (pos.clamp(0.0, 1.0) * free as f32).round() as u32;
@@ -1112,8 +1209,8 @@ impl WebcamPlace {
     }
 
     /// Size of a webcam that is this wide here.
-    fn size_of(&self, width: i32) -> f32 {
-        (width as f32 / (self.out.0 as f32 * self.scale())).clamp(Webcam::MIN, 1.0)
+    fn size_of(&self, width: i32, smallest: f32) -> f32 {
+        (width as f32 / (self.out.0 as f32 * self.scale())).clamp(smallest, 1.0)
     }
 
     /// Pixels on the display per pixel in the video.
@@ -1132,7 +1229,8 @@ impl WebcamPlace {
 
     /// Moves the webcam, or resizes it at a corner (left, top). The opposite corner stays in place.
     /// `start`: place when the drag began; `by`: mouse movement since then.
-    pub fn drag(&self, webcam: &mut Webcam, aspect: f32, start: [i32; 4], corner: Option<(bool, bool)>, by: (i32, i32)) {
+    pub fn drag(&self, webcam: &mut Webcam, camera: f32, start: [i32; 4], corner: Option<(bool, bool)>, by: (i32, i32)) {
+        let aspect = webcam.aspect(camera);
         let [ax, ay, aw, ah] = self.area;
         let [mut x, mut y, w, h] = start;
         if let Some((left, top)) = corner {
@@ -1142,15 +1240,15 @@ impl WebcamPlace {
             let room_x = if left { x + w - ax } else { ax + aw - x } as f32;
             let room_y = if top { y + h - ay } else { ay + ah - y } as f32;
             let full = self.out.0 as f32 * self.scale();
-            let max = (room_x.min(room_y * aspect) / full).clamp(Webcam::MIN, 1.0);
-            webcam.size = ((w as f32 + grown) / full).clamp(Webcam::MIN, max);
-            let [_, _, nw, nh] = self.rect(webcam, aspect);
+            let max = (room_x.min(room_y * aspect) / full).clamp(webcam.smallest(), 1.0);
+            webcam.size = ((w as f32 + grown) / full).clamp(webcam.smallest(), max);
+            let [_, _, nw, nh] = self.rect(webcam, camera);
             x += if left { w - nw } else { 0 };
             y += if top { h - nh } else { 0 };
         } else {
             (x, y) = (x + by.0, y + by.1);
         }
-        let [_, _, w, h] = self.rect(webcam, aspect);
+        let [_, _, w, h] = self.rect(webcam, camera);
         let at = |pos: i32, free: i32, old: f32| if free > 0 { (pos as f32 / free as f32).clamp(0.0, 1.0) } else { old };
         webcam.x = at(x - ax, aw - w, webcam.x);
         webcam.y = at(y - ay, ah - h, webcam.y);
@@ -1188,7 +1286,7 @@ impl WebcamGrab {
         let to = if self.corner.is_some() { home } else { over.unwrap_or(now) };
         let Some(spot) = spots.get(to) else { return };
         webcam.display = spot.id.clone();
-        webcam.size = if to == home { self.webcam.size } else { spot.place.size_of(self.rect[2]) };
+        webcam.size = if to == home { self.webcam.size } else { spot.place.size_of(self.rect[2], self.webcam.smallest()) };
         spot.place.drag(webcam, aspect, self.rect, self.corner, by);
     }
 }
@@ -1547,6 +1645,16 @@ impl Settings {
             Some(d) if d.name == *chosen || self.audio.as_ref().is_some_and(|a| a.id == d.id) => None,
             Some(d) => Some(format!("“{chosen}” is not connected. “{}” is used instead.", d.name)),
             None => Some(format!("“{chosen}” is not connected. No microphone is recorded.")),
+        }
+    }
+
+    /// Changes the outline of the webcam in the video of these displays; the middle stays where it is.
+    pub fn set_outline(&mut self, to: Outline, camera: f32, displays: &[MonitorInfo]) {
+        let home = self.webcam.home(displays.iter().map(|m| m.id.as_str()));
+        let area = self.videos(displays).iter().find_map(|v| Some(v.layout.webcam_area(v.place_of(home)?)));
+        match area {
+            Some([_, _, w, h]) => self.webcam.set_outline(to, camera, (w, h)),
+            None => self.webcam.outline = to,
         }
     }
 
@@ -2058,7 +2166,7 @@ mod tests {
             format: Format::TikTok,
             fit: Fit::Fill,
             section: 0.3,
-            webcam: Webcam { on: true, x: 0.1, y: 0.7, size: 0.33, ..Default::default() },
+            webcam: Webcam { on: true, x: 0.1, y: 0.7, size: 0.33, outline: Outline::Circle, mirror: true, ..Default::default() },
             hide_notifications: false,
             ..Default::default()
         };
@@ -2082,6 +2190,8 @@ mod tests {
         assert!(s.hide_notifications && serde_json::from_str::<Settings>("{}").unwrap().hide_notifications);
         assert_eq!(s.microphone().unwrap().name, "Mic");
         assert!(!s.system_audio && !s.webcam.on);
+        let webcam: Webcam = serde_json::from_str(r#"{"on":true,"device":null,"display":"a","x":0.5,"y":0.5,"size":0.3}"#).unwrap();
+        assert_eq!((webcam.outline, webcam.mirror, webcam.size), (Outline::Rectangle, false, 0.3));
         assert_eq!(s.sound_from, SoundFrom::Apps);
         let full = Volume { percent: 100, muted: false };
         assert_eq!((s.mic_volume, s.pc_volume, s.choices["x"].volume), (full, full, full));
@@ -2769,6 +2879,89 @@ mod tests {
             graphics: None,
             output: Vec::new(),
         }
+    }
+
+    #[test]
+    fn outlines_cover_what_they_should() {
+        for (w, h) in [(320.0, 180.0), (180.0, 320.0), (200.0, 200.0)] {
+            let all = |o: Outline| (0..h as u32).flat_map(move |y| (0..w as u32).map(move |x| o.coverage(w, h, x as f32 + 0.5, y as f32 + 0.5, 0.0)));
+            assert!(all(Outline::Rectangle).all(|c| c == 1.0));
+            let r = Outline::Rounded.radius(w, h);
+            let area: f32 = all(Outline::Rounded).sum();
+            assert!((area - (w * h - (4.0 - std::f32::consts::PI) * r * r)).abs() < 5.0, "{area}");
+            // Soft: there are pixels that belong to it only in part.
+            assert!(all(Outline::Rounded).any(|c| c > 0.2 && c < 0.8));
+            for o in Outline::ALL {
+                assert!(o.contains(w, h, w / 2.0, h / 2.0) && !o.contains(w, h, -2.0, h / 2.0) && !o.contains(w, h, w / 2.0, h + 2.0));
+                assert_eq!(o.contains(w, h, 1.0, 1.0), o == Outline::Rectangle);
+                // Every handle is on the edge.
+                for corner in [(false, false), (false, true), (true, false), (true, true)] {
+                    let (x, y) = o.handle(w, h, corner);
+                    assert!((o.coverage(w, h, x, y, 0.0) - 0.5).abs() < 0.01, "{o:?} {corner:?}");
+                }
+            }
+        }
+        let area: f32 = (0..200).flat_map(|y| (0..200).map(move |x| Outline::Circle.coverage(200.0, 200.0, x as f32 + 0.5, y as f32 + 0.5, 0.0))).sum();
+        assert!((area - std::f32::consts::PI * 1e4).abs() < 20.0, "{area}");
+    }
+
+    #[test]
+    fn a_circle_shows_the_middle_and_is_never_distorted() {
+        let w = Webcam { outline: Outline::Circle, ..Default::default() };
+        assert_eq!((w.part(1280, 720), w.part(720, 1280), w.part(641, 480)), ([280, 0, 720, 720], [0, 280, 720, 720], [80, 0, 480, 480]));
+        assert_eq!(Webcam::default().part(1280, 720), [0, 0, 1280, 720]);
+        for camera in [16.0 / 9.0, 4.0 / 3.0, 9.0 / 16.0] {
+            for out in [(1920, 1080), (1080, 1920)] {
+                for size in [0.01, 0.2, 0.7, 1.0] {
+                    let [x, y, cw, ch] = Webcam { size, ..w.clone() }.rect(camera, out);
+                    assert_eq!(cw, ch);
+                    assert!(x + cw <= out.0 && y + ch <= out.1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn another_outline_keeps_the_middle() {
+        let middle = |w: &Webcam, camera: f32, out| {
+            let [x, y, cw, ch] = w.rect(camera, out);
+            (x as f32 + cw as f32 / 2.0, y as f32 + ch as f32 / 2.0)
+        };
+        for camera in [16.0 / 9.0, 4.0 / 3.0, 9.0 / 16.0] {
+            for out in [(1920, 1080), (1080, 1920)] {
+                for (x, y, size) in [(0.98, 0.96, 0.25), (0.0, 0.0, 0.08), (0.5, 0.3, 0.4), (1.0, 1.0, 0.3)] {
+                    let old = Webcam { x, y, size, ..Default::default() };
+                    let mut w = old.clone();
+                    for to in [Outline::Circle, Outline::Rounded, Outline::Circle, Outline::Rectangle] {
+                        w.set_outline(to, camera, out);
+                        let (a, b) = (middle(&old, camera, out), middle(&w, camera, out));
+                        assert!((a.0 - b.0).abs() <= 2.0 && (a.1 - b.1).abs() <= 2.0, "{to:?} {camera} {out:?} {x} {y} {size}: {a:?} {b:?}");
+                    }
+                    let (a, b) = (old.rect(camera, out), w.rect(camera, out));
+                    assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2), "{a:?} {b:?}");
+                }
+            }
+        }
+        // At the edge the rectangle would stick out.
+        let mut w = Webcam { outline: Outline::Circle, x: 1.0, y: 0.5, size: 0.2, ..Default::default() };
+        w.set_outline(Outline::Rectangle, 16.0 / 9.0, (1920, 1080));
+        let [x, _, cw, _] = w.rect(16.0 / 9.0, (1920, 1080));
+        assert_eq!(x + cw, 1920);
+    }
+
+    #[test]
+    fn circles_are_dragged_like_rectangles() {
+        let out = (1920, 1080);
+        let place = WebcamPlace::in_video([0, 0, out.0, out.1]);
+        let mut w = Webcam { outline: Outline::Circle, x: 0.5, y: 0.5, size: 0.2, ..Default::default() };
+        let start = place.rect(&w, 16.0 / 9.0);
+        place.drag(&mut w, 16.0 / 9.0, start, Some((false, false)), (100, 90));
+        let [x, y, cw, ch] = place.rect(&w, 16.0 / 9.0);
+        assert_eq!((cw, ch), (start[2] + 100, start[3] + 100));
+        assert!((x - start[0]).abs() <= 1 && (y - start[1]).abs() <= 1);
+        place.drag(&mut w, 16.0 / 9.0, [x, y, cw, ch], None, (-40, 25));
+        let moved = place.rect(&w, 16.0 / 9.0);
+        assert!((moved[0] - x + 40).abs() <= 1 && (moved[1] - y - 25).abs() <= 1 && moved[2] == cw);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use super::audio::{self, Block, Channel, Input, Mixer, Packet, Recorder};
 use super::clock::Clock;
 use super::filter::{Filter, Offender, Program, settle};
 use super::webcam::{CameraFrame, LiveWebcam};
-use crate::model::{ALL_SOUND_HINT, AUDIO_BITRATE, AUDIO_TRACKS, AppSound, FrameLayout, LOST_TRACKS_HINT, Levels, MonitorInfo, SIDE_FILES_HINT, SessionConfig, SoundConfig, SoundFrom, Trial, Video, VideoLayout, VideoSpec, Volumes, Webcam, audio_folder, side_files};
+use crate::model::{ALL_SOUND_HINT, AUDIO_BITRATE, AUDIO_TRACKS, AppSound, FrameLayout, LOST_TRACKS_HINT, Levels, MonitorInfo, Outline, SIDE_FILES_HINT, SessionConfig, SoundConfig, SoundFrom, Trial, Video, VideoLayout, VideoSpec, Volumes, Webcam, audio_folder, side_files};
 use image::RgbaImage;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -24,6 +24,8 @@ use windows::Graphics::Capture::*;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -390,11 +392,7 @@ impl Converter {
                 };
                 c1.VideoProcessorSetOutputColorSpace1(&processor, out);
             }
-            // Set all areas explicitly: the chosen part to the whole target.
-            let [x, y, w, h] = part.map(|v| v as i32);
-            let part = RECT { left: x, top: y, right: x + w, bottom: y + h };
             context.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
-            context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&part));
             // No automatic "enhancements" by the driver.
             context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             let vd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
@@ -405,9 +403,17 @@ impl Converter {
             let mut input = None;
             device.CreateVideoProcessorInputView(src, &en, &vd, Some(&mut input)).ctx(what)?;
             let s = Self { device, context, en, processor, input: input.ok_or(what)? };
+            // Set all areas explicitly: the chosen part to the whole target.
+            s.show_part(part);
             s.resize(to);
             Ok(s)
         }
+    }
+
+    fn show_part(&self, part: [u32; 4]) {
+        let [x, y, w, h] = part.map(|v| v as i32);
+        let part = RECT { left: x, top: y, right: x + w, bottom: y + h };
+        unsafe { self.context.VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&part)) };
     }
 
     /// Size of the picture in the top left corner of the target.
@@ -459,8 +465,66 @@ struct WebcamLayer {
     scaler: Converter,
     /// As large as the video, so the webcam can change its size at any time.
     scaled: ID3D11Texture2D,
+    /// For outlines with corners that are not square, and for the mirror. Only there once it is needed.
+    brush: Option<Brush>,
+    /// The part of the camera picture that is visible.
+    part: [u32; 4],
     /// Place in the video: x, y, width, height.
     at: [u32; 4],
+}
+
+/// Draws a picture with soft edges: Direct2D on the same graphics card.
+struct Brush {
+    context: ID2D1DeviceContext,
+    target: ID2D1Bitmap1,
+    picture: ID2D1Bitmap1,
+}
+
+impl Brush {
+    fn new(gpu: &Gpu, to: &ID3D11Texture2D, from: &ID3D11Texture2D) -> Res<Self> {
+        let what = "Cannot draw the webcam";
+        unsafe {
+            let dxgi: IDXGIDevice = gpu.device.cast().ctx(what)?;
+            let context = D2D1CreateDevice(&dxgi, None).and_then(|d| d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)).ctx(what)?;
+            let bitmap = |t: &ID3D11Texture2D, options| {
+                let format = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE };
+                let p = D2D1_BITMAP_PROPERTIES1 { pixelFormat: format, dpiX: 96.0, dpiY: 96.0, bitmapOptions: options, ..Default::default() };
+                t.cast::<IDXGISurface>().and_then(|s| context.CreateBitmapFromDxgiSurface(&s, Some(&p)))
+            };
+            let target = bitmap(to, D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW).ctx(what)?;
+            let picture = bitmap(from, D2D1_BITMAP_OPTIONS_NONE).ctx(what)?;
+            context.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            Ok(Self { context, target, picture })
+        }
+    }
+
+    /// The top left part of the picture with the size of `at`.
+    fn draw(&self, at: [u32; 4], webcam: &Webcam) -> Res<()> {
+        let what = "Cannot draw the webcam";
+        let [x, y, w, h] = at.map(|v| v as f32);
+        unsafe {
+            let mut place = D2D1_BRUSH_PROPERTIES { opacity: 1.0, ..Default::default() };
+            place.transform.M11 = if webcam.mirror { -1.0 } else { 1.0 };
+            place.transform.M22 = 1.0;
+            place.transform.M31 = if webcam.mirror { x + w } else { x };
+            place.transform.M32 = y;
+            // It already has the right size, so every pixel stays as it is.
+            let pixels = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            };
+            let brush = self.context.CreateBitmapBrush(&self.picture, Some(&pixels), Some(&place)).ctx(what)?;
+            let r = webcam.outline.radius(w, h);
+            let shape = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, radiusX: r, radiusY: r };
+            self.context.SetTarget(&self.target);
+            self.context.BeginDraw();
+            self.context.FillRoundedRectangle(&shape, &brush);
+            let drawn = self.context.EndDraw(None, None);
+            self.context.SetTarget(None);
+            drawn.ctx(what)
+        }
+    }
 }
 
 fn upload_image(gpu: &Gpu, to: &ID3D11Texture2D, img: &RgbaImage) {
@@ -563,12 +627,19 @@ impl Composer {
                 scaler: Converter::new(gpu, &input, from, [0, 0, from.0, from.1], out, self.fps, Colors::Rgb)?,
                 input,
                 scaled: gpu.texture(out.0, out.1)?,
+                brush: None,
+                part: [0, 0, from.0, from.1],
                 at: [0; 4],
             });
         }
         if let Some(l) = &mut self.webcam {
-            let (new, resized) = (l.number != frame.number, l.at[2..] != at[2..]);
+            let part = settings.part(frame.w as u32, frame.h as u32);
+            let (new, resized) = (l.number != frame.number, l.at[2..] != at[2..] || l.part != part);
             l.at = at;
+            if l.part != part {
+                l.scaler.show_part(part);
+                l.part = part;
+            }
             if new {
                 gpu.upload(&l.input, frame.w, frame.h, &frame.bgra);
                 l.number = frame.number;
@@ -579,7 +650,16 @@ impl Composer {
             if new || resized {
                 l.scaler.run(&l.scaled, 0)?;
             }
-            gpu.place(&self.canvas, at, &l.scaled);
+            if settings.outline == Outline::Rectangle && !settings.mirror {
+                gpu.place(&self.canvas, at, &l.scaled);
+                return Ok(());
+            }
+            if l.brush.is_none() {
+                l.brush = Some(Brush::new(gpu, &self.canvas, &l.scaled)?);
+            }
+            if let Some(b) = &l.brush {
+                b.draw(at, settings)?;
+            }
         }
         Ok(())
     }
@@ -1773,6 +1853,106 @@ mod tests {
         c.run(&gpu, &[true], None).unwrap();
         for (x, y) in [(2, 2), (1077, 2), (2, 1917), (1077, 1917)] {
             assert!(near(pixel(&gpu, &c.canvas, x, y), green));
+        }
+    }
+
+    /// The outline of the webcam, its mirror and its soft edge, measured in the finished picture.
+    #[test]
+    #[ignore]
+    fn webcam_has_the_right_outline() {
+        let _rt = Runtime::new().unwrap();
+        let gpu = Gpu::new(None).unwrap();
+        let d = display(&gpu);
+        // Left quarter red, right quarter blue, top quarter green, a white block above the middle on the left.
+        // The quarters end just inside of the circle, so a squeezed picture has them in other places.
+        let camera = |w: usize, h: usize, number| {
+            let color = |x: usize, y: usize| match (x * 4 / w, y * 2 / h) {
+                _ if y * 4 < h => [0, 200, 0, 0],
+                (0, _) => [0, 0, 250, 0],
+                (3, _) => [250, 0, 0, 0],
+                (1, 0) => [250, 250, 250, 0],
+                _ => [120, 120, 120, 0],
+            };
+            CameraFrame { w, h, bgra: Arc::new((0..h).flat_map(|y| (0..w).flat_map(move |x| color(x, y))).collect()), number }
+        };
+        let mut number = 0;
+        for format in [Format::Display, Format::TikTok] {
+            let cfg = config(format, Fit::Whole);
+            let layout = &cfg.videos[0].layout;
+            let mut c = Composer::new(&gpu, &[(&d, (1920, 1080))], &cfg.videos[0]).unwrap();
+            c.run(&gpu, &[true], None).unwrap();
+            let empty = picture(&gpu, &c.canvas);
+            for (w, h) in [(1280, 720), (720, 1280)] {
+                for outline in Outline::ALL {
+                    for mirror in [false, true] {
+                        number += 1;
+                        let webcam = Webcam { on: true, x: 0.3, y: 0.7, size: 0.4, outline, mirror, ..Default::default() };
+                        let [x, y, cw, ch] = layout.webcam_rect(0, &webcam, w as f32 / h as f32);
+                        c.run(&gpu, &[false], Some((0, &webcam, &camera(w, h, number)))).unwrap();
+                        let full = picture(&gpu, &c.canvas);
+                        let name = format!("{format:?} {w}x{h} {outline:?} mirror {mirror}");
+                        let of = |p: &image::RgbaImage, px: u32, py: u32| { let c = p.get_pixel(px, py).0; [c[0], c[1], c[2]] };
+                        let mut soft = 0;
+                        // The webcam and a little around it.
+                        let near_it = (y.saturating_sub(20)..(y + ch + 20).min(full.height())).flat_map(|py| (x.saturating_sub(20)..(x + cw + 20).min(full.width())).map(move |px| (px, py)));
+                        for (px, py) in near_it {
+                            let inside = px >= x && py >= y && px < x + cw && py < y + ch;
+                            let cover = if inside { outline.coverage(cw as f32, ch as f32, (px - x) as f32 + 0.5, (py - y) as f32 + 0.5, 0.0) } else { 0.0 };
+                            // The display behind it is untouched, also in the corners.
+                            if cover == 0.0 && !(inside && outline.coverage(cw as f32, ch as f32, (px - x) as f32 + 0.5, (py - y) as f32 + 0.5, -1.0) > 0.0) {
+                                assert_eq!(of(&full, px, py), of(&empty, px, py), "{name} {px},{py}");
+                            }
+                            soft += (cover > 0.2 && cover < 0.8) as u32;
+                        }
+                        assert_eq!(soft > 20, outline != Outline::Rectangle, "{name}: {soft} soft pixels");
+                        // Where the camera shows its white block: left of the middle, right of it in the mirror.
+                        // Written down here, so that a mistake in `Webcam::part` is noticed too.
+                        let part = match (outline, w > h) {
+                            (Outline::Circle, true) => [280, 0, 720, 720],
+                            (Outline::Circle, false) => [0, 280, 720, 720],
+                            _ => [0, 0, w as u32, h as u32],
+                        };
+                        assert!((cw as f32 / ch as f32 - part[2] as f32 / part[3] as f32).abs() < 0.02, "{name}: {cw}x{ch}");
+                        let at = |u: f32, v: f32| {
+                            let u = (u * w as f32 - part[0] as f32) / part[2] as f32;
+                            let v = (v * h as f32 - part[1] as f32) / part[3] as f32;
+                            let u = if mirror { 1.0 - u } else { u };
+                            of(&full, x + (u * cw as f32) as u32, y + (v * ch as f32) as u32)
+                        };
+                        assert!(near(at(0.4, 0.4), [250, 250, 250]), "{name}: {:?}", at(0.4, 0.4));
+                        for (u, v) in [(0.6, 0.4), (0.4, 0.6), (0.6, 0.6)] {
+                            assert!(near(at(u, v), [120, 120, 120]), "{name}: {:?}", at(u, v));
+                        }
+                        for (u, v, want) in [(0.235, 0.45, [250, 0, 0]), (0.265, 0.45, [250, 250, 250]), (0.765, 0.55, [0, 0, 250]), (0.45, 0.235, [0, 200, 0]), (0.45, 0.265, [250, 250, 250])] {
+                            assert!(near(at(u, v), want), "{name} {u},{v}: {:?} instead of {want:?}", at(u, v));
+                        }
+                        // The block ends where it should, so nothing is stretched.
+                        assert!(near(at(0.485, 0.4), [250, 250, 250]) && near(at(0.515, 0.4), [120, 120, 120]), "{name}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A whole texture as a picture.
+    fn picture(gpu: &Gpu, t: &ID3D11Texture2D) -> image::RgbaImage {
+        unsafe {
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            t.GetDesc(&mut d);
+            (d.Usage, d.BindFlags, d.CPUAccessFlags) = (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32);
+            let mut copy = None;
+            gpu.device.CreateTexture2D(&d, None, Some(&mut copy)).unwrap();
+            let copy = copy.unwrap();
+            gpu.context.CopyResource(&copy, t);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            gpu.context.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+            let bytes = std::slice::from_raw_parts(m.pData as *const u8, (m.RowPitch * d.Height) as usize);
+            let img = image::RgbaImage::from_fn(d.Width, d.Height, |x, y| {
+                let p = &bytes[(y * m.RowPitch + x * 4) as usize..][..4];
+                image::Rgba([p[2], p[1], p[0], 255])
+            });
+            gpu.context.Unmap(&copy, 0);
+            img
         }
     }
 

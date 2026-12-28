@@ -207,8 +207,8 @@ fn texture(ctx: &egui::Context, name: &str, img: &image::RgbaImage) -> TextureHa
 }
 
 /// Menu to choose a device. The list is refreshed on opening in case something was just plugged in.
-/// `used`: takes the place of a chosen device that is missing.
-fn device_menu(ui: &mut Ui, name: &str, width: f32, chosen: &mut Option<Device>, used: Option<Device>, list: &mut Vec<Device>, refresh: fn() -> Vec<Device>) -> bool {
+/// `used`: takes the place of a chosen device that is missing. `more`: what else is in the menu.
+fn device_menu(ui: &mut Ui, name: &str, width: f32, chosen: &mut Option<Device>, used: Option<Device>, list: &mut Vec<Device>, refresh: fn() -> Vec<Device>, more: impl FnOnce(&mut Ui)) -> bool {
     let text = match &*chosen {
         None => "None chosen".to_string(),
         // First the important part, the end of a long name is cut off.
@@ -227,6 +227,7 @@ fn device_menu(ui: &mut Ui, name: &str, width: f32, chosen: &mut Option<Device>,
         if list.is_empty() {
             ui.label(muted(ui, "No device found"));
         }
+        more(ui);
     });
     if r.clicked() {
         *list = refresh();
@@ -649,7 +650,7 @@ impl App {
                     self.dirty = true;
                 }
                 let used = self.settings.microphone_among(&self.devices).cloned();
-                if device_menu(ui, "Microphone device", width, &mut self.settings.audio, used, &mut self.devices, platform::audio_devices) {
+                if device_menu(ui, "Microphone device", width, &mut self.settings.audio, used, &mut self.devices, platform::audio_devices, |_| {}) {
                     self.settings.mic = true;
                     self.dirty = true;
                 }
@@ -698,9 +699,45 @@ impl App {
                     }
                     self.dirty = true;
                 }
-                self.dirty |= device_menu(ui, "Webcam device", width, &mut w.device, None, &mut self.webcams, platform::webcams);
+                let (mut outline, mut mirror) = (w.outline, w.mirror);
+                // The control window has room for it below.
+                let below = self.session.is_some();
+                let shape = |ui: &mut Ui| {
+                    if below {
+                        return;
+                    }
+                    ui.separator();
+                    caption(ui, "Shape");
+                    for o in Outline::ALL {
+                        if theme::option(ui, outline == o, o.label()).clicked() {
+                            outline = o;
+                        }
+                    }
+                    ui.separator();
+                    theme::switch_row(ui, &mut mirror, "Mirror");
+                };
+                let name = if below { "Webcam device" } else { "Webcam device and shape" };
+                self.dirty |= device_menu(ui, name, width, &mut w.device, None, &mut self.webcams, platform::webcams, shape);
+                self.dirty |= w.mirror != mirror;
+                w.mirror = mirror;
+                self.set_outline(outline);
             });
+            if self.session.is_some() {
+                let mut outline = self.settings.webcam.outline;
+                segmented(ui, &Outline::ALL.map(|o| (o, o.label().to_string())), &mut outline, 14.0);
+                self.set_outline(outline);
+                self.dirty |= theme::switch_row(ui, &mut self.settings.webcam.mirror, "Mirror webcam");
+            }
         });
+    }
+
+    /// Takes over another shape, the middle of the webcam stays where it is.
+    fn set_outline(&mut self, to: Outline) {
+        if to != self.settings.webcam.outline {
+            let displays = if self.session.is_some() { self.staged.clone() } else { self.chosen() };
+            self.settings.set_outline(to, self.camera_aspect, &displays);
+            self.dirty = true;
+        }
     }
 
     /// Which graphics card records. Only there if there is a choice.
@@ -1056,11 +1093,12 @@ impl App {
                 a.choice = c;
             }
         }
-        // Keep the place the webcam was dragged to.
+        // Keep the place the webcam was dragged to, but not the shape: the middle stays where it is.
         if let Some(w) = webcam {
-            let old = &mut self.settings.webcam;
-            self.dirty |= (&w.display, w.x, w.y, w.size) != (&old.display, old.x, old.y, old.size);
-            (old.display, old.x, old.y, old.size) = (w.display, w.x, w.y, w.size);
+            let old = self.settings.webcam.clone();
+            self.settings.webcam = Webcam { on: old.on, device: old.device.clone(), mirror: old.mirror, ..w };
+            self.settings.set_outline(old.outline, self.camera_aspect, &self.staged);
+            self.dirty |= self.settings.webcam != old;
         }
         self.scenery = None;
         self.search.clear();
@@ -1449,7 +1487,7 @@ impl App {
         self.display_picker(ui);
         ui.add_space(2.0);
         self.wallpaper_picker(ui);
-        self.desktop_switches(ui);
+        ui.scope(|ui| self.desktop_switches(ui));
         ui.separator();
         let ctx = ui.ctx().clone();
         self.app_list(ui, &ctx);
@@ -1563,6 +1601,10 @@ impl App {
     }
 
     fn desktop_switches(&mut self, ui: &mut Ui) {
+        if ui.ctx().viewport_rect().height() < 800.0 {
+            // More room for the apps.
+            ui.spacing_mut().item_spacing.y = 3.0;
+        }
         let s = &mut self.settings;
         for (name, on) in [("Show taskbar", &mut s.taskbar), ("Show mouse pointer", &mut s.cursor), ("Hide notifications", &mut s.hide_notifications)] {
             self.dirty |= theme::switch_row(ui, on, name);
@@ -2325,7 +2367,14 @@ impl App {
     /// mouse, so nothing here takes the keyboard focus.
     fn paint_webcam(&mut self, ui: &mut Ui, area: Rect, out: (u32, u32), canvas: Rect, displays: &[MonitorInfo], layout: &VideoLayout) {
         let Some(rect) = self.webcam_rect(area, out) else { return };
-        let body = ui.interact(rect, ui.id().with("webcam"), Sense::DRAG).on_hover_cursor(egui::CursorIcon::Move);
+        let outline = self.settings.webcam.outline;
+        // Only the visible shape can be grabbed, next to it are the displays.
+        let over = ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| {
+            let at = p - rect.min;
+            outline.contains(rect.width(), rect.height(), at.x, at.y)
+        });
+        let area_of_body = if over || self.webcam_drag.is_some() { rect } else { Rect::NOTHING };
+        let body = ui.interact(area_of_body, ui.id().with("webcam"), Sense::DRAG).on_hover_cursor(egui::CursorIcon::Move);
         // The handle sits at the corner facing the middle, the opposite corner stays in place.
         let facing = |w: &Webcam| (w.x > 0.5, w.y > 0.5);
         let (left, top) = match &self.webcam_drag {
@@ -2333,7 +2382,7 @@ impl App {
             _ => facing(&self.settings.webcam),
         };
         let cursor = if left == top { egui::CursorIcon::ResizeNwSe } else { egui::CursorIcon::ResizeNeSw };
-        let handle = ui.interact(Rect::from_center_size(corner(rect, left, top), Vec2::splat(24.0)), ui.id().with("webcam-size"), Sense::DRAG);
+        let handle = ui.interact(Rect::from_center_size(handle_of(rect, outline, left, top), Vec2::splat(24.0)), ui.id().with("webcam-size"), Sense::DRAG);
         let handle = handle.on_hover_cursor(cursor);
 
         // In pixels of the video.
@@ -2366,19 +2415,29 @@ impl App {
             self.webcam_drag = None;
             self.dirty = true;
         }
-        let corner = corner(rect, left, top);
+        let radius = outline.radius(rect.width(), rect.height());
 
         match self.camera.as_ref().and_then(|c| c.tex.as_ref()) {
-            Some(t) => egui::Image::new(t).paint_at(ui, rect),
+            Some(t) => {
+                // Any size will do, only the share counts.
+                const LARGE: f32 = 10000.0;
+                let (w, h) = (LARGE * self.camera_aspect, LARGE);
+                let [x, y, pw, ph] = self.settings.webcam.part(w as u32, h as u32).map(|v| v as f32);
+                let mut part = Rect::from_min_max(pos2(x / w, y / h), pos2((x + pw) / w, (y + ph) / h));
+                if self.settings.webcam.mirror {
+                    (part.min.x, part.max.x) = (part.max.x, part.min.x);
+                }
+                theme::cutout(ui.painter(), rect, radius, Some(t), part, video::PAPER);
+            }
             None => {
-                ui.painter().rect_filled(rect, CornerRadius::ZERO, video::INK);
+                theme::cutout(ui.painter(), rect, radius, None, Rect::ZERO, video::INK);
                 ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Webcam", bold((rect.width() / 5.0).min(13.0)), video::PAPER);
             }
         }
         if body.hovered() || body.dragged() || handle.hovered() || handle.dragged() {
-            ui.painter().rect_stroke(rect, CornerRadius::ZERO, line(2.0, video::PAPER), StrokeKind::Outside);
+            ui.painter().add(egui::Shape::closed_line(theme::outline(rect.expand(1.0), if radius > 0.0 { radius + 1.0 } else { 0.0 }), line(2.0, video::PAPER)));
         }
-        ui.painter().circle(corner, 6.0, video::PAPER, line(1.5, video::INK));
+        ui.painter().circle(handle_of(rect, outline, left, top), 6.0, video::PAPER, line(1.5, video::INK));
     }
 
     /// Reads which windows are open and updates their live thumbnails. Returns whether those are visible.
@@ -2481,6 +2540,12 @@ fn control_height(m: &MonitorInfo) -> f32 {
     CONTROL.y.min(m.h as f32 / m.scale - 120.0)
 }
 
+/// The handle of the webcam for a corner.
+fn handle_of(r: Rect, outline: Outline, left: bool, top: bool) -> egui::Pos2 {
+    let (x, y) = outline.handle(r.width(), r.height(), (left, top));
+    r.min + vec2(x, y)
+}
+
 /// In desktop pixels.
 fn display_rect(m: &MonitorInfo) -> Rect {
     Rect::from_min_size(pos2(m.x as f32, m.y as f32), vec2(m.w as f32, m.h as f32))
@@ -2535,6 +2600,7 @@ impl eframe::App for App {
             } else {
                 let shown = self.session.as_ref().map(|s| s.webcam()).unwrap_or_default();
                 self.settings.webcam = shown.clone();
+                self.camera_aspect = self.session.as_ref().and_then(|s| s.camera_aspect()).unwrap_or(self.camera_aspect);
                 self.control(ctx, &state);
                 self.update_session(&shown);
                 ctx.request_repaint_after(Duration::from_millis(200));

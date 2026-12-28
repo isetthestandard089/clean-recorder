@@ -2,11 +2,11 @@
 //! drag a corner to resize it.
 //!
 //! Windows leaves this window out of every capture. The webcam in the video comes from `Composer`
-//! in `capture.rs`, which uses the same place.
+//! in `capture.rs`, which uses the same place and outline.
 
 use super::webcam::{CameraFrame, LiveWebcam};
 use super::{behind_main, hwnd};
-use crate::model::{WebcamGrab, WebcamSpot, spot_at};
+use crate::model::{Webcam, WebcamGrab, WebcamSpot, spot_at};
 use std::cell::RefCell;
 use std::sync::{Arc, Once};
 use windows::Win32::Foundation::*;
@@ -57,40 +57,96 @@ impl View {
     /// Which corner is at this point of the window?
     fn corner(&self, p: POINT) -> Option<Corner> {
         let [_, _, w, h] = self.rect()?;
-        let reach = (self.handle() * 2).min(w / 3).min(h / 3);
-        let (left, top) = (p.x < reach, p.y < reach);
-        ((left || p.x >= w - reach) && (top || p.y >= h - reach)).then_some((left, top))
+        let outline = self.webcam.get().outline;
+        let reach = (self.handle() * 2).min(w / 3).min(h / 3) as f32;
+        let near = |corner: &Corner| {
+            let (x, y) = outline.handle(w as f32, h as f32, *corner);
+            (p.x as f32 + 0.5 - x).abs() < reach && (p.y as f32 + 0.5 - y).abs() < reach
+        };
+        [(true, true), (false, true), (true, false), (false, false)].into_iter().find(near)
     }
 
-    fn paint(&self, dc: HDC, w: i32, h: i32) {
+    /// The window as it should look: colors multiplied with the opacity, from top to bottom. What is not
+    /// covered by the outline is empty, there the mouse reaches whatever is behind.
+    fn paint(&self, w: i32, h: i32, bits: &mut [u32]) {
+        let webcam = self.webcam.get();
+        let (wf, hf) = (w as f32, h as f32);
+        let active = self.hover || self.grab.is_some();
+        const OPAQUE: u32 = 0xFF00_0000;
+        const WHITE: u32 = 0xFFFF_FFFF;
+        // Only the corners need a closer look, unless the edge is drawn as well.
+        let r = webcam.outline.radius(wf, hf).ceil() as i32 + 1;
+        for (y, line) in (0..h).zip(bits.chunks_exact_mut(w as usize)) {
+            if webcam.mirror {
+                line.reverse();
+            }
+            let straight = y >= r && y < h - r;
+            for (x, px) in (0..w).zip(line) {
+                let plain = straight || x >= r && x < w - r;
+                let at_edge = active && (x < r + 2 || y < r + 2 || x >= w - r - 2 || y >= h - r - 2);
+                if plain && !at_edge {
+                    *px |= OPAQUE;
+                    continue;
+                }
+                let cover = |edge| webcam.outline.coverage(wf, hf, x as f32 + 0.5, y as f32 + 0.5, edge);
+                if at_edge && cover(1.5) < 0.5 {
+                    *px = WHITE;
+                }
+                let a = (cover(0.0) * 255.0).round() as u32;
+                let part = |shift: u32| ((*px >> shift & 0xFF) * a + 127) / 255 << shift;
+                *px = a << 24 | part(16) | part(8) | part(0);
+            }
+        }
+        if !active {
+            return;
+        }
+        let s = self.handle();
+        for corner in [(true, true), (false, true), (true, false), (false, false)] {
+            let (x, y) = webcam.outline.handle(wf, hf, corner);
+            let left = (x as i32 - s / 2).clamp(0, (w - s).max(0));
+            let top = (y as i32 - s / 2).clamp(0, (h - s).max(0));
+            for y in top..(top + s).min(h) {
+                for x in left..(left + s).min(w) {
+                    let edge = x == left || y == top || x == left + s - 1 || y == top + s - 1;
+                    bits[(y * w + x) as usize] = if edge { OPAQUE } else { WHITE };
+                }
+            }
+        }
+    }
+
+    /// Draws the window and moves it to its place, all at once.
+    fn show(&self, h: HWND, [x, y, w, height]: [i32; 4]) {
         let Some(f) = &self.frame else { return };
-        let info = BITMAPINFO {
+        let info = |w: i32, h: i32| BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: f.w as i32,
-                biHeight: -(f.h as i32),
+                biWidth: w,
+                biHeight: -h,
                 biPlanes: 1,
                 biBitCount: 32,
                 ..Default::default()
             },
             ..Default::default()
         };
+        let [px, py, pw, ph] = self.webcam.get().part(f.w as u32, f.h as u32).map(|v| v as i32);
         unsafe {
-            SetStretchBltMode(dc, HALFTONE);
-            let _ = SetBrushOrgEx(dc, 0, 0, None);
-            let px = f.bgra.as_ptr() as *const _;
-            StretchDIBits(dc, 0, 0, w, h, 0, 0, f.w as i32, f.h as i32, Some(px), &info, DIB_RGB_COLORS, SRCCOPY);
-            if !self.hover && self.grab.is_none() {
-                return;
+            let dc = CreateCompatibleDC(None);
+            let mut bits = std::ptr::null_mut();
+            if let Ok(bmp) = CreateDIBSection(Some(dc), &info(w, height), DIB_RGB_COLORS, &mut bits, None, 0) {
+                let old = SelectObject(dc, bmp.into());
+                SetStretchBltMode(dc, HALFTONE);
+                let _ = SetBrushOrgEx(dc, 0, 0, None);
+                let camera = f.bgra.as_ptr() as *const _;
+                StretchDIBits(dc, 0, 0, w, height, px, py, pw, ph, Some(camera), &info(f.w as i32, f.h as i32), DIB_RGB_COLORS, SRCCOPY);
+                let _ = GdiFlush();
+                self.paint(w, height, std::slice::from_raw_parts_mut(bits as *mut u32, (w * height) as usize));
+                let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
+                let (at, size, from) = (POINT { x, y }, SIZE { cx: w, cy: height }, POINT::default());
+                let _ = UpdateLayeredWindow(h, None, Some(&at), Some(&size), Some(dc), Some(&from), COLORREF(0), Some(&blend), ULW_ALPHA);
+                SelectObject(dc, old);
+                let _ = DeleteObject(bmp.into());
             }
-            let (white, dark) = (HBRUSH(GetStockObject(WHITE_BRUSH).0), HBRUSH(GetStockObject(BLACK_BRUSH).0));
-            let s = self.handle();
-            FrameRect(dc, &RECT { left: 0, top: 0, right: w, bottom: h }, white);
-            for (x, y) in [(0, 0), (w - s, 0), (0, h - s), (w - s, h - s)] {
-                let r = RECT { left: x, top: y, right: x + s, bottom: y + s };
-                FillRect(dc, &r, white);
-                FrameRect(dc, &r, dark);
-            }
+            let _ = DeleteDC(dc);
         }
     }
 }
@@ -112,28 +168,6 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
     };
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_ERASEBKGND => LRESULT(1),
-        WM_PAINT => {
-            unsafe {
-                let (mut ps, mut r) = (PAINTSTRUCT::default(), RECT::default());
-                let dc = BeginPaint(h, &mut ps);
-                let _ = GetClientRect(h, &mut r);
-                // Draw in memory first, otherwise the corners flicker.
-                let memory = CreateCompatibleDC(Some(dc));
-                let bmp = CreateCompatibleBitmap(dc, r.right, r.bottom);
-                let old = SelectObject(memory, bmp.into());
-                with_view(|v| {
-                    v.paint(memory, r.right, r.bottom);
-                    Some(())
-                });
-                let _ = BitBlt(dc, 0, 0, r.right, r.bottom, Some(memory), 0, 0, SRCCOPY);
-                SelectObject(memory, old);
-                let _ = DeleteObject(bmp.into());
-                let _ = DeleteDC(memory);
-                let _ = EndPaint(h, &ps);
-            }
-            LRESULT(0)
-        }
         WM_SETCURSOR => unsafe {
             let mut p = POINT::default();
             let _ = GetCursorPos(&mut p);
@@ -185,8 +219,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 
 pub struct Overlay {
     window: isize,
-    /// Where the window is right now; `None` while it is hidden.
-    shown: Option<[i32; 4]>,
+    /// Where the window is right now, and how it looks there; `None` while it is hidden.
+    shown: Option<([i32; 4], Webcam)>,
 }
 
 impl Overlay {
@@ -197,14 +231,13 @@ impl Overlay {
             let instance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
             CLASS.call_once(|| {
                 RegisterClassW(&WNDCLASSW {
-                    style: CS_HREDRAW | CS_VREDRAW,
                     lpfnWndProc: Some(proc),
                     hInstance: instance,
                     lpszClassName: w!("CleanRecorderWebcam"),
                     ..Default::default()
                 });
             });
-            let ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+            let ex = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
             let h = CreateWindowExW(ex, w!("CleanRecorderWebcam"), PCWSTR::null(), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance), None).ok()?;
             let overlay = Self { window: h.0 as isize, shown: None };
             // Must never be skipped: otherwise the webcam would be in the video twice.
@@ -226,23 +259,27 @@ impl Overlay {
             changed = v.hover != hover || v.frame.as_ref().map(|f| f.number) != frame.as_ref().map(|f| f.number);
             v.hover = hover;
             v.frame = frame;
-            v.rect()
+            Some((v.rect()?, v.webcam.get()))
         });
         unsafe {
-            if target != self.shown {
-                let first = self.shown.is_none();
-                self.shown = target;
-                let Some([x, y, w, height]) = target else {
+            let Some((place, _)) = &target else {
+                if self.shown.take().is_some() {
                     let _ = ReleaseCapture();
                     let _ = ShowWindow(h, SW_HIDE);
-                    return;
-                };
-                let order = if first { SWP_SHOWWINDOW } else { SWP_NOZORDER };
-                let _ = SetWindowPos(h, Some(behind_main()), x, y, w, height, SWP_NOACTIVATE | order);
+                }
+                return;
+            };
+            if !changed && target == self.shown {
+                return;
             }
-            if changed && self.shown.is_some() {
-                let _ = InvalidateRect(Some(h), None, false);
+            with_view(|v| {
+                v.show(h, *place);
+                Some(())
+            });
+            if self.shown.is_none() {
+                let _ = SetWindowPos(h, Some(behind_main()), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
+            self.shown = target;
         }
     }
 }
@@ -275,7 +312,7 @@ impl Drop for Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Fit, FrameLayout, MonitorInfo, Webcam, WebcamPlace};
+    use crate::model::{Fit, FrameLayout, MonitorInfo, Outline, WebcamPlace};
 
     #[test]
     #[ignore]
@@ -309,13 +346,37 @@ mod tests {
         let mut affinity = 0;
         unsafe { GetWindowDisplayAffinity(h, &mut affinity) }.unwrap();
         assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE.0);
-        // Painted in the color of the webcam.
-        unsafe {
-            let _ = UpdateWindow(h);
-            let dc = GetDC(Some(h));
-            assert_eq!(GetPixel(dc, 160, 90).0, 0xC800C8);
-            ReleaseDC(Some(h), dc);
+        // Only the visible part takes the mouse, in every outline. The handles are part of it.
+        let camera = [0xC800C8u32; 320 * 180];
+        for (outline, corner_visible) in [(Outline::Circle, false), (Outline::Rounded, false), (Outline::Rectangle, true)] {
+            webcam.change(|w| w.set_outline(outline, 16.0 / 9.0, out));
+            o.update(frame(1));
+            let [x, y, w, height] = rect();
+            assert_eq!((x + w / 2, y + height / 2), (640, 360), "{outline:?}");
+            let hit = |x, y| unsafe { WindowFromPoint(POINT { x, y }) } == h;
+            assert!(hit(640, 360) && hit(x + w / 2, y + 2), "{outline:?}");
+            assert_eq!(hit(x + 1, y + 1), corner_visible, "{outline:?}");
+            let mut bits = camera[..(w * height) as usize].to_vec();
+            with_view(|v| {
+                v.hover = false;
+                v.paint(w, height, &mut bits);
+                Some(())
+            });
+            assert_eq!(bits[(height / 2 * w + w / 2) as usize], 0xFFC8_00C8);
+            assert_eq!(bits[0], if corner_visible { 0xFFC8_00C8 } else { 0 }, "{outline:?}");
+            assert_eq!(bits.iter().any(|p| (60..200).contains(&(p >> 24))), !corner_visible, "{outline:?}: soft edge");
         }
+        // The mirror turns every line around.
+        webcam.change(|w| w.mirror = true);
+        let mut bits: Vec<u32> = (0..180).flat_map(|_| 0..320u32).collect();
+        with_view(|v| {
+            v.paint(320, 180, &mut bits);
+            Some(())
+        });
+        assert_eq!((bits[0], bits[319]), (0xFF00_0000 | 319, 0xFF00_0000));
+        webcam.change(|w| w.mirror = false);
+        o.update(frame(1));
+        assert_eq!(rect(), [480, 270, 320, 180]);
 
         send(WM_LBUTTONDOWN, 160, 90);
         send(WM_MOUSEMOVE, 60, 40);
