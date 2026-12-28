@@ -8,23 +8,24 @@ use windows::Win32::Graphics::Dwm::*;
 
 #[derive(Default)]
 pub struct Thumbnails {
-    items: Vec<(isize, isize)>,
+    items: Vec<(isize, Option<isize>)>,
 }
 
 impl Thumbnails {
-    /// `area`: the whole display; `visible`: the part of it that is in the video.
-    pub fn update(&mut self, windows: &[LiveWindow], area: Rect, visible: Rect, ppp: f32) -> bool {
+    /// `displays`: for each display its whole area and the part of it that is in the video.
+    pub fn update(&mut self, windows: &[LiveWindow], displays: &[(Rect, Rect)], ppp: f32) -> bool {
         // Thumbnails registered later are on top, so the order matters too.
         if !self.items.iter().map(|i| i.0).eq(windows.iter().map(|w| w.hwnd)) {
             self.clear();
             for w in windows {
-                if let Ok(t) = unsafe { DwmRegisterThumbnail(main_window(), hwnd(w.hwnd)) } {
-                    self.items.push((w.hwnd, t));
-                }
+                // `None` for a window that was just closed, so the list stays in step.
+                let t = unsafe { DwmRegisterThumbnail(main_window(), hwnd(w.hwnd)) }.ok();
+                self.items.push((w.hwnd, t));
             }
         }
-        for w in windows {
-            let Some((_, id)) = self.items.iter().find(|i| i.0 == w.hwnd) else { continue };
+        // A window on two displays is in the list twice.
+        for (w, (_, id)) in windows.iter().zip(&self.items) {
+            let (Some(id), Some(&(area, visible))) = (id, displays.get(w.display)) else { continue };
             let size = unsafe { DwmQueryThumbnailSourceSize(*id) }.unwrap_or_default();
             // Crop at the edge of the preview.
             let clip = |p: f32, l: f32, from: f32, to: f32| ((from - p) / l).clamp(0.0, 1.0)..((to - p) / l).clamp(0.0, 1.0);
@@ -54,7 +55,7 @@ impl Thumbnails {
     }
 
     pub fn clear(&mut self) {
-        for (_, id) in self.items.drain(..) {
+        for id in self.items.drain(..).filter_map(|i| i.1) {
             let _ = unsafe { DwmUnregisterThumbnail(id) };
         }
     }

@@ -7,7 +7,7 @@ use super::audio::{self, Block, Channel, Input, Mixer, Packet, Recorder};
 use super::clock::Clock;
 use super::filter::{Filter, Program};
 use super::webcam::{CameraFrame, LiveWebcam};
-use crate::model::{ALL_SOUND_HINT, AUDIO_BITRATE, AUDIO_TRACKS, AppSound, LOST_TRACKS_HINT, Levels, SIDE_FILES_HINT, SessionConfig, SoundConfig, SoundFrom, Volumes, Webcam, side_files};
+use crate::model::{ALL_SOUND_HINT, AUDIO_BITRATE, AUDIO_TRACKS, AppSound, FrameLayout, LOST_TRACKS_HINT, Levels, MonitorInfo, SIDE_FILES_HINT, SessionConfig, SoundConfig, SoundFrom, VideoLayout, Volumes, Webcam, side_files};
 use image::RgbaImage;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -27,7 +27,7 @@ use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::STREAM_SEEK_SET;
@@ -153,11 +153,11 @@ struct Source {
 }
 
 impl Source {
-    fn open(gpu: &Gpu, cfg: &SessionConfig) -> Res<Self> {
+    fn open(gpu: &Gpu, monitor: HMONITOR, cursor: bool) -> Res<Self> {
         let what = "Cannot start screen capture";
         unsafe {
             let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().ctx(what)?;
-            let item: GraphicsCaptureItem = interop.CreateForMonitor(HMONITOR(cfg.displays[0].monitor.handle as *mut _)).ctx(what)?;
+            let item: GraphicsCaptureItem = interop.CreateForMonitor(monitor).ctx(what)?;
             let dxgi: IDXGIDevice = gpu.device.cast().ctx(what)?;
             let device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi).and_then(|d| d.cast()).ctx(what)?;
             let size = item.Size().ctx(what)?;
@@ -172,7 +172,7 @@ impl Source {
                 let _ = session.SetIsBorderRequired(false);
             }
             let source = Self { pool, session, size: (size.Width as u32, size.Height as u32) };
-            source.show_cursor(cfg.cursor);
+            source.show_cursor(cursor);
             source.session.StartCapture().ctx(what)?;
             Ok(source)
         }
@@ -204,6 +204,114 @@ impl Drop for Source {
     fn drop(&mut self) {
         let _ = self.session.Close();
         let _ = self.pool.Close();
+    }
+}
+
+/// Desktop coordinates of a display; `None` if Windows does not know it by this handle any more.
+fn area_of(monitor: HMONITOR) -> Option<RECT> {
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { GetMonitorInfoW(monitor, &mut mi) }.as_bool().then_some(mi.rcMonitor)
+}
+
+/// A display in the video. Each one holds back its own pictures if something must not be seen.
+struct Screen {
+    id: String,
+    name: String,
+    monitor: HMONITOR,
+    area: RECT,
+    source: Source,
+    /// The newest picture, not checked yet.
+    latest: ID3D11Texture2D,
+    /// The newest picture that was checked. Only this one gets into the video.
+    clean: ID3D11Texture2D,
+    /// `latest` is newer than `clean`.
+    pending: bool,
+    has_clean: bool,
+    /// `clean` is newer than the last composed picture.
+    changed: bool,
+    blocked_until: Option<Instant>,
+    blocked_since: Option<Instant>,
+    /// Windows does not list the display since then.
+    lost: Option<Instant>,
+    /// Unplugged. Its last picture stays until the end, even if it comes back.
+    gone: bool,
+}
+
+impl Screen {
+    /// So the animation of a window that is just minimized is not visible either.
+    const GRACE: Duration = Duration::from_millis(350);
+
+    fn open(gpu: &Gpu, m: &MonitorInfo, cursor: bool) -> Res<Self> {
+        let monitor = HMONITOR(m.handle as *mut _);
+        let source = Source::open(gpu, monitor, cursor)?;
+        let (w, h) = source.size;
+        Ok(Self {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            monitor,
+            area: RECT { left: m.x, top: m.y, right: m.x + m.w, bottom: m.y + m.h },
+            latest: gpu.texture(w, h)?,
+            clean: gpu.texture(w, h)?,
+            source,
+            pending: false,
+            has_clean: false,
+            changed: true,
+            blocked_until: None,
+            blocked_since: None,
+            lost: None,
+            gone: false,
+        })
+    }
+
+    /// Before the check: where the display is right now. Windows moves the others when one is unplugged, and
+    /// with an old place a window could be overlooked. Returns whether the place is certain.
+    fn locate(&mut self, now: Instant) -> bool {
+        if self.gone {
+            return false;
+        }
+        if self.lost.is_none() && area_of(self.monitor) == Some(self.area) {
+            return true;
+        }
+        match super::monitors().into_iter().find(|m| m.id == self.id) {
+            Some(m) => {
+                self.monitor = HMONITOR(m.handle as *mut _);
+                self.area = RECT { left: m.x, top: m.y, right: m.x + m.w, bottom: m.y + m.h };
+                self.lost = None;
+                self.hold(now);
+                true
+            }
+            None => {
+                // While Windows switches over, a display can be missing for a moment.
+                self.gone = self.lost.get_or_insert(now).elapsed() > Duration::from_secs(1);
+                false
+            }
+        }
+    }
+
+    fn hold(&mut self, now: Instant) {
+        self.blocked_until = Some(now + Self::GRACE);
+    }
+
+    /// Takes over the newest picture if it is clean. `offender`: a window on this display that must not be seen.
+    /// Returns what to tell about it.
+    fn accept(&mut self, gpu: &Gpu, now: Instant, offender: Option<String>, several: bool) -> Option<String> {
+        let mut note = None;
+        if let Some(title) = offender {
+            self.hold(now);
+            let since = *self.blocked_since.get_or_insert(now);
+            if since.elapsed() > Duration::from_secs(2) {
+                let title = if title.is_empty() { "A window".into() } else { format!("“{title}”") };
+                let what = if several { &self.name } else { "video" };
+                note = Some(format!("{title} cannot be hidden, {what} is frozen"));
+            }
+        } else {
+            self.blocked_since = None;
+        }
+        if self.pending && self.blocked_until.is_none_or(|t| now >= t) {
+            unsafe { gpu.context.CopyResource(&self.clean, &self.latest) };
+            (self.pending, self.has_clean, self.changed) = (false, true, true);
+        }
+        note
     }
 }
 
@@ -330,23 +438,37 @@ fn upload_image(gpu: &Gpu, to: &ID3D11Texture2D, img: &RgbaImage) {
     gpu.upload(to, img.width() as usize, img.height() as usize, &bgra);
 }
 
-/// Puts background, display and webcam together into one picture.
-struct Composer {
-    canvas: ID3D11Texture2D,
-    background: Option<ID3D11Texture2D>,
+/// One display in the size it has in the video.
+struct DisplayLayer {
     scaler: Converter,
     scaled: ID3D11Texture2D,
     at: [u32; 4],
+    empty: bool,
+}
+
+impl DisplayLayer {
+    fn new(gpu: &Gpu, display: &ID3D11Texture2D, size: (u32, u32), place: &FrameLayout, fps: u32) -> Res<Self> {
+        let [_, _, w, h] = place.dst;
+        let scaler = Converter::new(gpu, display, size, place.src, (w, h), fps, Colors::Rgb)?;
+        Ok(Self { scaler, scaled: gpu.texture(w, h)?, at: place.dst, empty: true })
+    }
+}
+
+/// Puts background, displays and webcam together into one picture.
+struct Composer {
+    canvas: ID3D11Texture2D,
+    background: Option<ID3D11Texture2D>,
+    /// From back to front.
+    displays: Vec<DisplayLayer>,
     webcam: Option<WebcamLayer>,
-    out: (u32, u32),
+    layout: VideoLayout,
     fps: u32,
 }
 
 impl Composer {
-    fn new(gpu: &Gpu, display: &ID3D11Texture2D, size: (u32, u32), cfg: &SessionConfig) -> Res<Self> {
-        let out = cfg.out_size;
-        let [_, _, w, h] = cfg.layout.dst;
-        let scaled = gpu.texture(w, h)?;
+    /// `displays`: picture and size of each display, in the order of the layout.
+    fn new(gpu: &Gpu, displays: &[(&ID3D11Texture2D, (u32, u32))], cfg: &SessionConfig) -> Res<Self> {
+        let out = cfg.layout.out;
         let background = match &cfg.background {
             Some(img) if img.dimensions() == out => {
                 let t = gpu.texture(out.0, out.1)?;
@@ -358,11 +480,13 @@ impl Composer {
         Ok(Self {
             canvas: gpu.texture(out.0, out.1)?,
             background,
-            scaler: Converter::new(gpu, display, size, cfg.layout.src, (w, h), cfg.fps, Colors::Rgb)?,
-            scaled,
-            at: cfg.layout.dst,
+            displays: displays
+                .iter()
+                .zip(&cfg.layout.places)
+                .map(|((picture, size), place)| DisplayLayer::new(gpu, picture, *size, place, cfg.fps))
+                .collect::<Res<_>>()?,
             webcam: None,
-            out,
+            layout: cfg.layout.clone(),
             fps: cfg.fps,
         })
     }
@@ -370,7 +494,7 @@ impl Composer {
     /// Another image of the same size.
     fn set_background(&self, gpu: &Gpu, img: &RgbaImage) {
         if let Some(t) = &self.background
-            && img.dimensions() == self.out
+            && img.dimensions() == self.layout.out
         {
             upload_image(gpu, t, img);
         }
@@ -378,26 +502,34 @@ impl Composer {
 
     /// Turns the finished picture into the encoder's colors.
     fn converter(&self, gpu: &Gpu) -> Res<Converter> {
-        Converter::new(gpu, &self.canvas, self.out, [0, 0, self.out.0, self.out.1], self.out, self.fps, Colors::Video)
+        let out = self.layout.out;
+        Converter::new(gpu, &self.canvas, out, [0, 0, out.0, out.1], out, self.fps, Colors::Video)
     }
 
-    fn run(&mut self, gpu: &Gpu, webcam: Option<(&Webcam, &CameraFrame)>) -> Res<()> {
+    /// `changed`: which displays have a new picture since the last time.
+    fn run(&mut self, gpu: &Gpu, changed: &[bool], webcam: Option<(&Webcam, &CameraFrame)>) -> Res<()> {
+        let out = self.layout.out;
         if let Some(b) = &self.background {
             unsafe { gpu.context.CopyResource(&self.canvas, b) };
         }
-        self.scaler.run(&self.scaled, 0)?;
-        gpu.place(&self.canvas, self.at, &self.scaled);
+        for (d, changed) in self.displays.iter_mut().zip(changed) {
+            if *changed || d.empty {
+                d.scaler.run(&d.scaled, 0)?;
+                d.empty = false;
+            }
+            gpu.place(&self.canvas, d.at, &d.scaled);
+        }
         let Some((settings, frame)) = webcam else { return Ok(()) };
-        let at = settings.rect(frame.w as f32 / frame.h as f32, self.out);
+        let at = self.layout.webcam_rect(settings, frame.w as f32 / frame.h as f32);
         if self.webcam.as_ref().is_none_or(|l| l.size != (frame.w, frame.h)) {
             let from = (frame.w as u32, frame.h as u32);
             let input = gpu.texture(from.0, from.1)?;
             self.webcam = Some(WebcamLayer {
                 number: 0,
                 size: (frame.w, frame.h),
-                scaler: Converter::new(gpu, &input, from, [0, 0, from.0, from.1], self.out, self.fps, Colors::Rgb)?,
+                scaler: Converter::new(gpu, &input, from, [0, 0, from.0, from.1], out, self.fps, Colors::Rgb)?,
                 input,
-                scaled: gpu.texture(self.out.0, self.out.1)?,
+                scaled: gpu.texture(out.0, out.1)?,
                 at: [0; 4],
             });
         }
@@ -565,7 +697,7 @@ impl Writer {
     /// `tracks`: number of audio tracks.
     fn new(gpu: &Gpu, path: &Path, cfg: &SessionConfig, hardware: bool, tracks: usize) -> windows::core::Result<Self> {
         unsafe {
-            let (w, h) = cfg.out_size;
+            let (w, h) = cfg.layout.out;
             let mut token = 0;
             let mut manager = None;
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
@@ -1107,30 +1239,24 @@ pub fn record(
 ) -> Res<()> {
     let _rt = Runtime::new()?;
     let gpu = Gpu::new()?;
-    let source = Source::open(&gpu, cfg)?;
-    let latest = gpu.texture(source.size.0, source.size.1)?;
-    let clean = gpu.texture(source.size.0, source.size.1)?;
+    let mut screens = cfg.displays.iter().map(|d| Screen::open(&gpu, &d.monitor, cfg.cursor)).collect::<Res<Vec<_>>>()?;
+    let several = screens.len() > 1;
     let mut cfg = cfg.clone();
-    // Without webcam and border, the display goes straight to the encoder.
-    let mut composer = if webcam.get().on || !cfg.layout.covers(cfg.out_size) {
-        Some(Composer::new(&gpu, &clean, source.size, &cfg)?)
-    } else {
-        None
+    let compose = |screens: &[Screen], cfg: &SessionConfig| {
+        let pictures: Vec<_> = screens.iter().map(|s| (&s.clean, s.source.size)).collect();
+        Composer::new(&gpu, &pictures, cfg)
     };
+    // One display without webcam and border goes straight to the encoder.
+    let mut composer = if several || webcam.get().on || !cfg.layout.covers() { Some(compose(&screens, &cfg)?) } else { None };
     let mut conv = match &composer {
         Some(c) => c.converter(&gpu)?,
-        None => Converter::new(&gpu, &clean, source.size, cfg.layout.src, cfg.out_size, cfg.fps, Colors::Video)?,
+        None => Converter::new(&gpu, &screens[0].clean, screens[0].source.size, cfg.layout.places[0].src, cfg.layout.out, cfg.fps, Colors::Video)?,
     };
     let clock = Arc::new(Clock::default());
     let mut sound = Sound::open(&cfg.sound, &clock, filter)?;
     sound.mixer.separate = cfg.separate_tracks;
     let writer = Writer::start(&gpu, path, &cfg, cfg.separate_tracks && can_separate_tracks()).ctx("Cannot start the video encoder")?;
 
-    let m = &cfg.displays[0].monitor;
-    let area = RECT { left: m.x, top: m.y, right: m.x + m.w, bottom: m.y + m.h };
-    let (mut pending, mut have_clean) = (false, false);
-    let mut blocked_until: Option<Instant> = None;
-    let mut blocked_since: Option<Instant> = None;
     let opened = Instant::now();
     let mut started = false;
     let mut measured = Instant::now();
@@ -1139,7 +1265,7 @@ pub fn record(
 
     while !control.stop.load(Ordering::Relaxed) {
         if let Some(new) = control.update.lock().unwrap().take() {
-            source.show_cursor(new.cursor);
+            screens.iter().for_each(|s| s.source.show_cursor(new.cursor));
             sound.change(&new.sound);
             if let (Some(c), Some(img)) = (&composer, &new.background)
                 && !cfg.background.as_ref().is_some_and(|old| Arc::ptr_eq(old, img))
@@ -1151,35 +1277,35 @@ pub fn record(
         if let Some(v) = control.volumes.lock().unwrap().take() {
             sound.set_volumes(v);
         }
-        // Order matters: fetch the frame first, then check whether it was clean.
-        match source.latest(&gpu, &latest) {
-            Ok(new) => pending |= new,
-            Err(e) => {
-                result = Err(e);
-                break;
-            }
-        }
+        // Order matters: fetch the frames of all displays first, then check whether they were clean.
+        let fetched: Vec<Res<bool>> = screens.iter().map(|s| if s.gone { Ok(false) } else { s.source.latest(&gpu, &s.latest) }).collect();
         let now = Instant::now();
+        let certain: Vec<bool> = screens.iter_mut().map(|s| s.locate(now)).collect();
+        let areas: Vec<RECT> = screens.iter().map(|s| s.area).collect();
         let mut note = None;
-        if let Some(title) = filter.offender(&area) {
-            // Grace period so the minimize animation is not visible either.
-            blocked_until = Some(now + Duration::from_millis(350));
-            let since = *blocked_since.get_or_insert(now);
-            if since.elapsed() > Duration::from_secs(2) {
-                let title = if title.is_empty() { "A window".into() } else { format!("“{title}”") };
-                note = Some(format!("{title} cannot be hidden, video is frozen"));
+        let checked = fetched.into_iter().zip(certain).zip(filter.offenders(&areas));
+        for (s, ((new, certain), offender)) in screens.iter_mut().zip(checked) {
+            match new {
+                Ok(new) => s.pending |= new,
+                // A display that was just unplugged is no reason to stop.
+                Err(e) if certain => result = Err(e),
+                Err(_) => {}
             }
-        } else {
-            blocked_since = None;
+            if certain {
+                note = note.or(s.accept(&gpu, now, offender, several));
+            } else if s.gone {
+                note = note.or(Some(format!("{} is not connected any more. Its last picture stays in the video.", s.name)));
+            }
         }
-        if pending && blocked_until.is_none_or(|t| now >= t) {
-            unsafe { gpu.context.CopyResource(&clean, &latest) };
-            pending = false;
-            have_clean = true;
+        if result.is_err() {
+            break;
         }
-        if !have_clean {
+        if !screens.iter().all(|s| s.has_clean) {
             if opened.elapsed() > Duration::from_secs(8) {
-                result = Err(note.unwrap_or_else(|| "Windows does not provide a picture of this display.".into()));
+                result = Err(note.unwrap_or_else(|| {
+                    let name = screens.iter().find(|s| !s.has_clean).filter(|_| several).map_or("this display", |s| &s.name);
+                    format!("Windows does not provide a picture of {name}.")
+                }));
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -1216,7 +1342,7 @@ pub fn record(
             clock.run(now);
             started = true;
             if picture.is_some() && composer.is_none() {
-                match Composer::new(&gpu, &clean, source.size, &cfg).and_then(|c| Ok((c.converter(&gpu)?, c))) {
+                match compose(&screens, &cfg).and_then(|c| Ok((c.converter(&gpu)?, c))) {
                     Ok((v, c)) => (conv, composer) = (v, Some(c)),
                     Err(e) => {
                         result = Err(e);
@@ -1224,7 +1350,8 @@ pub fn record(
                     }
                 }
             }
-            let drawn = composer.as_mut().map_or(Ok(()), |c| c.run(&gpu, picture.as_ref().map(|(w, f)| (w, f))));
+            let changed: Vec<bool> = screens.iter_mut().map(|s| std::mem::take(&mut s.changed)).collect();
+            let drawn = composer.as_mut().map_or(Ok(()), |c| c.run(&gpu, &changed, picture.as_ref().map(|(w, f)| (w, f))));
             if let Err(e) = drawn.and_then(|_| writer.write_frame(&conv, n, cfg.fps)) {
                 result = Err(e);
                 break;
@@ -1260,7 +1387,7 @@ pub fn record(
     if started {
         let _ = sound.write(&writer, true);
     }
-    drop(source);
+    drop(screens);
     if !started {
         // Without a single frame there is no usable file.
         drop(writer);
@@ -1287,7 +1414,7 @@ mod tests {
 
     fn config(format: Format, fit: Fit) -> SessionConfig {
         let display = (1920, 1080);
-        let out_size = format.size().unwrap_or(display);
+        let out = format.size().unwrap_or(display);
         SessionConfig {
             displays: vec![StageDisplay { monitor: MonitorInfo { x: 0, y: 0, w: 1920, h: 1080, scale: 1.0, ..Default::default() }, wallpaper: Default::default(), gone: false }],
             label_dark: false,
@@ -1298,9 +1425,8 @@ mod tests {
             sound: SoundConfig { microphone: None, system_audio: true, sound_from: SoundFrom::All, volumes: Volumes::default() },
             separate_tracks: false,
             webcam: Webcam::default(),
-            layout: FrameLayout::new(display, out_size, fit, 0.0),
-            background: Some(Arc::new(image::RgbaImage::from_pixel(out_size.0, out_size.1, image::Rgba([0, 0, 200, 255])))),
-            out_size,
+            layout: VideoLayout::single(FrameLayout::new(display, out, fit, 0.0), out),
+            background: Some(Arc::new(image::RgbaImage::from_pixel(out.0, out.1, image::Rgba([0, 0, 200, 255])))),
             fps: 60,
             bitrate: 8_000_000,
             output: None,
@@ -1352,8 +1478,8 @@ mod tests {
         let webcam = Webcam { on: true, x: 1.0, y: 1.0, size: 0.5, ..Default::default() };
 
         let cfg = config(Format::TikTok, Fit::Whole);
-        let mut c = Composer::new(&gpu, &d, (1920, 1080), &cfg).unwrap();
-        c.run(&gpu, Some((&webcam, &frame(1)))).unwrap();
+        let mut c = Composer::new(&gpu, &[(&d, (1920, 1080))], &cfg).unwrap();
+        c.run(&gpu, &[true], Some((&webcam, &frame(1)))).unwrap();
         for (x, y, want) in [
             (540, 100, blue),
             (540, 652, blue),
@@ -1370,26 +1496,82 @@ mod tests {
         // Moved and resized while recording, with the same webcam picture.
         for (size, inside, outside) in [(1.0, (5, 5), (5, 615)), (0.25, (265, 145), (275, 5))] {
             let moved = Webcam { x: 0.0, y: 0.0, size, ..webcam.clone() };
-            c.run(&gpu, Some((&moved, &frame(1)))).unwrap();
+            c.run(&gpu, &[true], Some((&moved, &frame(1)))).unwrap();
             for (at, want) in [(inside, pink), (outside, blue), ((1070, 1910), blue)] {
                 let got = pixel(&gpu, &c.canvas, at.0, at.1);
                 assert!(near(got, want), "moved, {size} {at:?}: {got:?} instead of {want:?}");
             }
         }
         // Switched off again: nothing may be left over.
-        c.run(&gpu, None).unwrap();
+        c.run(&gpu, &[true], None).unwrap();
         assert!(near(pixel(&gpu, &c.canvas, 1070, 1910), blue));
         // Another wallpaper while recording.
         c.set_background(&gpu, &RgbaImage::from_pixel(1080, 1920, image::Rgba([200, 200, 0, 255])));
-        c.run(&gpu, None).unwrap();
+        c.run(&gpu, &[true], None).unwrap();
         assert!(near(pixel(&gpu, &c.canvas, 1070, 1910), [200, 200, 0]));
         assert!(near(pixel(&gpu, &c.canvas, 100, 662), green));
 
         // The left part fills the video, so nothing of the red half is visible.
-        let mut c = Composer::new(&gpu, &d, (1920, 1080), &config(Format::TikTok, Fit::Fill)).unwrap();
-        c.run(&gpu, None).unwrap();
+        let mut c = Composer::new(&gpu, &[(&d, (1920, 1080))], &config(Format::TikTok, Fit::Fill)).unwrap();
+        c.run(&gpu, &[true], None).unwrap();
         for (x, y) in [(2, 2), (1077, 2), (2, 1917), (1077, 1917)] {
             assert!(near(pixel(&gpu, &c.canvas, x, y), green));
+        }
+    }
+
+    /// A picture in one color.
+    fn plain(gpu: &Gpu, w: u32, h: u32, [r, g, b]: [u8; 3]) -> ID3D11Texture2D {
+        let t = gpu.texture(w, h).unwrap();
+        gpu.upload(&t, w as usize, h as usize, &[b, g, r, 255].repeat((w * h) as usize));
+        t
+    }
+
+    /// Three displays of different sizes, exactly where the layout says, and the webcam on the first one.
+    #[test]
+    #[ignore]
+    fn several_displays_are_put_together_as_calculated() {
+        let _rt = Runtime::new().unwrap();
+        let gpu = Gpu::new().unwrap();
+        let displays: Vec<MonitorInfo> = [(0, 0, 1920, 1080), (-2560, 0, 2560, 1440), (1920, -200, 1080, 1920)]
+            .into_iter()
+            .map(|(x, y, w, h)| MonitorInfo { x, y, w, h, scale: 1.0, ..Default::default() })
+            .collect();
+        let colors = [[200, 0, 0], [0, 200, 0], [200, 200, 0]];
+        let (blue, pink, white) = ([0, 0, 200], [200, 0, 200], [220, 220, 220]);
+        let pictures: Vec<_> = displays.iter().zip(colors).map(|(m, c)| plain(&gpu, m.w as u32, m.h as u32, c)).collect();
+        for format in [Format::Display, Format::TikTok, Format::InstagramFeed, Format::Square, Format::YouTube] {
+            let mut cfg = config(format, Fit::Whole);
+            cfg.layout = Settings { format, ..Default::default() }.video_layout(&displays);
+            let out = cfg.layout.out;
+            cfg.background = Some(Arc::new(image::RgbaImage::from_pixel(out.0, out.1, image::Rgba([0, 0, 200, 255]))));
+            let list: Vec<_> = pictures.iter().zip(&displays).map(|(t, m)| (t, (m.w as u32, m.h as u32))).collect();
+            let mut c = Composer::new(&gpu, &list, &cfg).unwrap();
+            let webcam = Webcam { on: true, x: 1.0, y: 1.0, size: 0.3, ..Default::default() };
+            c.run(&gpu, &[true; 3], Some((&webcam, &frame(1)))).unwrap();
+            let camera = cfg.layout.webcam_rect(&webcam, 16.0 / 9.0);
+            let inside = |r: [u32; 4], x: u32, y: u32| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3];
+            let expected = |x: u32, y: u32| {
+                let shown = cfg.layout.places.iter().position(|p| inside(p.dst, x, y));
+                if inside(camera, x, y) { pink } else { shown.map_or(blue, |i| colors[i]) }
+            };
+            // Both sides of every edge.
+            for [x, y, w, h] in cfg.layout.places.iter().map(|p| p.dst).chain([camera]) {
+                let (mx, my) = (x + w / 2, y + h / 2);
+                for (px, py) in [(x, my), (x.wrapping_sub(1), my), (x + w - 1, my), (x + w, my), (mx, y), (mx, y.wrapping_sub(1)), (mx, y + h - 1), (mx, y + h)] {
+                    if px < out.0 && py < out.1 {
+                        let (got, want) = (pixel(&gpu, &c.canvas, px, py), expected(px, py));
+                        assert!(near(got, want), "{format:?} {px},{py}: {got:?} instead of {want:?}, {:?}", cfg.layout);
+                    }
+                }
+            }
+            // Only the display with a new picture is drawn again.
+            let [x, y, w, h] = cfg.layout.places[1].dst;
+            gpu.upload(&pictures[1], 2560, 1440, &[220, 220, 220, 255].repeat(2560 * 1440));
+            c.run(&gpu, &[true, false, true], None).unwrap();
+            assert!(near(pixel(&gpu, &c.canvas, x + w / 2, y + h / 2), colors[1]));
+            c.run(&gpu, &[false, true, false], None).unwrap();
+            assert!(near(pixel(&gpu, &c.canvas, x + w / 2, y + h / 2), white));
+            gpu.upload(&pictures[1], 2560, 1440, &[0, 200, 0, 255].repeat(2560 * 1440));
         }
     }
 
@@ -1403,7 +1585,7 @@ mod tests {
         let gpu = Gpu::new().unwrap();
         let mut cfg = config(Format::Square, Fit::Whole);
         cfg.sound.system_audio = false;
-        let mut c = Composer::new(&gpu, &display(&gpu), (1920, 1080), &cfg).unwrap();
+        let mut c = Composer::new(&gpu, &[(&display(&gpu), (1920, 1080))], &cfg).unwrap();
         let conv = c.converter(&gpu).unwrap();
         let path = dir.join("Sound.mp4");
         let writer = Writer::new(&gpu, &path, &cfg, true, 1).or_else(|_| Writer::new(&gpu, &path, &cfg, false, 1)).unwrap();
@@ -1417,7 +1599,7 @@ mod tests {
                 sound.change(&cfg.sound);
             }
             clock.run(Instant::now());
-            c.run(&gpu, None).unwrap();
+            c.run(&gpu, &[true], None).unwrap();
             writer.write_frame(&conv, n, 60).unwrap();
             sound.write(&writer, false).unwrap();
             assert_eq!(sound.error(), None);
@@ -1641,7 +1823,7 @@ mod tests {
         let webcam = Webcam { on: true, ..Default::default() };
         for format in [Format::TikTok, Format::InstagramFeed, Format::Square, Format::YouTube] {
             let cfg = config(format, Fit::Whole);
-            let mut c = Composer::new(&gpu, &d, (1920, 1080), &cfg).unwrap();
+            let mut c = Composer::new(&gpu, &[(&d, (1920, 1080))], &cfg).unwrap();
             let conv = c.converter(&gpu).unwrap();
             let path = dir.join(format!("{format:?}.mp4"));
             let writer = Writer::new(&gpu, &path, &cfg, true, 1).or_else(|e| {
@@ -1660,7 +1842,7 @@ mod tests {
                     sound.write(&writer, false).unwrap();
                 }
                 clock.run(Instant::now());
-                c.run(&gpu, Some((&webcam, &frame(n)))).unwrap();
+                c.run(&gpu, &[true], Some((&webcam, &frame(n)))).unwrap();
                 written += writer.write_frame(&conv, n, 60).unwrap() as u32;
                 sound.write(&writer, false).unwrap();
                 let due = clock.due((n + 1) as f64 / 60.0).unwrap();
@@ -1672,6 +1854,113 @@ mod tests {
             writer.finish(&path).unwrap();
             println!("{format:?}: {written} of 120 frames, {:.3} s", clock.position(Instant::now()).unwrap());
             assert!(written > 110);
+        }
+    }
+
+    /// Covers a display with moving bars, in front of everything, until it is dropped.
+    struct Bars(Arc<AtomicBool>, Option<JoinHandle<()>>);
+
+    impl Bars {
+        fn show(m: &MonitorInfo) -> Self {
+            use windows::Win32::Graphics::Dwm::DwmFlush;
+            use windows::Win32::Graphics::Gdi::*;
+            use windows::Win32::UI::WindowsAndMessaging::*;
+            let (stop, m) = (Arc::new(AtomicBool::new(false)), m.clone());
+            let stopped = stop.clone();
+            let thread = std::thread::spawn(move || unsafe {
+                super::super::display::use_real_pixels();
+                let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+                let h = CreateWindowExW(ex, w!("STATIC"), PCWSTR::null(), WS_POPUP | WS_VISIBLE, m.x, m.y, m.w, m.h, None, None, None, None).unwrap();
+                let (dc, colors) = (GetDC(Some(h)), [0x3040C0, 0x40B060, 0xB06030].map(|c| CreateSolidBrush(COLORREF(c))));
+                for step in 0.. {
+                    for (i, x) in (0..m.w).step_by(120).enumerate() {
+                        let y = (step * 9 + i as i32 * 70) % m.h;
+                        FillRect(dc, &RECT { left: x, top: y - m.h, right: x + 100, bottom: y }, colors[i % 3]);
+                        FillRect(dc, &RECT { left: x, top: y, right: x + 100, bottom: y + m.h }, colors[(i + 1) % 3]);
+                    }
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                    if stopped.load(Ordering::Relaxed) || DwmFlush().is_err() {
+                        break;
+                    }
+                }
+                ReleaseDC(Some(h), dc);
+                colors.into_iter().for_each(|c| assert!(DeleteObject(c.into()).as_bool()));
+                DestroyWindow(h).unwrap();
+            });
+            Self(stop, Some(thread))
+        }
+    }
+
+    impl Drop for Bars {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+            let _ = self.1.take().unwrap().join();
+        }
+    }
+
+    /// Pictures in the video track of a file, and its length in seconds.
+    fn pictures(path: &Path) -> (u32, f64) {
+        let file = std::fs::read(path).unwrap();
+        let number = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+        let track = boxes(child(&file, b"moov")).into_iter().find(|(n, t)| *n == b"trak" && kind(t) == b"vide").unwrap().1;
+        let sizes = child(child(child(child(track, b"mdia"), b"minf"), b"stbl"), b"stsz");
+        let head = child(child(track, b"mdia"), b"mdhd");
+        let (scale, length) = match head[0] {
+            1 => (number(head, 20), u64::from_be_bytes(head[24..32].try_into().unwrap())),
+            _ => (number(head, 12), number(head, 16) as u64),
+        };
+        (number(sizes, 8), length as f64 / scale as f64)
+    }
+
+    /// Not a test but a measurement: how many pictures are left out at 60 fps. Covers the displays with moving
+    /// bars, so it runs only on request:
+    /// `CLEAN_RECORDER_MEASURE=1 cargo test --release dropped_pictures -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn dropped_pictures() {
+        if std::env::var_os("CLEAN_RECORDER_MEASURE").is_none() {
+            return;
+        }
+        super::super::display::use_real_pixels();
+        let dir = std::env::temp_dir().join("clean-recorder-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let all = super::super::monitors();
+        let mut runs: Vec<Vec<MonitorInfo>> = all.iter().map(|m| vec![m.clone()]).collect();
+        if all.len() > 1 {
+            runs.push(all.clone());
+        }
+        for chosen in runs {
+            let _bars: Vec<Bars> = chosen.iter().map(Bars::show).collect();
+            std::thread::sleep(Duration::from_millis(500));
+            let mut cfg = config(Format::Display, Fit::Whole);
+            cfg.displays = chosen.iter().map(|m| StageDisplay { monitor: m.clone(), wallpaper: Default::default(), gone: false }).collect();
+            (cfg.layout, cfg.background) = (Settings::default().video_layout(&chosen), None);
+            let size = cfg.layout.out;
+            cfg.bitrate = Quality::High.bitrate(size.0, size.1, 60);
+            cfg.sound.system_audio = false;
+            let path = dir.join("Dropped.mp4");
+            let control = Control::default();
+            let result = std::thread::scope(|s| {
+                let t = s.spawn(|| {
+                    super::super::display::use_real_pixels();
+                    let mut filter = Filter::new(&[]);
+                    filter.allow_all = true;
+                    let filter = Arc::new(filter);
+                    record(&cfg, &path, &filter, &LiveWebcam::new(Webcam::default()), &control, &Mutex::default())
+                });
+                std::thread::sleep(Duration::from_secs(8));
+                control.stop.store(true, Ordering::Relaxed);
+                t.join().unwrap()
+            });
+            result.unwrap();
+            let (count, seconds) = pictures(&path);
+            std::fs::remove_file(&path).unwrap();
+            let names: Vec<&str> = chosen.iter().map(|m| m.name.as_str()).collect();
+            let expected = (seconds * 60.0).round();
+            println!("{names:?}, {} x {}: {count} of {expected} pictures in {seconds:.2} s, {:.2} % left out", size.0, size.1, 100.0 * (1.0 - count as f64 / expected));
         }
     }
 
@@ -1822,7 +2111,7 @@ mod tests {
         let mut cfg = config(Format::Square, Fit::Whole);
         cfg.separate_tracks = true;
         cfg.sound.volumes.pc.percent = 50;
-        let mut c = Composer::new(&gpu, &display(&gpu), (1920, 1080), &cfg).unwrap();
+        let mut c = Composer::new(&gpu, &[(&display(&gpu), (1920, 1080))], &cfg).unwrap();
         let conv = c.converter(&gpu).unwrap();
         let _tone = audio::tests::Tone::new(2300.0);
         for inside in [true, false] {
@@ -1834,7 +2123,7 @@ mod tests {
             sound.mixer.separate = true;
             for n in 0..120u64 {
                 clock.run(Instant::now());
-                c.run(&gpu, None).unwrap();
+                c.run(&gpu, &[true], None).unwrap();
                 writer.write_frame(&conv, n, 60).unwrap();
                 sound.write(&writer, false).unwrap();
                 let due = clock.due((n + 1) as f64 / 60.0).unwrap();
@@ -1918,9 +2207,9 @@ mod tests {
         let _rt = Runtime::new().unwrap();
         let gpu = Gpu::new().unwrap();
         let cfg = config(Format::Square, Fit::Whole);
-        let mut c = Composer::new(&gpu, &display(&gpu), (1920, 1080), &cfg).unwrap();
+        let mut c = Composer::new(&gpu, &[(&display(&gpu), (1920, 1080))], &cfg).unwrap();
         let conv = c.converter(&gpu).unwrap();
-        c.run(&gpu, None).unwrap();
+        c.run(&gpu, &[true], None).unwrap();
         for (name, hardware) in [("graphics card", true), ("processor", false)] {
             let path = dir.join(format!("Three tracks, {name}.mp4"));
             let _ = std::fs::remove_file(&path);

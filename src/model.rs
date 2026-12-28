@@ -510,6 +510,189 @@ impl FrameLayout {
     }
 }
 
+/// Largest width and height of a video.
+const LIMIT: f64 = 4096.0;
+
+/// Most blocks of 16 × 16 pixels in a picture, by level 5.2 of H.264.
+const LEVEL: u32 = 36_864;
+
+/// Shrinks a video evenly until it is within level 5.2 of H.264. Graphics cards refuse more than that,
+/// and many players cannot play it.
+fn within_level(out: (u32, u32), fps: u32) -> (u32, u32) {
+    let blocks = |(w, h): (u32, u32)| w.div_ceil(16) * h.div_ceil(16);
+    let most = LEVEL.min(2_073_600 / fps.max(1));
+    let (mut size, mut k) = (out, 1.0);
+    while blocks(size) > most {
+        k = (k * 0.998f64).min((most as f64 / blocks(out) as f64).sqrt());
+        size = (even(out.0 as f64 * k, out.0), even(out.1 as f64 * k, out.1));
+    }
+    size
+}
+
+fn even(v: f64, max: u32) -> u32 {
+    (((v / 2.0).round() as u32) * 2).clamp(2, max)
+}
+
+/// The order in which displays are read: rows from top to bottom, each from left to right.
+fn reading_order(displays: &[MonitorInfo]) -> Vec<usize> {
+    let mut list: Vec<usize> = (0..displays.len()).collect();
+    list.sort_by_key(|&i| (displays[i].y, displays[i].x));
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    for i in list {
+        let middle = displays[i].y + displays[i].h / 2;
+        match rows.last_mut() {
+            Some(row) if middle < displays[row[0]].y + displays[row[0]].h => row.push(i),
+            _ => rows.push(vec![i]),
+        }
+    }
+    for row in &mut rows {
+        row.sort_by_key(|&i| displays[i].x);
+    }
+    rows.concat()
+}
+
+/// Several displays in one picture, never distorted. In any unit, only the proportions count.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Arrangement {
+    pub size: (f64, f64),
+    /// x, y, width, height in the order of the displays.
+    pub places: Vec<[f64; 4]>,
+}
+
+impl Arrangement {
+    /// Rows and columns so that the displays get as large as possible; side by side if that makes no difference.
+    /// `canvas`: the size of the video, `None` if it adapts to the displays. Then one unit is one pixel and no
+    /// display is smaller than in reality.
+    pub fn automatic(displays: &[MonitorInfo], canvas: Option<(u32, u32)>) -> Self {
+        let order = reading_order(displays);
+        let shape = |i: usize| displays[i].w as f64 / displays[i].h as f64;
+        let mut best: Option<(Self, f64, bool)> = None;
+        // Break the row like a text, at every width that makes a difference.
+        let mut widths: Vec<f64> =
+            (0..order.len()).flat_map(|a| (a..order.len()).map(move |b| (a, b))).map(|(a, b)| order[a..=b].iter().map(|&i| shape(i)).sum()).collect();
+        widths.sort_by(|a, b| b.total_cmp(a));
+        for width in widths {
+            let mut rows: Vec<(f64, Vec<usize>)> = Vec::new();
+            for &i in &order {
+                match rows.last_mut() {
+                    Some((sum, row)) if *sum + shape(i) <= width + 1e-9 => {
+                        *sum += shape(i);
+                        row.push(i);
+                    }
+                    _ => rows.push((shape(i), vec![i])),
+                }
+            }
+            let (arrangement, value, blown_up) = match canvas {
+                Some((w, h)) => Self::centered(displays, &rows, (w as f64, h as f64)),
+                None => Self::filled(displays, &rows),
+            };
+            // The first ones have the fewest rows.
+            let better = best.as_ref().is_none_or(|(_, v, b)| value > v * 1.001 || value > v * 0.999 && *b && !blown_up);
+            if better {
+                best = Some((arrangement, value, blown_up));
+            }
+        }
+        best.map_or(Self { size: (1.0, 1.0), places: Vec::new() }, |b| b.0)
+    }
+
+    /// Each row as high as possible, all of them in the middle. The more is better: the average height of a
+    /// display. It is the geometric mean, so a large one does not make up for a tiny one.
+    fn centered(displays: &[MonitorInfo], rows: &[(f64, Vec<usize>)], size: (f64, f64)) -> (Self, f64, bool) {
+        // Rows that already have the full width leave their room to the others.
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_by(|&a, &b| rows[b].0.total_cmp(&rows[a].0));
+        let (mut heights, mut left) = (vec![0.0; rows.len()], size.1);
+        for (n, &r) in order.iter().enumerate() {
+            heights[r] = (size.0 / rows[r].0).min(left / (rows.len() - n) as f64);
+            left -= heights[r];
+        }
+        let sum: f64 = rows.iter().zip(&heights).map(|((_, row), h)| row.len() as f64 * h.ln()).sum();
+        let value = (sum / displays.len() as f64).exp();
+        (Self::rows(displays, rows, &heights, left / 2.0, size), value, false)
+    }
+
+    /// All rows have the same width, so nothing stays empty. The more is better: how large the displays still are
+    /// once the video is within its limits. Also whether a display is enlarged a lot.
+    fn filled(displays: &[MonitorInfo], rows: &[(f64, Vec<usize>)]) -> (Self, f64, bool) {
+        let real = |i: usize| displays[i].h as f64;
+        let width = rows.iter().flat_map(|(sum, row)| row.iter().map(move |&i| real(i) * sum)).fold(0.0, f64::max);
+        let heights: Vec<f64> = rows.iter().map(|(sum, _)| width / sum).collect();
+        let size: (f64, f64) = (width, heights.iter().sum());
+        let blown_up = rows.iter().zip(&heights).any(|((_, row), h)| row.iter().any(|&i| h / real(i) > 1.5));
+        let scale = (LIMIT / size.0).min(LIMIT / size.1).min(f64::sqrt(LEVEL as f64 * 256.0 / size.0 / size.1)).min(1.0);
+        (Self::rows(displays, rows, &heights, 0.0, size), scale, blown_up)
+    }
+
+    fn rows(displays: &[MonitorInfo], rows: &[(f64, Vec<usize>)], heights: &[f64], top: f64, size: (f64, f64)) -> Self {
+        let mut places = vec![[0.0; 4]; displays.len()];
+        let mut y = top;
+        for ((sum, row), &h) in rows.iter().zip(heights) {
+            let mut x = (size.0 - sum * h) / 2.0;
+            for &i in row {
+                let w = h * displays[i].w as f64 / displays[i].h as f64;
+                places[i] = [x, y, w, h];
+                x += w;
+            }
+            y += h;
+        }
+        Self { size, places }
+    }
+
+    /// The same in pixels of the video. Displays next to each other stay without a gap.
+    fn layouts(&self, displays: &[MonitorInfo], out: (u32, u32)) -> Vec<FrameLayout> {
+        let edge = |v: f64, size: f64, out: u32| (((v / size * out as f64 / 2.0).round() as u32) * 2).min(out);
+        let place = |&[x, y, w, h]: &[f64; 4]| {
+            let (left, top) = (edge(x, self.size.0, out.0).min(out.0 - 2), edge(y, self.size.1, out.1).min(out.1 - 2));
+            let (right, bottom) = (edge(x + w, self.size.0, out.0), edge(y + h, self.size.1, out.1));
+            [left, top, right.max(left + 2) - left, bottom.max(top + 2) - top]
+        };
+        displays.iter().zip(&self.places).map(|(m, p)| FrameLayout { src: [0, 0, m.w as u32, m.h as u32], dst: place(p) }).collect()
+    }
+}
+
+/// How the whole video is put together. Preview and recording use the same.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct VideoLayout {
+    pub out: (u32, u32),
+    /// In the order of the displays; later ones are in front.
+    pub places: Vec<FrameLayout>,
+    /// The part of the video in which the webcam moves: x, y, width, height.
+    pub webcam: [u32; 4],
+}
+
+impl VideoLayout {
+    pub fn single(place: FrameLayout, out: (u32, u32)) -> Self {
+        Self { out, places: vec![place], webcam: [0, 0, out.0, out.1] }
+    }
+
+    /// Is there no room left for the background?
+    pub fn covers(&self) -> bool {
+        let edges = |axis: usize, end: u32| {
+            let mut list: Vec<u32> = self.places.iter().flat_map(|p| [p.dst[axis], p.dst[axis] + p.dst[axis + 2]]).chain([0, end]).collect();
+            list.sort();
+            list.dedup();
+            list
+        };
+        let (xs, ys) = (edges(0, self.out.0), edges(1, self.out.1));
+        let covered = |x: u32, y: u32| {
+            self.places.iter().any(|p| (p.dst[0]..p.dst[0] + p.dst[2]).contains(&x) && (p.dst[1]..p.dst[1] + p.dst[3]).contains(&y))
+        };
+        xs[..xs.len() - 1].iter().all(|&x| ys[..ys.len() - 1].iter().all(|&y| covered(x, y)))
+    }
+
+    /// Where the webcam is on the screen; `m` is the first display.
+    pub fn webcam_place(&self, m: &MonitorInfo) -> WebcamPlace {
+        WebcamPlace::new(m, &self.places[0], (self.webcam[2], self.webcam[3]))
+    }
+
+    /// Place of the webcam in the video.
+    pub fn webcam_rect(&self, webcam: &Webcam, aspect: f32) -> [u32; 4] {
+        let [x, y, w, h] = self.webcam;
+        let [wx, wy, ww, wh] = webcam.rect(aspect, (w, h));
+        [x + wx, y + wy, ww, wh]
+    }
+}
+
 /// Where the webcam is on the display while recording.
 ///
 /// If the display fills the video, this is exactly the place in the video. With a background around
@@ -817,6 +1000,22 @@ impl Settings {
         self.audio.as_ref().filter(|_| self.mic)
     }
 
+    /// How these displays get into the video. The webcam belongs to the first one.
+    pub fn video_layout(&self, displays: &[MonitorInfo]) -> VideoLayout {
+        if let [m] = displays {
+            let display = (m.w as u32, m.h as u32);
+            let out = self.output_size(display.0, display.1);
+            return VideoLayout::single(FrameLayout::new(display, out, self.fit, self.section), out);
+        }
+        let arrangement = Arrangement::automatic(displays, self.format.size());
+        let out = self.format.size().unwrap_or_else(|| {
+            let (w, h) = arrangement.size;
+            within_level(self.resolution.output_size(w.round() as u32, h.round() as u32), self.fps)
+        });
+        let places = arrangement.layouts(displays, out);
+        VideoLayout { out, webcam: places.first().map_or([0, 0, out.0, out.1], |p| p.dst), places }
+    }
+
     /// Size of the video for a display of this size.
     pub fn output_size(&self, w: u32, h: u32) -> (u32, u32) {
         self.format.size().unwrap_or_else(|| self.resolution.output_size(w, h))
@@ -918,10 +1117,9 @@ pub struct SessionConfig {
     /// Cannot change while recording.
     pub separate_tracks: bool,
     pub webcam: Webcam,
-    pub layout: FrameLayout,
-    /// Visible around the display if it does not fill the video.
+    pub layout: VideoLayout,
+    /// Visible wherever no display is; `None` if there is no such place.
     pub background: Option<std::sync::Arc<image::RgbaImage>>,
-    pub out_size: (u32, u32),
     pub fps: u32,
     pub bitrate: u32,
     /// `None` = test run without recording.
@@ -961,11 +1159,13 @@ pub enum SessionState {
     Done(Result<Option<PathBuf>, String>),
 }
 
-/// A running window for the preview, coordinates relative to the monitor (0..1).
+/// A running window for the preview, coordinates relative to its display (0..1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveWindow {
     pub hwnd: isize,
     pub app: usize,
+    /// Place in the list of displays. A window on two of them is listed for both.
+    pub display: usize,
     pub rect: [f32; 4],
 }
 
@@ -1173,9 +1373,8 @@ mod tests {
             sound: SoundConfig::new(&Settings::default(), &[]),
             separate_tracks: false,
             webcam: Webcam::default(),
-            layout: FrameLayout::new((1920, 1080), (1920, 1080), Fit::Whole, 0.5),
+            layout: Settings::default().video_layout(&all),
             background: None,
-            out_size: (1920, 1080),
             fps: 60,
             bitrate: 1,
             output: None,
@@ -1256,6 +1455,119 @@ mod tests {
             assert_eq!(FrameLayout::new(display, out, Fit::Fill, 0.0).src, [0, 0, 1920, 1080]);
             assert!(FrameLayout::new(display, out, Fit::Whole, 0.0).covers(out));
         }
+    }
+
+    /// Displays at these places: x, y, width, height.
+    fn placed(list: &[(i32, i32, i32, i32)]) -> Vec<MonitorInfo> {
+        list.iter().enumerate().map(|(i, &(x, y, w, h))| MonitorInfo { id: format!("d{i}"), x, y, w, h, scale: 1.0, ..Default::default() }).collect()
+    }
+
+    /// From one to six displays: equal ones, mixed sizes, upright ones, left of and above the main display.
+    fn setups() -> Vec<Vec<MonitorInfo>> {
+        let equal = [(0, 0, 1920, 1080), (1920, 0, 1920, 1080), (-1920, 0, 1920, 1080), (0, -1080, 1920, 1080), (1920, -1080, 1920, 1080), (-1920, -1080, 1920, 1080)];
+        let mixed = [(0, 0, 2560, 1440), (-1080, -300, 1080, 1920), (320, -1080, 1920, 1080), (2560, 0, 3840, 2160), (6400, 200, 1200, 1920), (-6200, 0, 5120, 1440)];
+        let large = [(0, 0, 3840, 2160), (3840, 0, 7680, 4320), (-2160, 0, 2160, 3840), (0, 2160, 3840, 2160), (0, -600, 800, 600), (0, -1624, 1280, 1024)];
+        [equal, mixed, large].iter().flat_map(|all| (1..=6).map(|n| placed(&all[..n]))).collect()
+    }
+
+    fn overlap(a: [u32; 4], b: [u32; 4]) -> bool {
+        a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+    }
+
+    #[test]
+    fn displays_are_arranged_without_gaps_and_distortion() {
+        let formats = [Format::Display, Format::TikTok, Format::InstagramFeed, Format::Square, Format::YouTube];
+        for displays in setups() {
+            for format in formats {
+                for (resolution, fps) in Resolution::ALL.into_iter().flat_map(|r| [(r, 30), (r, 60)]) {
+                    let s = Settings { format, resolution, fps, ..Default::default() };
+                    let v = s.video_layout(&displays);
+                    let what = format!("{} displays, {format:?}, {resolution:?}, {fps} fps: {v:?}", displays.len());
+                    assert_eq!(v.places.len(), displays.len());
+                    assert!(v.out.0 <= 4096 && v.out.1 <= 4096 && v.out.0 % 2 == 0 && v.out.1 % 2 == 0, "{what}");
+                    for (i, (p, m)) in v.places.iter().zip(&displays).enumerate() {
+                        let [x, y, w, h] = p.dst;
+                        // A single display is centered to the pixel, as before.
+                        assert!(displays.len() == 1 || p.dst.iter().all(|v| v % 2 == 0), "{what}");
+                        assert!(w > 0 && h > 0 && x + w <= v.out.0 && y + h <= v.out.1, "{what}");
+                        // Edges are rounded to two pixels.
+                        assert!((w as f64 - h as f64 * m.w as f64 / m.h as f64).abs() <= 2.0 + 2.0 * m.w as f64 / m.h as f64, "{i}: {what}");
+                        assert!(v.places[..i].iter().all(|other| !overlap(other.dst, p.dst)), "{i}: {what}");
+                    }
+                    if displays.len() > 1 {
+                        assert_eq!(v.out, format.size().unwrap_or(v.out));
+                        assert!(format != Format::Display || v.covers(), "{what}");
+                        assert!(v.out.0.div_ceil(16) * v.out.1.div_ceil(16) * fps <= 2_073_600 || format != Format::Display, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn displays_get_as_large_as_possible() {
+        let two = placed(&[(0, 0, 1920, 1080), (1920, 0, 1920, 1080)]);
+        let dst = |displays: &[MonitorInfo], s: &Settings| {
+            let v = s.video_layout(displays);
+            (v.out, v.places.iter().map(|p| p.dst).collect::<Vec<_>>())
+        };
+        let same = Settings::default();
+        let to = |format| Settings { format, ..Default::default() };
+        // No difference: side by side. In a high video they are larger one below the other.
+        assert_eq!(dst(&two, &same), ((3840, 1080), vec![[0, 0, 1920, 1080], [1920, 0, 1920, 1080]]));
+        assert_eq!(dst(&two, &to(Format::YouTube)).1, [[0, 270, 960, 540], [960, 270, 960, 540]]);
+        assert_eq!(dst(&two, &to(Format::TikTok)).1, [[0, 352, 1080, 608], [0, 960, 1080, 608]]);
+        // Side by side these two would be wider than 4096 pixels. The smaller one is enlarged.
+        let unequal = placed(&[(0, 0, 1920, 1080), (-2560, 0, 2560, 1440)]);
+        assert_eq!(dst(&unequal, &same), ((2560, 2880), vec![[0, 1440, 2560, 1440], [0, 0, 2560, 1440]]));
+        // The resolution is the height of the whole video.
+        assert_eq!(dst(&unequal, &Settings { resolution: Resolution::P1440, ..Default::default() }).0, (1280, 1440));
+        // Four make a square, in the order in which they stand.
+        let four = placed(&[(0, 0, 1920, 1080), (1920, 1080, 1920, 1080), (0, 1080, 1920, 1080), (1920, 0, 1920, 1080)]);
+        assert_eq!(dst(&four, &same), ((3840, 2160), vec![[0, 0, 1920, 1080], [1920, 1080, 1920, 1080], [0, 1080, 1920, 1080], [1920, 0, 1920, 1080]]));
+        // An upright one gets the room that a wide one leaves.
+        let mixed = placed(&[(0, 0, 1920, 1080), (0, 1080, 1080, 1920)]);
+        assert_eq!(dst(&mixed, &to(Format::TikTok)).1, [[0, 0, 1080, 608], [170, 608, 740, 1312]]);
+        // The upright one shares a row, so the two others get the full width.
+        let four = placed(&[(0, 0, 2560, 1440), (-1080, -300, 1080, 1920), (320, -1080, 1920, 1080), (2560, 0, 3840, 2160)]);
+        let (_, list) = dst(&four, &to(Format::TikTok));
+        assert_eq!(list.iter().filter(|p| p[2] == 1080).count(), 2, "{list:?}");
+        assert!(list.iter().all(|p| p[3] >= 460), "{list:?}");
+    }
+
+    #[test]
+    fn original_size_is_not_reduced_within_the_limits() {
+        for displays in setups().into_iter().filter(|d| d.len() > 1) {
+            let v = Settings { fps: 30, ..Default::default() }.video_layout(&displays);
+            let smallest = v.places.iter().zip(&displays).map(|(p, m)| p.dst[2] as f64 / m.w as f64).fold(f64::MAX, f64::min);
+            let full = v.out.0 >= 4094 || v.out.1 >= 4094 || v.out.0.div_ceil(16) * v.out.1.div_ceil(16) > 36_000;
+            assert!(smallest > 0.998 || full, "{smallest}: {v:?}");
+        }
+        assert_eq!(within_level((4096, 2160), 60), (4096, 2160));
+        assert_eq!(within_level((4096, 2304), 30), (4096, 2304));
+        let (w, h) = within_level((4096, 4096), 60);
+        assert!(w == h && (2900..3008).contains(&w), "{w}");
+    }
+
+    #[test]
+    fn displays_are_read_like_a_text() {
+        let order = |list: &[(i32, i32, i32, i32)]| reading_order(&placed(list));
+        assert_eq!(order(&[(0, 0, 1920, 1080), (-2560, 0, 2560, 1440)]), [1, 0]);
+        // Not exactly at the same height, and one above the others.
+        assert_eq!(order(&[(0, 0, 2560, 1440), (-1080, -300, 1080, 1920), (320, -1080, 1920, 1080), (2560, 0, 3840, 2160)]), [2, 1, 0, 3]);
+        assert!(order(&[]).is_empty());
+    }
+
+    #[test]
+    fn webcam_belongs_to_the_first_display() {
+        let displays = placed(&[(0, 0, 1920, 1080), (-2560, 0, 2560, 1440)]);
+        let v = Settings::default().video_layout(&displays);
+        let webcam = Webcam { x: 1.0, y: 1.0, size: 0.25, ..Default::default() };
+        assert_eq!(v.webcam_rect(&webcam, 16.0 / 9.0), [1920, 2520, 640, 360]);
+        assert_eq!(v.webcam_place(&displays[0]).rect(&webcam, 16.0 / 9.0), [1440, 810, 480, 270]);
+        // With one display it moves in the whole video, as before.
+        let one = Settings { format: Format::TikTok, ..Default::default() }.video_layout(&displays[..1]);
+        assert_eq!((one.webcam, one.covers()), ([0, 0, 1080, 1920], false));
     }
 
     #[test]

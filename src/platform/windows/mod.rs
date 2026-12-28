@@ -86,30 +86,34 @@ pub fn show_file(path: &std::path::Path) {
 }
 
 /// Windows that are already open for apps set to `WindowMode::Open`. Order: back to front.
-pub fn live_windows(apps: &[AppEntry], m: &MonitorInfo) -> Vec<LiveWindow> {
-    if !apps.iter().any(|a| a.choice.window == WindowMode::Open) {
+pub fn live_windows(apps: &[AppEntry], displays: &[MonitorInfo]) -> Vec<LiveWindow> {
+    if displays.is_empty() || !apps.iter().any(|a| a.choice.window == WindowMode::Open) {
         return Vec::new();
     }
     let f = filter::Filter::new(apps);
-    let mut out: Vec<LiveWindow> = filter::app_windows()
-        .into_iter()
-        .filter_map(|w| {
-            let app = f.app_of(w)?;
-            if apps[app].choice.window != WindowMode::Open || unsafe { IsIconic(w) }.as_bool() {
-                return None;
-            }
-            let r = filter::frame_rect(w)?;
+    let mut out = Vec::new();
+    for w in filter::app_windows().into_iter().rev() {
+        let Some(app) = f.app_of(w) else { continue };
+        if apps[app].choice.window != WindowMode::Open || unsafe { IsIconic(w) }.as_bool() {
+            continue;
+        }
+        let Some(r) = filter::frame_rect(w) else { continue };
+        let relative = |m: &MonitorInfo| {
             let (mw, mh) = (m.w as f32, m.h as f32);
-            let (fw, fh) = ((r.right - r.left) as f32 / mw, (r.bottom - r.top) as f32 / mh);
-            let (mut x, mut y) = ((r.left - m.x) as f32 / mw, (r.top - m.y) as f32 / mh);
-            let on_monitor = x < 1.0 && y < 1.0 && x + fw > 0.0 && y + fh > 0.0;
-            if !on_monitor {
-                // On another display; it is moved over when the recording starts.
-                (x, y) = ((1.0 - fw) / 2.0, (1.0 - fh) / 2.0);
+            [(r.left - m.x) as f32 / mw, (r.top - m.y) as f32 / mh, (r.right - r.left) as f32 / mw, (r.bottom - r.top) as f32 / mh]
+        };
+        let before = out.len();
+        for (display, m) in displays.iter().enumerate() {
+            let rect @ [x, y, fw, fh] = relative(m);
+            if x < 1.0 && y < 1.0 && x + fw > 0.0 && y + fh > 0.0 {
+                out.push(LiveWindow { hwnd: w.0 as isize, app, display, rect });
             }
-            Some(LiveWindow { hwnd: w.0 as isize, app, rect: [x, y, fw, fh] })
-        })
-        .collect();
-    out.reverse();
+        }
+        if out.len() == before {
+            // On another display; it is moved over when the recording starts.
+            let [_, _, fw, fh] = relative(&displays[0]);
+            out.push(LiveWindow { hwnd: w.0 as isize, app, display: 0, rect: [(1.0 - fw) / 2.0, (1.0 - fh) / 2.0, fw, fh] });
+        }
+    }
     out
 }

@@ -534,7 +534,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
     shared.webcam.sync();
     let open_overlay = |cfg: &SessionConfig| {
         let m = &cfg.displays[0].monitor;
-        Overlay::open(WebcamPlace::new(m, &cfg.layout, cfg.out_size), shared.webcam.clone(), m.scale)
+        Overlay::open(cfg.layout.webcam_place(m), shared.webcam.clone(), m.scale)
     };
     let mut overlay = open_overlay(&cfg);
 
@@ -606,7 +606,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
                 match &overlay {
                     _ if cfg.displays[0].gone => overlay = None,
                     Some(o) => {
-                        o.set_place(WebcamPlace::new(&cfg.displays[0].monitor, &cfg.layout, cfg.out_size));
+                        o.set_place(cfg.layout.webcam_place(&cfg.displays[0].monitor));
                         o.raise();
                     }
                     None => overlay = open_overlay(&cfg),
@@ -835,9 +835,8 @@ mod tests {
             sound: SoundConfig::new(&Settings::default(), &[]),
             separate_tracks: false,
             webcam: Webcam::default(),
-            layout: FrameLayout::new((2, 2), (2, 2), Fit::Whole, 0.5),
+            layout: Settings::default().video_layout(&display::monitors()),
             background: None,
-            out_size: (2, 2),
             fps: 60,
             bitrate: 1,
             output: None,

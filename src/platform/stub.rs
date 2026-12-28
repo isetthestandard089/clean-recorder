@@ -97,11 +97,11 @@ pub fn load_apps(_extra: Vec<std::path::PathBuf>, _ctx: eframe::egui::Context) -
     rx
 }
 
-pub fn live_windows(apps: &[AppEntry], _m: &MonitorInfo) -> Vec<LiveWindow> {
+pub fn live_windows(apps: &[AppEntry], displays: &[MonitorInfo]) -> Vec<LiveWindow> {
     apps.iter()
         .enumerate()
         .filter(|(_, a)| a.choice.window == WindowMode::Open)
-        .map(|(i, _)| LiveWindow { hwnd: i as isize + 1, app: i, rect: [0.28, 0.14, 0.62, 0.66] })
+        .map(|(i, _)| LiveWindow { hwnd: i as isize + 1, app: i, display: i % displays.len().max(1), rect: [0.28, 0.14, 0.62, 0.66] })
         .collect()
 }
 
@@ -109,7 +109,7 @@ pub fn live_windows(apps: &[AppEntry], _m: &MonitorInfo) -> Vec<LiveWindow> {
 pub struct Thumbnails;
 impl Thumbnails {
     /// `false`: no live thumbnails available, the user interface draws placeholders.
-    pub fn update(&mut self, _w: &[LiveWindow], _area: eframe::egui::Rect, _visible: eframe::egui::Rect, _ppp: f32) -> bool {
+    pub fn update(&mut self, _w: &[LiveWindow], _displays: &[(eframe::egui::Rect, eframe::egui::Rect)], _ppp: f32) -> bool {
         false
     }
     pub fn clear(&mut self) {}
