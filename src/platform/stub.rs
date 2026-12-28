@@ -208,7 +208,7 @@ impl Session {
     }
     pub fn state(&self) -> SessionState {
         if self.stopped {
-            return SessionState::Done(if self.record { Err("Recording only works on Windows.".into()) } else { Ok(Vec::new()) });
+            return SessionState::Done(if self.record { Err("Recording only works on Windows.".into()) } else { Ok(Saved::default()) });
         }
         let pause = self.paused + self.paused_at.map_or(Duration::ZERO, |t| t.elapsed());
         match (self.start.elapsed() - pause).as_secs() {

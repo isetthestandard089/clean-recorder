@@ -76,13 +76,32 @@ struct Proc {
 }
 
 /// A process that is heard in the video together with all its child processes.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Program {
     pub pid: u32,
     pub created: Option<u64>,
     /// `AppEntry::id` of the app it belongs to; names can be the same.
     pub app: String,
     pub name: String,
+    /// It runs in the tree of this app and is already heard there: only for a file of its own.
+    pub within: Option<String>,
+    /// From this position in the video on, in frames, its sound belongs to this app for certain. `None`: the
+    /// tree has other apps in it, so nobody can tell whose sound it is.
+    pub own_from: Option<u64>,
+}
+
+/// Compares a check with the one before and corrects `own_from`. Whenever something changes, the sound since
+/// the last check could be from either app. `until`: when the new check began.
+pub fn settle(before: &[Program], now: &mut [Program], until: u64) {
+    /// Sound of single apps carries a time about 30 ms too late, so a little of the old one still follows.
+    const LATE: u64 = super::audio::RATE as u64 / 10;
+    for p in now.iter_mut().filter(|p| p.own_from.is_some()) {
+        p.own_from = Some(match before.iter().find(|b| *b == p) {
+            Some(Program { app, own_from: Some(from), .. }) if *app == p.app => *from,
+            Some(_) => until.saturating_add(LATE),
+            None => until,
+        });
+    }
 }
 
 /// The same process, whatever app it belongs to: another app is no reason to open it again.
@@ -113,6 +132,10 @@ struct Running {
 struct Trees {
     /// First process of each tree and its app.
     roots: Vec<(usize, usize)>,
+    /// First processes of these trees that also have processes of another allowed app in them.
+    shared: Vec<usize>,
+    /// Trees inside of those that belong to a single app: first process, its app, app of the tree around it.
+    inner: Vec<(usize, usize, usize)>,
     /// What is heard of each allowed app that is running.
     apps: BTreeMap<usize, Heard>,
 }
@@ -157,6 +180,16 @@ fn audible_trees(list: &[Running], allowed: impl Fn(usize) -> bool) -> Trees {
     }
     let clean = |i: usize| apps[i].filter(|_| !mixed[i]);
     let above = |i: usize| parent(i).filter(|&p| clean(p).is_some());
+    // Processes with another allowed app somewhere below them.
+    let mut shared = vec![false; list.len()];
+    for i in (0..list.len()).filter(|&i| clean(i).is_some()) {
+        let mut next = above(i);
+        for _ in 0..list.len() {
+            let Some(p) = next else { break };
+            shared[p] |= apps[p] != apps[i];
+            next = above(p);
+        }
+    }
     let mut out = Trees::default();
     for (i, app) in (0..list.len()).filter_map(|i| Some((i, apps[i]?))) {
         let heard = if clean(i).is_none() {
@@ -167,6 +200,12 @@ fn audible_trees(list: &[Running], allowed: impl Fn(usize) -> bool) -> Trees {
             for _ in 0..list.len() {
                 root = above(root).unwrap_or(root);
             }
+            if let (Some(p), Some(around)) = (above(i), clean(root))
+                && apps[p] != apps[i]
+                && !shared[i]
+            {
+                out.inner.push((i, app, around));
+            }
             match clean(root) {
                 Some(other) if other != app => Heard::With(other),
                 _ => Heard::Itself,
@@ -176,6 +215,9 @@ fn audible_trees(list: &[Running], allowed: impl Fn(usize) -> bool) -> Trees {
         *best = heard.min(*best);
         if clean(i).is_some() && above(i).is_none() {
             out.roots.push((i, app));
+            if shared[i] {
+                out.shared.push(i);
+            }
         }
     }
     out
@@ -550,7 +592,8 @@ impl Filter {
         self.listen().0
     }
 
-    /// The same, and what is heard of each of these apps, by id.
+    /// The same, and what is heard of each of these apps, by id. Programs with `Program::within` are part of
+    /// another one.
     pub fn listen(&self) -> (Vec<Program>, BTreeMap<String, AppSound>) {
         let running = running_processes();
         {
@@ -585,14 +628,13 @@ impl Filter {
             }
         };
         let states = (0..self.apps.len()).filter(|&i| allowed(i)).map(|i| (self.apps[i].id.clone(), state(i))).collect();
-        let programs = trees
-            .roots
-            .into_iter()
-            .map(|(i, app)| {
-                let Known { id, name, .. } = &self.apps[app];
-                Program { pid: list[i].pid, created: list[i].created, app: id.clone(), name: name.clone() }
-            })
-            .collect();
+        let program = |i: usize, app: usize, around: Option<usize>, own: bool| {
+            let Known { id, name, .. } = &self.apps[app];
+            let within = around.map(|a| self.apps[a].id.clone());
+            Program { pid: list[i].pid, created: list[i].created, app: id.clone(), name: name.clone(), within, own_from: own.then_some(0) }
+        };
+        let whole = trees.roots.iter().map(|&(i, app)| program(i, app, None, !trees.shared.contains(&i)));
+        let programs = whole.chain(trees.inner.iter().map(|&(i, app, around)| program(i, app, Some(around), true))).collect();
         (programs, states)
     }
 
@@ -778,6 +820,46 @@ mod tests {
         assert_eq!(trees(&list, &[1]), [(24, 1)]);
         // A window that is not allowed silences its process.
         assert_eq!(trees(&[(20, 10, App(0)), (21, 20, Nobody), (22, 21, Parent)], &[0]), []);
+    }
+
+    #[test]
+    fn apps_inside_of_others_are_found_for_their_own_files() {
+        // First process of each tree and whether it has other apps in it, then the trees inside.
+        let found = |list: &[(u32, u32, Owner)], allowed: &[usize]| {
+            let list = running(list);
+            let t = audible_trees(&list, |a| allowed.contains(&a));
+            let roots: Vec<_> = t.roots.iter().map(|(i, _)| (list[*i].pid, t.shared.contains(i))).collect();
+            (roots, t.inner.iter().map(|&(i, app, around)| (list[i].pid, app, around)).collect::<Vec<_>>())
+        };
+        // A launcher with a helper, and its game with a helper; another app by itself.
+        let list = [(20, 10, App(0)), (21, 20, Parent), (22, 20, App(1)), (23, 22, Parent), (30, 10, App(2)), (31, 30, Parent)];
+        assert_eq!(found(&list, &[0, 1, 2]), (vec![(20, true), (30, false)], vec![(22, 1, 0)]));
+        // Hidden: nothing of the game is left, not even for a file.
+        assert_eq!(found(&list, &[0, 2]), (vec![(21, false), (30, false)], vec![]));
+        assert_eq!(found(&list, &[1]), (vec![(22, false)], vec![]));
+        // The game starts a third app: only the innermost one is alone in its tree.
+        let list = [(20, 10, App(0)), (21, 20, App(1)), (22, 21, App(2)), (23, 21, App(1))];
+        assert_eq!(found(&list, &[0, 1, 2]), (vec![(20, true)], vec![(22, 2, 0)]));
+        // Reused process ids can form a circle.
+        found(&[(30, 20, App(1)), (20, 30, App(0)), (40, 20, App(1))], &[0, 1]);
+    }
+
+    #[test]
+    fn sound_belongs_to_an_app_only_while_nothing_changes() {
+        let program = |pid, app: &str, own| Program { pid, created: Some(1), app: app.into(), own_from: own, ..Default::default() };
+        let after = |before: &[Program], now: Program, until| {
+            let mut now = [now];
+            settle(before, &mut now, until);
+            now[0].own_from
+        };
+        assert_eq!(after(&[], program(5, "a", Some(0)), 1000), Some(1000));
+        assert_eq!(after(&[program(5, "a", Some(1000))], program(5, "a", Some(0)), 9000), Some(1000));
+        // The launcher starts a game, which ends later.
+        assert_eq!(after(&[program(5, "a", Some(1000))], program(5, "a", None), 9000), None);
+        assert_eq!(after(&[program(5, "a", None)], program(5, "a", Some(0)), 9000), Some(13_800));
+        // The process turns out to belong to another app.
+        assert_eq!(after(&[program(5, "a", Some(1000))], program(5, "b", Some(0)), 9000), Some(13_800));
+        assert_eq!(after(&[program(5, "a", None)], program(5, "a", Some(0)), u64::MAX), Some(u64::MAX));
     }
 
     #[test]

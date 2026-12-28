@@ -401,6 +401,7 @@ mod tests {
             cursor: false,
             sound: SoundConfig { microphone: None, system_audio: false, sound_from: SoundFrom::default(), volumes: Volumes::default() },
             separate_tracks: false,
+            every_app: false,
             webcam: Webcam::default(),
             videos: Vec::new(),
             fps: 60,

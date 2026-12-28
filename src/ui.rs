@@ -14,6 +14,8 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 const ROW: f32 = 46.0;
+/// Shown for `Tracks::EveryApp` if there is no sound of single apps.
+const NO_SINGLE_APPS: &str = "Windows mixes all sound together, so you get Microphone.m4a and PC sound.m4a.";
 /// Size of the control window while recording, and the smallest size of the main window.
 const CONTROL: Vec2 = vec2(440.0, 640.0);
 const MAIN: Vec2 = vec2(1060.0, 700.0);
@@ -890,7 +892,8 @@ impl App {
         Ok(SessionConfig {
             videos,
             sound: SoundConfig::new(s, &self.devices, &self.apps),
-            separate_tracks: s.separate_tracks,
+            separate_tracks: s.tracks() == Tracks::MicAndApps,
+            every_app: s.tracks() == Tracks::EveryApp,
             graphics: s.graphics.clone(),
             webcam: s.webcam.clone(),
             label_dark: scenery.dark,
@@ -1041,7 +1044,7 @@ impl App {
         self.session = Some(Session::start(cfg, ctx.clone()));
     }
 
-    fn finish(&mut self, ctx: &egui::Context, result: Result<Vec<PathBuf>, String>) {
+    fn finish(&mut self, ctx: &egui::Context, result: Result<Saved, String>) {
         let webcam = self.session.take().map(|s| s.webcam());
         if let Some((settings, choices)) = self.before.take() {
             if settings.wallpaper != self.settings.wallpaper {
@@ -1061,15 +1064,23 @@ impl App {
         self.scenery = None;
         self.search.clear();
         self.msg = match result {
-            Ok(files) if files.is_empty() => Message::info("Test run finished. Nothing was recorded."),
-            Ok(mut files) => {
+            Ok(saved) if saved.files.is_empty() => Message::info("Test run finished. Nothing was recorded."),
+            Ok(Saved { mut files, note }) => {
                 let names: Vec<_> = files.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy()).collect();
-                let side = if side_files(&files[0]).iter().all(|f| f.exists()) { ", microphone and apps as .m4a files next to it" } else { "" };
+                let folder = audio_folder(&files);
+                let side = if side_files(&files[0]).iter().all(|f| f.exists()) {
+                    ", microphone and apps as .m4a files next to it".to_string()
+                } else if folder.exists() {
+                    format!(", audio files in the folder {}", folder.file_name().unwrap_or_default().to_string_lossy())
+                } else {
+                    String::new()
+                };
                 let text = match &names[..] {
                     [one] => format!("Saved: {one}{side}"),
                     [first, rest @ ..] => format!("Saved {} videos: {first} and {} more{side}", names.len(), rest.len()),
                     [] => String::new(),
                 };
+                let text = [Some(text), note].into_iter().flatten().collect::<Vec<_>>().join(". ");
                 Message { file: Some(files.swap_remove(0)), ..Message::info(text) }
             }
             Err(e) => Message::error(e),
@@ -1254,9 +1265,15 @@ impl App {
                                     s.open_app(app);
                                 }
                                 ui.separator();
-                                let mut separate = self.settings.separate_tracks;
-                                ui.add_enabled_ui(false, |ui| theme::switch_row(ui, &mut separate, "Separate audio tracks"));
+                                caption(ui, "Separate audio tracks");
+                                ui.add_enabled_ui(false, |ui| self.tracks_picker(ui));
                                 ui.label(muted(ui, "Cannot change during a recording"));
+                                if self.settings.tracks() == Tracks::EveryApp
+                                    && self.settings.system_audio
+                                    && (self.settings.sound_from == SoundFrom::All || levels.as_ref().is_some_and(|l| l.all_sound))
+                                {
+                                    ui.add(egui::Label::new(muted(ui, NO_SINGLE_APPS)).wrap());
+                                }
                                 if running && ctx.input(|i| i.viewport().minimized != Some(true)) {
                                     ctx.request_repaint_after(Duration::from_millis(33));
                                 }
@@ -1720,11 +1737,29 @@ impl App {
                 self.open_sound_check();
             }
             ui.add_space(16.0);
-            self.dirty |= switch(ui, &mut self.settings.separate_tracks, "Separate audio tracks");
             ui.label(RichText::new("Separate audio tracks").font(bold(14.0)));
+            self.tracks_picker(ui);
         });
-        if self.settings.separate_tracks {
-            caption(ui, "1 everything, 2 microphone, 3 apps, 4 like 1 for Windows players. When you edit, mute 1 and 4.");
+        let s = &self.settings;
+        match s.tracks() {
+            Tracks::Off => {}
+            Tracks::MicAndApps => {
+                caption(ui, "1 everything, 2 microphone, 3 apps, 4 like 1 for Windows players. When you edit, mute 1 and 4.");
+            }
+            Tracks::EveryApp if s.system_audio && s.sound_from == SoundFrom::All => {
+                caption(ui, NO_SINGLE_APPS);
+            }
+            Tracks::EveryApp => {
+                caption(ui, "A folder next to the video has a file for the microphone and for each app. When you edit, mute the video.");
+            }
+        }
+    }
+
+    fn tracks_picker(&mut self, ui: &mut Ui) {
+        let mut now = self.settings.tracks();
+        if segmented(ui, &Tracks::ALL.map(|t| (t, t.label().to_string())), &mut now, 14.0) {
+            self.settings.set_tracks(now);
+            self.dirty = true;
         }
     }
 
@@ -1822,11 +1857,16 @@ impl App {
         ui.horizontal(|ui| {
             let sizes: Vec<(u32, u32)> = videos.iter().map(|v| v.layout.out).collect();
             let files = if sizes.len() > 1 { format!(" in {} files", sizes.len()) } else { String::new() };
-            let text = size_text(self.settings.megabytes_per_minute(&sizes)) + &files;
+            let size = self.settings.megabytes_per_minute(&sizes) + self.settings.audio_megabytes_per_minute(&self.apps);
+            let text = size_text(size) + &files;
             ui.label(RichText::new(text).font(bold(13.0))).on_hover_text("Estimated for a lot of motion");
             ui.label(muted(ui, "Less with little motion"));
         });
-        let tracks = if self.settings.separate_tracks { ", separate audio tracks" } else { "" };
+        let tracks = match self.settings.tracks() {
+            Tracks::Off => "",
+            Tracks::MicAndApps => ", separate audio tracks",
+            Tracks::EveryApp => ", audio files for every app",
+        };
         let what = if let [i] = video.displays[..] { displays[i].name.clone() } else { format!("{} displays", displays.len()) };
         let details = format!("{what}, {format}{ow} × {oh}, {} fps, MP4 {sound}{tracks}", self.settings.fps);
         let details = muted(ui, details);

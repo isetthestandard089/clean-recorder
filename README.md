@@ -13,7 +13,7 @@
 - Microphone, PC sound and webcam, each with its own switch
 - PC sound only from the apps in the video, so a chat in the background stays silent
 - Volume for the microphone, the PC sound and every app, with a sound check before you record
-- Separate audio tracks for editing, if you like
+- Separate audio tracks for editing, if you like, or an audio file for every app
 - Ready-made formats for TikTok, Instagram, YouTube and other platforms
 - Control window while recording: duration, pause, stop, add and remove apps, change settings
 - Move, resize, hide and show the webcam while recording, on any display you record
@@ -59,6 +59,8 @@ The main window turns into a small control window. It is not visible in the vide
 Press **Ctrl+Shift+F6** to hide the control window and to show it again. The recording continues.
 
 Changes apply to the current recording only. Afterwards your setup is as it was before, except for the place and size of the webcam. Displays and their arrangement, format, resolution, frames per second, quality, graphics card and separate audio tracks cannot change during a recording.
+
+With **Every app**, an app you add gets its own audio file once it is heard, filled up with silence from the start of the video. The file of an app you remove or close goes on silently, and continues if the app comes back.
 
 Save a setup as a **template** to load it again later.
 
@@ -140,7 +142,15 @@ The microphone and the apps are recorded only while the sound check is open.
 
 ### Separate audio tracks
 
-Turn on **Separate audio tracks** if you want to edit the sound later. The video then has these tracks:
+Choose under **Separate audio tracks** what you get for editing the sound later:
+
+- **Off**: one audio track with everything
+- **Mic and apps**: microphone and apps as tracks of their own in the video
+- **Every app**: a folder next to the video with an audio file for the microphone and one for each app
+
+#### Mic and apps
+
+The video has these tracks:
 
 | Track | Content |
 | --- | --- |
@@ -153,6 +163,19 @@ Turn on **Separate audio tracks** if you want to edit the sound later. The video
 
 All tracks have the same length. What is switched off or muted is silent in every track. If your PC cannot put several tracks into one video, microphone and apps are saved next to it as `Name.microphone.m4a` and `Name.apps.m4a`, and the control window tells you so. They start together with the video.
 
+#### Every app
+
+The video has one track with everything. Next to `Name.mp4` is the folder `Name.audio`, for example with `Microphone.m4a`, `Discord.m4a` and `Firefox.m4a`. With **One video per display** there is one folder for all videos.
+
+**Put the video and the files at the start of the timeline, and mute the sound of the video in your editing program.** Everything is then in sync, and you do not hear it twice.
+
+- All files start with the video and are as long as its sound.
+- An app gets a file once it is heard. Apps that play nothing have none, and there is never a file or a name of a hidden app.
+- The files have the original level. The sliders change only the video, but what is muted is silent in its file as well.
+- A browser with all its tabs is one file, and so are all windows of any other app.
+- If two apps have the same name, the second file gets a "(2)".
+- With **All sound**, Windows delivers everything as one sound. You then get `Microphone.m4a` and `PC sound.m4a`, which also has the sound of hidden apps in it, like the video.
+
 ### Good to know about **Only apps in the video**
 
 - Web apps installed from a browser play their sound through the browser, so the setting of the browser counts.
@@ -163,7 +186,7 @@ All tracks have the same length. What is switched off or muted is silent in ever
 
 Below the preview you see roughly how large the video gets per minute. The estimate is for a lot of motion; recordings with little motion are much smaller. With **One video per display** it is the sum of all files.
 
-The sound takes about 1.4 MB per minute, with separate audio tracks about 4.3 MB. Track 4 needs no extra space.
+The sound takes about 1.4 MB per minute, with **Mic and apps** about 4.3 MB. Track 4 needs no extra space. With **Every app**, each audio file takes another 1.4 MB per minute, even while it is silent. The estimate counts the microphone and all apps in the video, although only those that are heard get a file.
 
 ## What happens while recording
 
@@ -176,6 +199,9 @@ The sound takes about 1.4 MB per minute, with separate audio tracks about 4.3 MB
 ## Known limits
 
 - If the webcam covers an open window in the preview, that window is shown as a placeholder.
+- With **Every app**, an app that was started by another one, for example a game by its launcher, gets its own file. The launcher itself cannot be separated from it: while the game runs, its sound is only in the video. When an app starts or ends inside of another one, up to about half a second is missing in the file of the outer one.
+- The audio files end early if less than 1 GB is free, so that the video has the rest. The control window tells you so.
+- If an app is heard for the first time right before the end of a long recording, saving takes a few seconds longer.
 - Windows notifications are not hidden. Turn on Do not disturb first.
 - Programs running as administrator cannot be minimized. The video then freezes and the control window shows a message.
 - Videos are at most 4096 pixels wide and high, and very large pictures with several displays may have to be smaller still, because graphics cards refuse them. Everything is then scaled down evenly.
@@ -222,6 +248,7 @@ The program is then in `target\release\clean-recorder.exe`.
 | `src/platform/windows/opened.rs` | Closes the apps a recording has opened |
 | `src/platform/windows/capture.rs` | Captures the displays, writes the MP4 files |
 | `src/platform/windows/audio.rs` | Microphone, PC sound, volumes, mixing |
+| `src/platform/windows/app_files.rs` | Audio files for the microphone and every app |
 | `src/platform/windows/soundcheck.rs` | Sound check before a recording |
 | `src/platform/windows/clock.rs` | Time in the video, leaves out pauses |
 | `src/platform/windows/webcam.rs` | Webcam |
@@ -229,7 +256,7 @@ The program is then in `target\release\clean-recorder.exe`.
 | `src/platform/windows/thumbs.rs` | Live thumbnails in the preview |
 | `src/platform/stub.rs` | Sample data to view the user interface without Windows, or on Windows with `cargo run --features sample` |
 
-To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.5.0`. GitHub then builds the program and prepares a draft release, which you check and publish.
+To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.6.0`. GitHub then builds the program and prepares a draft release, which you check and publish.
 
 Settings and templates are stored in `%APPDATA%\Clean Recorder\settings.json`.
 
