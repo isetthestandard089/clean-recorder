@@ -200,6 +200,9 @@ fn running_processes() -> Vec<(u32, u32)> {
 }
 
 pub struct Filter {
+    /// Only checks, but allows everything.
+    #[cfg(test)]
+    pub allow_all: bool,
     apps: Vec<Known>,
     windows_dir: String,
     learned: Mutex<Learned>,
@@ -383,7 +386,13 @@ impl Filter {
                 }
             })
             .collect();
-        Self { apps: known, windows_dir, learned: Mutex::default() }
+        Self {
+            #[cfg(test)]
+            allow_all: false,
+            apps: known,
+            windows_dir,
+            learned: Mutex::default(),
+        }
     }
 
     /// Takes over changed window settings; the list of apps stays the same.
@@ -587,16 +596,25 @@ impl Filter {
         (programs, states)
     }
 
-    /// Title of the first window on the display that must not be in the video.
-    pub fn offender(&self, area: &RECT) -> Option<String> {
-        visible_windows().into_iter().find_map(|w| {
+    /// For each of these displays the title of the first window that must not be in the video.
+    pub fn offenders(&self, areas: &[RECT]) -> Vec<Option<String>> {
+        let mut out = vec![None; areas.len()];
+        for w in visible_windows() {
             if self.verdict(w) == Verdict::Show {
-                return None;
+                continue;
             }
-            let r = frame_rect(w)?;
-            let overlap = r.left < area.right && r.right > area.left && r.top < area.bottom && r.bottom > area.top;
-            overlap.then(|| window_title(w))
-        })
+            let Some(r) = frame_rect(w) else { continue };
+            #[cfg(test)]
+            if self.allow_all {
+                continue;
+            }
+            for (found, a) in out.iter_mut().zip(areas) {
+                if found.is_none() && r.left < a.right && r.right > a.left && r.top < a.bottom && r.bottom > a.top {
+                    *found = Some(window_title(w));
+                }
+            }
+        }
+        out
     }
 }
 

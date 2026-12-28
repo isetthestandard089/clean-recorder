@@ -1,4 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+// The sample data needs only a part of the program.
+#![cfg_attr(feature = "sample", allow(dead_code))]
 
 mod model;
 mod platform;

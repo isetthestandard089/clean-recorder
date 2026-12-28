@@ -55,10 +55,15 @@ impl Camera {
 }
 
 pub fn monitors() -> Vec<MonitorInfo> {
-    vec![
-        MonitorInfo { handle: 1, name: "Display 1".into(), x: 0, y: 0, w: 2560, h: 1440, scale: 1.25 },
-        MonitorInfo { handle: 2, name: "Display 2".into(), x: 2560, y: 0, w: 1920, h: 1080, scale: 1.0 },
-    ]
+    // Different sizes and scales, one upright, and some left of and above the main display.
+    [(0, 0, 2560, 1440, 1.25), (-1080, -300, 1080, 1920, 1.0), (320, -1080, 1920, 1080, 1.0), (2560, 0, 3840, 2160, 1.5)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (x, y, w, h, scale))| {
+            let n = i + 1;
+            MonitorInfo { handle: n as isize, id: format!("sample.{n}"), name: format!("Display {n}"), x, y, w, h, scale }
+        })
+        .collect()
 }
 
 pub fn load_apps(_extra: Vec<std::path::PathBuf>, _ctx: eframe::egui::Context) -> Receiver<AppEvent> {
@@ -92,11 +97,11 @@ pub fn load_apps(_extra: Vec<std::path::PathBuf>, _ctx: eframe::egui::Context) -
     rx
 }
 
-pub fn live_windows(apps: &[AppEntry], _m: &MonitorInfo) -> Vec<LiveWindow> {
+pub fn live_windows(apps: &[AppEntry], displays: &[MonitorInfo]) -> Vec<LiveWindow> {
     apps.iter()
         .enumerate()
         .filter(|(_, a)| a.choice.window == WindowMode::Open)
-        .map(|(i, _)| LiveWindow { hwnd: i as isize + 1, app: i, rect: [0.28, 0.14, 0.62, 0.66] })
+        .map(|(i, _)| LiveWindow { hwnd: i as isize + 1, app: i, display: i % displays.len().max(1), rect: [0.28, 0.14, 0.62, 0.66] })
         .collect()
 }
 
@@ -104,10 +109,24 @@ pub fn live_windows(apps: &[AppEntry], _m: &MonitorInfo) -> Vec<LiveWindow> {
 pub struct Thumbnails;
 impl Thumbnails {
     /// `false`: no live thumbnails available, the user interface draws placeholders.
-    pub fn update(&mut self, _w: &[LiveWindow], _area: eframe::egui::Rect, _visible: eframe::egui::Rect, _ppp: f32) -> bool {
+    pub fn update(&mut self, _w: &[LiveWindow], _displays: &[(eframe::egui::Rect, eframe::egui::Rect)], _ppp: f32) -> bool {
         false
     }
     pub fn clear(&mut self) {}
+}
+
+pub fn graphics_cards() -> Vec<String> {
+    vec!["Sample Graphics".into(), "Example GeForce RTX 4000 Laptop GPU".into()]
+}
+
+/// As with a graphics card for at most three videos and not much 4K, so that the messages can be seen.
+pub fn try_writing(specs: &[VideoSpec], _graphics: Option<&str>) -> Trial {
+    std::thread::sleep(Duration::from_millis(600));
+    match specs {
+        _ if specs.len() > 3 => Trial::TooMany,
+        _ if specs.iter().filter(|s| s.size.0.min(s.size.1) >= 2160).count() > 1 => Trial::TooSlow,
+        _ => Trial::Works,
+    }
 }
 
 pub struct Session {
@@ -149,7 +168,7 @@ fn sample_levels(apps: &[AppEntry], v: &Volumes, t: f32) -> Levels {
 
 impl Session {
     pub fn start(cfg: SessionConfig, _ctx: eframe::egui::Context) -> Self {
-        let record = cfg.output.is_some();
+        let record = !cfg.output.is_empty();
         Self {
             start: Instant::now(),
             stopped: false,
@@ -189,7 +208,7 @@ impl Session {
     }
     pub fn state(&self) -> SessionState {
         if self.stopped {
-            return SessionState::Done(if self.record { Err("Recording only works on Windows.".into()) } else { Ok(None) });
+            return SessionState::Done(if self.record { Err("Recording only works on Windows.".into()) } else { Ok(Vec::new()) });
         }
         let pause = self.paused + self.paused_at.map_or(Duration::ZERO, |t| t.elapsed());
         match (self.start.elapsed() - pause).as_secs() {

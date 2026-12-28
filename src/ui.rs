@@ -21,6 +21,9 @@ const MAIN: Vec2 = vec2(1060.0, 700.0);
 const HEADER: f32 = 66.0;
 const SIDE: f32 = 380.0;
 const GAP: f32 = 16.0;
+/// Displays next to each other in the right card, and the height all of them get before they scroll.
+const DISPLAYS: usize = 3;
+const DISPLAYS_HEIGHT: f32 = 152.0;
 /// How long the check mark is shown after saving.
 const SAVED: f32 = 1.6;
 
@@ -43,33 +46,41 @@ enum Page {
 /// Wallpaper in full size for a recording or test run.
 struct Scenery {
     of: Wallpaper,
-    image: Arc<image::RgbaImage>,
+    /// One for each display.
+    images: Vec<Arc<image::RgbaImage>>,
     dark: bool,
-    background: Option<Arc<image::RgbaImage>>,
+    /// One for each video.
+    backgrounds: Vec<Option<Arc<image::RgbaImage>>>,
 }
+
+/// Videos to write at the same time, and the graphics card for it.
+type Load = (Vec<VideoSpec>, Option<String>);
 
 struct Message {
     text: String,
     error: bool,
     file: Option<PathBuf>,
+    /// The graphics card cannot write these: offers one video, until something is changed.
+    refused: Option<Load>,
 }
 
 impl Message {
     fn info(t: impl Into<String>) -> Self {
-        Self { text: t.into(), error: false, file: None }
+        Self { text: t.into(), error: false, file: None, refused: None }
     }
     fn error(t: impl Into<String>) -> Self {
-        Self { text: t.into(), error: true, file: None }
+        Self { text: t.into(), error: true, file: None, refused: None }
     }
 }
 
 /// Wallpaper in the preview.
 struct Preview {
-    tex: TextureHandle,
+    /// One for each chosen display.
+    textures: Vec<TextureHandle>,
     dark: bool,
-    image: image::RgbaImage,
-    /// Background around the display and the shape it was made for.
-    backdrop: Option<(TextureHandle, (u32, u32))>,
+    images: Vec<image::RgbaImage>,
+    /// Background around the displays, and the shape and the display it was made for.
+    backdrop: Option<(TextureHandle, ((u32, u32), usize))>,
 }
 
 /// Webcam in the preview; it runs only while no recording needs it.
@@ -81,9 +92,40 @@ struct LiveCamera {
     reported: bool,
 }
 
+/// A display that is being dragged in the preview.
+struct Grab {
+    display: usize,
+    /// Left, top; `None` moves the whole display.
+    corner: Option<(bool, bool)>,
+    start: egui::Pos2,
+    /// Arrangement when it began, and as it is now. The mouse movement counts from the beginning, otherwise
+    /// a display could not leave a line it has snapped to.
+    from: Arrangement,
+    now: Arrangement,
+    guides: Guides,
+    /// What it belongs to. If that changes, the drag is over.
+    of: (Vec<MonitorInfo>, Format),
+}
+
+/// The webcam while it is being dragged in the preview.
+struct WebcamDrag {
+    start: egui::Pos2,
+    from: WebcamGrab,
+}
+
+/// Half the length of the square handles at the corners of a display.
+const HANDLE: f32 = 5.0;
+
+/// Distance in points at which a display snaps to a line.
+const SNAP: f64 = 8.0;
+/// Stands below the preview until there is something else to say.
+const TIP: &str = "Double-click an icon to start the app in your video.";
+
 pub struct App {
     settings: Settings,
     monitors: Vec<MonitorInfo>,
+    /// When `monitors` was read.
+    monitors_at: Instant,
     apps: Vec<AppEntry>,
     order: Vec<usize>,
     icons: Vec<Option<TextureHandle>>,
@@ -98,9 +140,27 @@ pub struct App {
     live: Vec<LiveWindow>,
     live_at: Option<Instant>,
     thumbs: Thumbnails,
+    /// Id of the display last clicked in the preview.
+    picked: Option<String>,
+    grab: Option<Grab>,
+    /// Earlier arrangements, the latest one last.
+    undo: Vec<(CanvasShape, Option<SavedArrangement>)>,
+    webcam_drag: Option<WebcamDrag>,
+    /// Id of the display whose file is in the preview, with a video for each display.
+    shown: Option<String>,
+    /// Names of the graphics cards.
+    cards: Vec<String>,
+    /// Before the first recording with several files: running test whether the graphics card can write them.
+    trial: Option<(Load, Receiver<Trial>)>,
+    /// It can write these.
+    writable: Option<Load>,
+    /// Display last changed with the keyboard. Several quick steps are undone together.
+    nudged: Option<(String, Instant)>,
     session: Option<Session>,
     recording: bool,
     devices: Vec<Device>,
+    /// A look at which microphones are connected, on its way.
+    devices_soon: Option<Receiver<Vec<Device>>>,
     webcams: Vec<Device>,
     camera: Option<LiveCamera>,
     /// Width to height of the webcam picture.
@@ -125,8 +185,10 @@ pub struct App {
     page: Page,
     /// Where the control window was placed, in desktop pixels.
     control_placed: egui::Pos2,
-    /// It was dragged somewhere else: recorded display and position, kept for the next recording.
-    control_at: Option<(usize, egui::Pos2)>,
+    /// It was dragged somewhere else: cleaned displays and position, kept for the next recording.
+    control_at: Option<(Vec<String>, egui::Pos2)>,
+    /// Displays with the clean desktop, the one with the icons first. Stays the same during a recording.
+    staged: Vec<MonitorInfo>,
     msg: Message,
     dirty: bool,
     /// Height of the card with the video settings; it depends on the width of the window.
@@ -143,10 +205,12 @@ fn texture(ctx: &egui::Context, name: &str, img: &image::RgbaImage) -> TextureHa
 }
 
 /// Menu to choose a device. The list is refreshed on opening in case something was just plugged in.
-fn device_menu(ui: &mut Ui, name: &str, width: f32, chosen: &mut Option<Device>, list: &mut Vec<Device>, refresh: fn() -> Vec<Device>) -> bool {
+/// `used`: takes the place of a chosen device that is missing.
+fn device_menu(ui: &mut Ui, name: &str, width: f32, chosen: &mut Option<Device>, used: Option<Device>, list: &mut Vec<Device>, refresh: fn() -> Vec<Device>) -> bool {
     let text = match &*chosen {
         None => "None chosen".to_string(),
-        Some(d) if !list.iter().any(|x| x.id == d.id) => format!("{} (not connected)", d.name),
+        // First the important part, the end of a long name is cut off.
+        Some(d) if !list.iter().any(|x| x.id == d.id) => used.map_or(format!("Not connected: {}", d.name), |u| u.name),
         Some(d) => d.name.clone(),
     };
     let mut changed = false;
@@ -224,7 +288,7 @@ impl App {
             settings.wallpaper = Wallpaper::BuiltIn(0);
         }
         let monitors = platform::monitors();
-        settings.monitor = settings.monitor.min(monitors.len().saturating_sub(1));
+        settings.adopt_displays(&monitors);
         let wall_thumbs = (0..wallpaper::count())
             .map(|i| {
                 let img = wallpaper::render(&Wallpaper::BuiltIn(i), 240, 150).expect("built-in wallpaper");
@@ -235,6 +299,7 @@ impl App {
             events: platform::load_apps(settings.extra.clone(), cc.egui_ctx.clone()),
             settings,
             monitors,
+            monitors_at: Instant::now(),
             apps: Vec::new(),
             order: Vec::new(),
             icons: Vec::new(),
@@ -247,9 +312,19 @@ impl App {
             live: Vec::new(),
             live_at: None,
             thumbs: Thumbnails::default(),
+            picked: None,
+            grab: None,
+            undo: Vec::new(),
+            nudged: None,
+            webcam_drag: None,
+            shown: None,
+            trial: None,
+            writable: None,
+            cards: platform::graphics_cards(),
             session: None,
             recording: false,
             devices: platform::audio_devices(),
+            devices_soon: None,
             webcams: platform::webcams(),
             camera: None,
             camera_aspect: 16.0 / 9.0,
@@ -266,7 +341,8 @@ impl App {
             page: Page::Apps,
             control_placed: egui::Pos2::ZERO,
             control_at: None,
-            msg: Message::info("Double-click an icon to start the app in your video."),
+            staged: Vec::new(),
+            msg: Message::info(TIP),
             dirty: false,
             video_height: 220.0,
             countdown: None,
@@ -295,7 +371,8 @@ impl App {
         let Some(t) = self.settings.templates.get(name).cloned() else { return };
         self.settings.apply_template(&t);
         self.settings.template = Some(name.to_string());
-        self.settings.monitor = self.settings.monitor.min(self.monitors.len().saturating_sub(1));
+        self.settings.adopt_displays(&self.monitors);
+        self.undo.clear();
         for a in &mut self.apps {
             a.choice = self.settings.choices.get(&a.id).copied().unwrap_or_default();
         }
@@ -321,23 +398,26 @@ impl App {
 
     fn template_menu(&mut self, ui: &mut Ui) {
         let current = self.settings.template.clone().filter(|n| self.settings.templates.contains_key(n));
-        let changed = current.as_ref().is_some_and(|n| self.settings.templates[n] != self.settings.to_template());
+        let changed = current.as_ref().is_some_and(|n| !self.settings.matches(&self.settings.templates[n]));
         let title = match &current {
             Some(n) if changed => format!("Template: {n} (edited)"),
             Some(n) => format!("Template: {n}"),
             None => "Templates".to_string(),
         };
         let button = ui.add(pill(&title).menu().limit(ui.available_width() - 420.0));
-        let open = theme::menu(&button, 250.0, |ui| {
+        let open = theme::menu_with_room(&button, 250.0, |ui, room| {
             if self.settings.templates.is_empty() {
                 ui.label(muted(ui, "No templates saved yet"));
             }
-            let names: Vec<String> = self.settings.templates.keys().cloned().collect();
-            for n in names {
-                if theme::option(ui, current.as_deref() == Some(&n), &n).clicked() {
-                    self.load_template(&n);
+            // Only the names scroll, everything below stays in reach.
+            theme::scroll(ui, room - 120.0, |ui| {
+                let names: Vec<String> = self.settings.templates.keys().cloned().collect();
+                for n in names {
+                    if theme::option(ui, current.as_deref() == Some(&n), &n).clicked() {
+                        self.load_template(&n);
+                    }
                 }
-            }
+            });
             ui.separator();
             if let Some(n) = &current
                 && changed
@@ -423,7 +503,7 @@ impl App {
     }
 
     fn open_sound_check(&mut self) {
-        let cfg = SoundConfig::new(&self.settings, &self.apps);
+        let cfg = SoundConfig::new(&self.settings, &self.devices, &self.apps);
         self.opening.clear();
         self.msg = Message::info("");
         self.check = Some((SoundCheck::open(cfg.clone(), self.apps.clone()), cfg));
@@ -464,7 +544,7 @@ impl App {
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let sound = self.settings.microphone().is_some() || self.settings.system_audio;
+                let sound = self.settings.microphone_among(&self.devices).is_some() || self.settings.system_audio;
                 if live {
                     let r = ui.add_enabled(sound, pill("Record test"));
                     if r.on_hover_text(format!("{CHECK_SECONDS} seconds, only kept until you close this window")).clicked() {
@@ -476,7 +556,7 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| done = ui.add(pill("Done")).clicked());
             });
         });
-        let cfg = SoundConfig::new(&self.settings, &self.apps);
+        let cfg = SoundConfig::new(&self.settings, &self.devices, &self.apps);
         if cfg != known {
             self.dirty = true;
             if cfg.volumes != known.volumes {
@@ -500,8 +580,10 @@ impl App {
             caption(ui, "Format");
             let before = self.settings.format;
             ui.horizontal(|ui| {
-                theme::select(ui, "Video format", 170.0, 230.0, before.label(), |ui| {
-                    if theme::option(ui, before == Format::Display, Format::Display.label()).clicked() {
+                let several = self.arranged();
+                let label = |f: Format| if several && f == Format::Display { "Same as displays" } else { f.label() };
+                theme::select(ui, "Video format", 170.0, 230.0, label(before), |ui| {
+                    if theme::option(ui, before == Format::Display, label(Format::Display)).clicked() {
                         self.settings.format = Format::Display;
                     }
                     for (name, list) in Format::GROUPS {
@@ -523,8 +605,11 @@ impl App {
         });
     }
 
-    /// Resolution, or how the display fits into the chosen format.
+    /// Resolution, or how the display fits into the chosen format. Several displays in one video are always whole.
     fn size_picker(&mut self, ui: &mut Ui) {
+        if self.settings.format != Format::Display && self.arranged() {
+            return;
+        }
         ui.vertical(|ui| {
             if self.settings.format == Format::Display {
                 caption(ui, "Resolution");
@@ -561,7 +646,8 @@ impl App {
                     }
                     self.dirty = true;
                 }
-                if device_menu(ui, "Microphone device", width, &mut self.settings.audio, &mut self.devices, platform::audio_devices) {
+                let used = self.settings.microphone_among(&self.devices).cloned();
+                if device_menu(ui, "Microphone device", width, &mut self.settings.audio, used, &mut self.devices, platform::audio_devices) {
                     self.settings.mic = true;
                     self.dirty = true;
                 }
@@ -610,8 +696,43 @@ impl App {
                     }
                     self.dirty = true;
                 }
-                self.dirty |= device_menu(ui, "Webcam device", width, &mut w.device, &mut self.webcams, platform::webcams);
+                self.dirty |= device_menu(ui, "Webcam device", width, &mut w.device, None, &mut self.webcams, platform::webcams);
             });
+        });
+    }
+
+    /// Which graphics card records. Only there if there is a choice.
+    fn graphics_picker(&mut self, ui: &mut Ui, width: f32) {
+        if self.cards.len() < 2 {
+            return;
+        }
+        ui.vertical(|ui| {
+            caption(ui, "Graphics card");
+            let now = self.settings.graphics.clone().filter(|g| self.cards.contains(g));
+            let automatic = format!("Automatic: {}", self.cards[0]);
+            let mut chosen = now.clone();
+            // The maker is enough on the button, unless both cards have the same.
+            let maker = |name: &str| name.split(' ').next().unwrap_or_default().to_string();
+            let short = |name: &String| if self.cards.iter().filter(|c| maker(c) == maker(name)).count() > 1 { name.clone() } else { maker(name) };
+            let text = now.as_ref().map_or("Automatic".to_string(), short);
+            // In a row of its own, so that it is as high as the webcam next to it.
+            ui.horizontal(|ui| {
+                theme::select(ui, "Graphics card", width, 290.0, &text, |ui| {
+                    if theme::option(ui, now.is_none(), &automatic).clicked() {
+                        chosen = None;
+                    }
+                    for card in &self.cards {
+                        if theme::option(ui, now.as_ref() == Some(card), card).clicked() {
+                            chosen = Some(card.clone());
+                        }
+                    }
+                })
+                .on_hover_text(format!("Records and writes the video. Now: {}", now.as_ref().unwrap_or(&self.cards[0])));
+            });
+            if chosen != now {
+                self.settings.graphics = chosen;
+                self.dirty = true;
+            }
         });
     }
 
@@ -688,8 +809,47 @@ impl App {
         self.events = platform::load_apps(self.settings.extra.clone(), ctx.clone());
     }
 
-    fn monitor(&self) -> Option<&MonitorInfo> {
-        self.monitors.get(self.settings.monitor)
+    /// Several displays are in one video, so they are arranged instead of filling it.
+    fn arranged(&self) -> bool {
+        self.settings.files == Files::OneVideo && self.settings.chosen_displays(&self.monitors).len() > 1
+    }
+
+    /// The chosen displays; the main one is the first if it is among them.
+    fn chosen(&self) -> Vec<MonitorInfo> {
+        self.settings.chosen_displays(&self.monitors).into_iter().map(|i| self.monitors[i].clone()).collect()
+    }
+
+    /// Notices displays that were plugged in, unplugged or changed in the Windows settings.
+    fn update_monitors(&mut self) {
+        self.monitors_at = Instant::now();
+        let list = platform::monitors();
+        // While Windows switches over there may be none at all for a moment.
+        if list.is_empty() || list == self.monitors {
+            return;
+        }
+        self.monitors = list;
+        self.settings.adopt_displays(&self.monitors);
+        self.displays_changed();
+    }
+
+    /// Notices microphones that were plugged in or unplugged. In the background, because Windows may take a while.
+    fn update_devices(&mut self) {
+        if let Some(rx) = &self.devices_soon {
+            match rx.try_recv() {
+                Ok(list) => self.devices = list,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(_) => {}
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(platform::audio_devices()));
+        self.devices_soon = Some(rx);
+    }
+
+    fn displays_changed(&mut self) {
+        self.preview = None;
+        self.live_at = None;
+        self.dirty = true;
     }
 
     fn set_wallpaper(&mut self, wp: Wallpaper) {
@@ -701,43 +861,108 @@ impl App {
     }
 
     /// Everything a recording needs, from the current settings.
-    fn config(&mut self, m: &MonitorInfo, output: Option<PathBuf>) -> Result<SessionConfig, String> {
+    fn config(&mut self, output: Vec<PathBuf>) -> Result<SessionConfig, String> {
         let s = &self.settings;
-        let display = (m.w as u32, m.h as u32);
-        let out_size = s.output_size(display.0, display.1);
-        let layout = FrameLayout::new(display, out_size, s.fit, s.section);
+        if self.staged.is_empty() {
+            return Err("No display found.".into());
+        }
+        let mut videos = s.videos(&self.staged);
         if self.scenery.as_ref().is_none_or(|x| x.of != s.wallpaper) {
-            let image = wallpaper::render(&s.wallpaper, display.0, display.1)?;
+            let sizes: Vec<(u32, u32)> = self.staged.iter().map(|m| (m.w as u32, m.h as u32)).collect();
+            let images = wallpaper::render_all(&s.wallpaper, &sizes)?;
             self.scenery = Some(Scenery {
                 of: s.wallpaper.clone(),
-                dark: wallpaper::wants_dark_labels(&image),
-                background: (!layout.covers(out_size)).then(|| Arc::new(wallpaper::backdrop(&image, out_size.0, out_size.1))),
-                image: Arc::new(image),
+                dark: wallpaper::wants_dark_labels(&images[0]),
+                backgrounds: videos
+                    .iter()
+                    .map(|v| {
+                        let (w, h) = v.layout.out;
+                        (!v.layout.covers()).then(|| Arc::new(wallpaper::backdrop(&images[v.displays[0]], w, h)))
+                    })
+                    .collect(),
+                images: images.into_iter().map(Arc::new).collect(),
             });
         }
         let scenery = self.scenery.as_ref().expect("was just made");
+        for (v, background) in videos.iter_mut().zip(&scenery.backgrounds) {
+            v.background = background.clone();
+        }
         Ok(SessionConfig {
-            background: scenery.background.clone(),
-            layout,
-            sound: SoundConfig::new(s, &self.apps),
+            videos,
+            sound: SoundConfig::new(s, &self.devices, &self.apps),
             separate_tracks: s.separate_tracks,
+            graphics: s.graphics.clone(),
             webcam: s.webcam.clone(),
             label_dark: scenery.dark,
             label_shadow: matches!(s.wallpaper, Wallpaper::File(_)),
-            wallpaper: scenery.image.clone(),
             apps: self.apps.clone(),
             taskbar: s.taskbar,
             cursor: s.cursor,
-            out_size,
             fps: s.fps,
-            bitrate: s.quality.bitrate(out_size.0, out_size.1, s.fps),
             output,
-            monitor: m.clone(),
+            displays: self
+                .staged
+                .iter()
+                .zip(&scenery.images)
+                .map(|(m, image)| StageDisplay { monitor: m.clone(), wallpaper: image.clone(), gone: false })
+                .collect(),
         })
     }
 
+    fn load(&self) -> Load {
+        (self.settings.videos(&self.chosen()).iter().map(|v| v.spec).collect(), self.settings.graphics.clone())
+    }
+
+    /// Whether the graphics card can write all files at the same time. If this is not known yet, it is tried
+    /// out in the background and `follow_trial` starts the recording.
+    fn can_write(&mut self, ctx: &egui::Context) -> bool {
+        let load = self.load();
+        let count = load.0.len();
+        if count < 2 || self.writable.as_ref() == Some(&load) {
+            return true;
+        }
+        if self.trial.is_none() {
+            self.msg = Message::info(format!("Checking whether your graphics card can write {} videos at once…", count));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ((specs, card), ctx) = (load.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(platform::try_writing(&specs, card.as_deref()));
+                ctx.request_repaint();
+            });
+            self.trial = Some((load, rx));
+        }
+        false
+    }
+
+    fn follow_trial(&mut self, ctx: &egui::Context) {
+        let Some((load, rx)) = &self.trial else { return };
+        let result = match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            answer => answer.unwrap_or(Trial::TooMany),
+        };
+        let load = load.clone();
+        self.trial = None;
+        self.msg = Message::info("");
+        // Something was changed or opened meanwhile, so nobody waits for the start any more.
+        let waiting = load == self.load() && !self.overlay;
+        if result == Trial::Works {
+            self.writable = Some(load);
+            if waiting {
+                self.start(ctx, true);
+            }
+        } else if waiting {
+            let text = match result {
+                Trial::TooMany => format!("Your graphics card cannot write {} videos at once. Choose fewer displays.", load.0.len()),
+                _ => format!("Your graphics card is too slow for {} videos of this size. Try a lower resolution or 30 fps.", load.0.len()),
+            };
+            self.msg = Message { refused: Some(load), ..Message::error(text) };
+        }
+    }
+
     fn start(&mut self, ctx: &egui::Context, record: bool) {
-        let Some(m) = self.monitor().cloned() else {
+        self.update_monitors();
+        self.staged = self.chosen();
+        let Some(m) = self.staged.first().cloned() else {
             self.msg = Message::error("No display found.");
             return;
         };
@@ -745,9 +970,20 @@ impl App {
             self.msg = Message::error("Choose a webcam or switch it off.");
             return;
         }
+        if record && !self.can_write(ctx) {
+            return;
+        }
+        if self.settings.microphone().is_some() {
+            self.devices_soon = None;
+            self.devices = platform::audio_devices();
+        }
         self.scenery = None;
-        let output = if record { self.settings.next_output().map(Some) } else { Ok(None) };
-        let cfg = match output.and_then(|o| self.config(&m, o)) {
+        let names: Vec<&str> = match self.settings.files {
+            Files::PerDisplay if self.staged.len() > 1 => self.staged.iter().map(|m| m.name.as_str()).collect(),
+            _ => Vec::new(),
+        };
+        let output = if record { self.settings.next_output(&names) } else { Ok(Vec::new()) };
+        let cfg = match output.and_then(|o| self.config(o)) {
             Ok(c) => c,
             Err(e) => {
                 self.msg = Message::error(e);
@@ -764,7 +1000,9 @@ impl App {
         self.page = Page::Apps;
         self.opening.clear();
         self.search.clear();
-        self.msg = Message::info("");
+        // Without any microphone the control window says so all the time, another one is mentioned at the sound.
+        let silent = record && self.settings.microphone().is_some() && cfg.sound.microphone.is_none();
+        self.msg = self.settings.microphone_note(&self.devices).filter(|_| silent).map_or(Message::info(""), Message::error);
 
         // The main window becomes the control window, which does not appear in the video.
         let ppp = ctx.pixels_per_point();
@@ -779,12 +1017,14 @@ impl App {
         self.restore = Some((size, pos, max));
         platform::exclude_from_capture(true);
         let webcam = cfg.webcam.on.then(|| {
-            let [x, y, w, h] = WebcamPlace::new(&m, &cfg.layout, cfg.out_size).rect(&cfg.webcam, self.camera_aspect).map(|v| v as f32);
+            let [x, y, w, h] = cfg.webcam_rect(self.camera_aspect).map(|v| v as f32);
             Rect::from_min_size(pos2(x, y), vec2(w, h))
         });
-        let other = self.monitors.iter().enumerate().find(|(i, _)| *i != self.settings.monitor).map(|(_, m)| m);
-        self.control_placed = match self.control_at {
-            Some((monitor, p)) if monitor == self.settings.monitor => p,
+        let other = self.monitors.iter().find(|x| self.staged.iter().all(|s| s.id != x.id));
+        // The display it was dragged to may be gone by now.
+        let reachable = |p: egui::Pos2| self.monitors.iter().any(|m| display_rect(m).contains(p + vec2(40.0, 20.0)));
+        self.control_placed = match &self.control_at {
+            Some((ids, p)) if self.staged.iter().map(|m| &m.id).eq(ids) && reachable(*p) => *p,
             _ => control_place(&m, other, self.settings.taskbar, webcam),
         };
         for c in [
@@ -801,7 +1041,7 @@ impl App {
         self.session = Some(Session::start(cfg, ctx.clone()));
     }
 
-    fn finish(&mut self, ctx: &egui::Context, result: Result<Option<PathBuf>, String>) {
+    fn finish(&mut self, ctx: &egui::Context, result: Result<Vec<PathBuf>, String>) {
         let webcam = self.session.take().map(|s| s.webcam());
         if let Some((settings, choices)) = self.before.take() {
             if settings.wallpaper != self.settings.wallpaper {
@@ -815,22 +1055,23 @@ impl App {
         // Keep the place the webcam was dragged to.
         if let Some(w) = webcam {
             let old = &mut self.settings.webcam;
-            self.dirty |= (w.x, w.y, w.size) != (old.x, old.y, old.size);
-            (old.x, old.y, old.size) = (w.x, w.y, w.size);
+            self.dirty |= (&w.display, w.x, w.y, w.size) != (&old.display, old.x, old.y, old.size);
+            (old.display, old.x, old.y, old.size) = (w.display, w.x, w.y, w.size);
         }
         self.scenery = None;
         self.search.clear();
         self.msg = match result {
-            Ok(Some(p)) => Message {
-                text: format!(
-                    "Saved: {}{}",
-                    p.file_name().unwrap_or_default().to_string_lossy(),
-                    if side_files(&p).iter().all(|f| f.exists()) { ", microphone and apps as .m4a files next to it" } else { "" }
-                ),
-                error: false,
-                file: Some(p),
-            },
-            Ok(None) => Message::info("Test run finished. Nothing was recorded."),
+            Ok(files) if files.is_empty() => Message::info("Test run finished. Nothing was recorded."),
+            Ok(mut files) => {
+                let names: Vec<_> = files.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy()).collect();
+                let side = if side_files(&files[0]).iter().all(|f| f.exists()) { ", microphone and apps as .m4a files next to it" } else { "" };
+                let text = match &names[..] {
+                    [one] => format!("Saved: {one}{side}"),
+                    [first, rest @ ..] => format!("Saved {} videos: {first} and {} more{side}", names.len(), rest.len()),
+                    [] => String::new(),
+                };
+                Message { file: Some(files.swap_remove(0)), ..Message::info(text) }
+            }
             Err(e) => Message::error(e),
         };
         self.saved = self.msg.file.is_some().then(Instant::now);
@@ -840,7 +1081,7 @@ impl App {
         if let Some(r) = ctx.input(|i| i.viewport().outer_rect.filter(|_| i.viewport().minimized != Some(true))) {
             let at = r.min * ppp;
             if (at - self.control_placed).length() > 4.0 {
-                self.control_at = Some((self.settings.monitor, at));
+                self.control_at = Some((self.staged.iter().map(|m| m.id.clone()).collect(), at));
             }
         }
         let (size, pos, max) = self.restore.take().unwrap_or((vec2(1360.0, 880.0), pos2(60.0, 60.0), false));
@@ -876,8 +1117,7 @@ impl App {
         if !std::mem::take(&mut self.dirty) {
             return;
         }
-        let Some(m) = self.monitor().cloned() else { return };
-        match self.config(&m, None) {
+        match self.config(Vec::new()) {
             Ok(cfg) => {
                 if let Some(s) = &mut self.session {
                     s.update(cfg);
@@ -1051,6 +1291,9 @@ impl App {
         ui.add_space(4.0);
         ui.add_enabled_ui(free, |ui| self.microphone_picker(ui, 230.0));
         if self.settings.microphone().is_some() {
+            if let Some(note) = self.settings.microphone_note(&self.devices) {
+                ui.label(muted(ui, note));
+            }
             volume(ui, &mut self.settings.mic_volume, "Microphone");
             meter(ui, "Microphone", levels.map(|l| l.microphone));
         }
@@ -1185,30 +1428,90 @@ impl App {
     }
 
     fn side(&mut self, ui: &mut Ui) {
-        caption(ui, "Display");
-        ui.columns(self.monitors.len().clamp(1, 3), |cols| {
-            for (i, m) in self.monitors.iter().enumerate().take(3) {
-                let on = i == self.settings.monitor;
-                let ui = &mut cols[i];
-                let r = theme::tile(ui, vec2(ui.available_width(), 52.0), on, &m.name);
-                let c = palette(ui);
-                let (name, size) = (r.rect.left_top() + vec2(14.0, 8.0), r.rect.left_bottom() + vec2(14.0, -8.0));
-                ui.painter().text(name, Align2::LEFT_TOP, &m.name, bold(14.0), c.ink);
-                ui.painter().text(size, Align2::LEFT_BOTTOM, format!("{} × {}", m.w, m.h), regular(12.5), c.muted);
-                if r.clicked() && !on {
-                    self.settings.monitor = i;
-                    self.preview = None;
-                    self.live_at = None;
-                    self.dirty = true;
-                }
-            }
-        });
+        self.display_picker(ui);
         ui.add_space(2.0);
         self.wallpaper_picker(ui);
         self.desktop_switches(ui);
         ui.separator();
         let ctx = ui.ctx().clone();
         self.app_list(ui, &ctx);
+    }
+
+    /// All connected displays. Any number of them can be chosen, at least one.
+    fn display_picker(&mut self, ui: &mut Ui) {
+        let count = self.monitors.len();
+        let chosen = self.settings.chosen_displays(&self.monitors);
+        if count > 1 {
+            ui.horizontal(|ui| {
+                caption(ui, "Display");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let all = chosen.len() == count;
+                    if ui.add(pill("All displays").small().toggle(all)).clicked() {
+                        // Once more goes back to the main display.
+                        let list: Vec<usize> = (0..if all { 1 } else { count }).collect();
+                        self.settings.choose_displays(&self.monitors, &list);
+                        self.displays_changed();
+                    }
+                });
+            });
+        } else {
+            caption(ui, "Display");
+        }
+
+        // Many displays get lower tiles, so that there is room for the apps, above all in a small window.
+        let low = count > 2 * DISPLAYS || count > DISPLAYS && ui.ctx().viewport_rect().height() < 800.0;
+        let height = if low { 32.0 } else { 52.0 };
+        let gap = 8.0;
+        let rows = count.div_ceil(DISPLAYS);
+        let mut clicked = None;
+        let mut tiles = |ui: &mut Ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(gap);
+            let columns = count.clamp(1, DISPLAYS) as f32;
+            let width = (ui.available_width() - (columns - 1.0) * gap) / columns;
+            for row in 0..rows {
+                ui.horizontal(|ui| {
+                    for (i, m) in self.monitors.iter().enumerate().skip(row * DISPLAYS).take(DISPLAYS) {
+                        let size = format!("{} × {}", m.w, m.h);
+                        let r = theme::tile(ui, vec2(width, height), chosen.contains(&i), &format!("{}, {size}", m.name));
+                        let c = palette(ui);
+                        if low {
+                            ui.painter().text(r.rect.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, &m.name, bold(14.0), c.ink);
+                        } else {
+                            ui.painter().text(r.rect.left_top() + vec2(14.0, 8.0), Align2::LEFT_TOP, &m.name, bold(14.0), c.ink);
+                            ui.painter().text(r.rect.left_bottom() + vec2(14.0, -8.0), Align2::LEFT_BOTTOM, &size, regular(12.5), c.muted);
+                        }
+                        let r = if low { r.on_hover_text(size) } else { r };
+                        if r.clicked() {
+                            clicked = Some(i);
+                        }
+                    }
+                });
+            }
+        };
+        if rows as f32 * (height + gap) - gap > DISPLAYS_HEIGHT {
+            egui::ScrollArea::vertical().id_salt("displays").max_height(DISPLAYS_HEIGHT).show(ui, |ui| {
+                // Room for the shadows, the list cuts them off otherwise.
+                Frame::new().inner_margin(Margin { left: 6, right: 14, top: 4, bottom: 6 }).show(ui, tiles);
+            });
+        } else {
+            ui.scope(&mut tiles);
+        }
+        if let Some(i) = clicked {
+            self.settings.toggle_display(&self.monitors, i);
+            self.displays_changed();
+        }
+
+        let first = chosen.first().map(|&i| self.monitors[i].name.clone()).unwrap_or_default();
+        let missing = self.settings.missing_displays(&self.monitors);
+        if missing > 0 && count > 0 {
+            let connected = self.monitors.iter().any(|m| self.settings.displays.contains(&m.id));
+            ui.label(muted(ui, match missing {
+                1 if connected => "1 chosen display is not connected.".to_string(),
+                n if connected => format!("{n} chosen displays are not connected."),
+                1 => format!("The chosen display is not connected. {first} is used instead."),
+                _ => format!("None of the chosen displays is connected. {first} is used instead."),
+            }));
+        }
     }
 
     fn wallpaper_picker(&mut self, ui: &mut Ui) {
@@ -1397,6 +1700,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 24.0;
                 self.quality_picker(ui);
                 self.webcam_picker(ui, 160.0);
+                self.graphics_picker(ui, 126.0);
             });
         }
         ui.add_space(4.0);
@@ -1406,6 +1710,7 @@ impl App {
             self.pc_sound_picker(ui, 180.0);
             if wide {
                 self.webcam_picker(ui, 150.0);
+                self.graphics_picker(ui, 126.0);
             }
         });
         ui.add_space(4.0);
@@ -1425,26 +1730,49 @@ impl App {
 
     /// Preview of the video with messages and details below.
     fn center(&mut self, ui: &mut Ui) {
-        let Some(m) = self.monitor().cloned() else {
+        let displays = self.chosen();
+        if displays.is_empty() {
             ui.label("No display found.");
             return;
-        };
+        }
         let avail = ui.available_size() - vec2(0.0, 84.0);
-        let (ow, oh) = self.settings.output_size(m.w as u32, m.h as u32);
+        if self.msg.refused.as_ref().is_some_and(|l| *l != self.load()) {
+            self.msg = Message::info("");
+        }
+        let videos = self.settings.videos(&displays);
+        // With a file for each display, one of them is shown.
+        let at = displays.iter().position(|m| Some(&m.id) == self.shown.as_ref()).unwrap_or(0).min(videos.len() - 1);
+        let video = &videos[at];
+        let (ow, oh) = video.layout.out;
         let aspect = ow as f32 / oh as f32;
         let w = avail.x.min(avail.y * aspect);
         let size = vec2(w, w / aspect);
         let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), size.y), Sense::hover());
         let rect = Rect::from_center_size(outer.center(), size);
-        self.paint_preview(ui, rect, &m);
+        self.paint_preview(ui, rect, &displays, video);
         self.paint_saved(ui, rect.center());
 
         // Set in a little, the corners of the card are round.
         let below = Rect::from_min_max(pos2(ui.max_rect().left() + 10.0, outer.bottom() + 10.0), ui.max_rect().max);
-        let ui = &mut ui.new_child(UiBuilder::new().max_rect(below).id_salt("details").layout(Layout::top_down(Align::Min)));
+        let mut text = below;
+        if displays.len() > 1 {
+            let place = Rect::from_min_max(pos2(below.right() - 194.0, below.top()), below.right_bottom());
+            let ui = &mut ui.new_child(UiBuilder::new().max_rect(place).id_salt("layout").layout(Layout::top_down(Align::Max)));
+            ui.spacing_mut().item_spacing.y = 8.0;
+            self.files_menu(ui);
+            if videos.len() > 1 {
+                self.shown_menu(ui, &displays, at);
+            } else {
+                self.layout_menu(ui, &displays);
+            }
+            text.max.x = place.left() - 8.0;
+        }
+        let ui = &mut ui.new_child(UiBuilder::new().max_rect(text).id_salt("details").layout(Layout::top_down(Align::Min)));
         ui.spacing_mut().item_spacing.y = 3.0;
         // As high as the button, so that the text next to it is centered.
         ui.spacing_mut().interact_size.y = if self.msg.file.is_some() { 30.0 } else { 18.0 };
+        let mut one_video = false;
+        let microphone = self.settings.microphone_note(&self.devices);
         ui.horizontal_wrapped(|ui| {
             let missing: Vec<&str> = self
                 .apps
@@ -1457,7 +1785,7 @@ impl App {
             if self.msg.error {
                 theme::warning_sign(ui);
                 ui.label(RichText::new(&self.msg.text).font(bold(14.5)));
-            } else {
+            } else if microphone.is_none() || self.msg.text != TIP {
                 ui.label(&self.msg.text);
             }
             if let Some(p) = self.msg.file.clone()
@@ -1465,15 +1793,26 @@ impl App {
             {
                 platform::show_file(&p);
             }
+            one_video = self.msg.refused.is_some() && ui.add(pill("One video").small()).clicked();
+            let tiny = |(p, m): (&FrameLayout, &MonitorInfo)| p.dst[2] * 3 < m.w as u32;
+            if video.displays.len() > 1 && video.layout.places.iter().zip(&displays).any(tiny) {
+                ui.label(muted(ui, "Very small displays: try “One video per display”."));
+            }
+            if let Some(note) = &microphone {
+                ui.label(muted(ui, note));
+            }
             if !missing.is_empty() {
                 ui.label(muted(ui, format!("Opens when you start: {}", missing.join(", "))));
             }
         });
+        if one_video {
+            self.choose_files(Files::OneVideo);
+        }
         let format = match self.settings.format {
             Format::Display => String::new(),
             f => format!("{}, ", f.label()),
         };
-        let sound = match (self.settings.microphone().is_some(), self.settings.system_audio) {
+        let sound = match (self.settings.microphone_among(&self.devices).is_some(), self.settings.system_audio) {
             (true, true) => "with microphone and PC sound",
             (true, false) => "with microphone",
             (false, true) => "with PC sound",
@@ -1481,14 +1820,277 @@ impl App {
         };
         ui.spacing_mut().interact_size.y = 18.0;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(size_text(self.settings.megabytes_per_minute((ow, oh)))).font(bold(13.0)))
-                .on_hover_text("Estimated for a lot of motion");
+            let sizes: Vec<(u32, u32)> = videos.iter().map(|v| v.layout.out).collect();
+            let files = if sizes.len() > 1 { format!(" in {} files", sizes.len()) } else { String::new() };
+            let text = size_text(self.settings.megabytes_per_minute(&sizes)) + &files;
+            ui.label(RichText::new(text).font(bold(13.0))).on_hover_text("Estimated for a lot of motion");
             ui.label(muted(ui, "Less with little motion"));
         });
         let tracks = if self.settings.separate_tracks { ", separate audio tracks" } else { "" };
-        let details = format!("{}, {format}{ow} × {oh}, {} fps, MP4 {sound}{tracks}", m.name, self.settings.fps);
+        let what = if let [i] = video.displays[..] { displays[i].name.clone() } else { format!("{} displays", displays.len()) };
+        let details = format!("{what}, {format}{ow} × {oh}, {} fps, MP4 {sound}{tracks}", self.settings.fps);
         let details = muted(ui, details);
-        ui.add(egui::Label::new(details).truncate());
+        // The offer above needs the room.
+        if self.msg.refused.is_none() {
+            ui.add(egui::Label::new(details).truncate());
+        }
+    }
+
+    fn choose_files(&mut self, files: Files) {
+        self.settings.files = files;
+        self.picked = None;
+        self.live_at = None;
+        self.dirty = true;
+    }
+
+    /// One video with all displays, or one for each.
+    fn files_menu(&mut self, ui: &mut Ui) {
+        let now = self.settings.files;
+        let button = ui.add(pill(now.label()).small().menu());
+        theme::menu(&button, 210.0, |ui| {
+            for files in Files::ALL {
+                if theme::option(ui, files == now, files.label()).clicked() {
+                    self.choose_files(files);
+                }
+            }
+        });
+    }
+
+    /// Which file is in the preview, with a video for each display.
+    fn shown_menu(&mut self, ui: &mut Ui, displays: &[MonitorInfo], at: usize) {
+        let button = ui.add(pill(&displays[at].name).small().menu()).on_hover_text("The video in the preview");
+        theme::menu(&button, 190.0, |ui| {
+            for (i, m) in displays.iter().enumerate() {
+                if theme::option(ui, i == at, &m.name).clicked() {
+                    self.shown = Some(m.id.clone());
+                }
+            }
+            if self.settings.webcam.on {
+                ui.separator();
+                let here = self.settings.webcam.home(displays.iter().map(|m| m.id.as_str())) == at;
+                let option = theme::option(ui, here, "Webcam in this video").on_hover_text("While recording you can also drag it to another display");
+                if option.clicked() {
+                    self.settings.webcam.display = displays[at].id.clone();
+                    self.dirty = true;
+                }
+            }
+        });
+    }
+
+    /// Ready-made layouts, and what can be done with the display that was clicked.
+    fn layout_menu(&mut self, ui: &mut Ui, displays: &[MonitorInfo]) {
+        let button = ui.add(pill("Layout").small().menu()).on_hover_text("Drag the displays in the preview, or choose a layout");
+        let picked = displays.iter().position(|m| Some(&m.id) == self.picked.as_ref());
+        let canvas = self.settings.format.size();
+        theme::menu(&button, 210.0, |ui| {
+            for preset in Preset::ALL {
+                if theme::option(ui, false, preset.label()).clicked() {
+                    let a = Arrangement::preset(preset, displays, canvas, picked.unwrap_or(0));
+                    self.rearrange(displays, &a);
+                }
+            }
+            if let Some(i) = picked {
+                ui.separator();
+                let mut a = self.settings.arrangement(displays);
+                let name = &displays[i].name;
+                let front = theme::option(ui, false, &format!("{name} to front")).clicked();
+                if front {
+                    a.to_front(i);
+                }
+                let back = theme::option(ui, false, &format!("{name} to back")).clicked();
+                if back {
+                    a.to_back(i);
+                }
+                if front || back {
+                    self.rearrange(displays, &a);
+                }
+            }
+            let shape = self.settings.format.shape();
+            if self.settings.arrangements.contains_key(&shape) {
+                ui.separator();
+                if theme::option(ui, false, "Reset layout").clicked() {
+                    self.remember();
+                    self.settings.arrangements.remove(&shape);
+                    self.dirty = true;
+                }
+            }
+        });
+    }
+
+    /// Takes over a new arrangement; Ctrl+Z goes back to the one before.
+    fn rearrange(&mut self, displays: &[MonitorInfo], a: &Arrangement) {
+        if *a != self.settings.arrangement(displays) {
+            self.remember();
+            self.settings.arrange(displays, a);
+            self.dirty = true;
+        }
+    }
+
+    fn remember(&mut self) {
+        let shape = self.settings.format.shape();
+        self.undo.push((shape, self.settings.arrangements.get(&shape).cloned()));
+        if self.undo.len() > 100 {
+            self.undo.remove(0);
+        }
+        self.nudged = None;
+    }
+
+    /// Goes back one step in the shape that is visible.
+    fn undo_layout(&mut self) {
+        let shape = self.settings.format.shape();
+        let Some(at) = self.undo.iter().rposition(|u| u.0 == shape) else { return };
+        match self.undo.remove(at).1 {
+            Some(a) => drop(self.settings.arrangements.insert(shape, a)),
+            None => drop(self.settings.arrangements.remove(&shape)),
+        }
+        self.nudged = None;
+        self.dirty = true;
+    }
+
+    /// Mouse and keyboard on the displays in the preview. `places`: where they are, `per_point`: units of the
+    /// arrangement for one point on the screen.
+    fn arrange_displays(&mut self, ui: &mut Ui, canvas: Rect, displays: &[MonitorInfo], order: &[usize], places: &[Rect], per_point: f64) {
+        // Without the focus: a click next to the displays.
+        if ui.interact(canvas, ui.id().with("beside"), Sense::CLICK).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.picked = None;
+            self.grab = None;
+        }
+        let typing = ui.ctx().memory(|m| m.focused()).is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
+        if !typing && self.grab.is_none() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
+            self.undo_layout();
+        }
+        let mut parts = Vec::new();
+        for &i in order {
+            let m = &displays[i];
+            let r = ui.interact(places[i], ui.id().with(("place", &m.id)), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Move);
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{} in the video", m.name)));
+            if r.clicked() || r.drag_started() {
+                r.request_focus();
+            }
+            if r.clicked() || r.drag_started() || r.gained_focus() {
+                self.picked = Some(m.id.clone());
+            }
+            if r.has_focus() {
+                let filter = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+                ui.memory_mut(|mem| mem.set_focus_lock_filter(r.id, filter));
+                self.nudge(ui, displays, i);
+            }
+            parts.push((i, None, r));
+        }
+        // The handles are above all displays, also if another one covers the corner.
+        if let Some(i) = displays.iter().position(|m| Some(&m.id) == self.picked.as_ref()) {
+            let hit = places[i].size().min_elem().min(48.0) / 2.0;
+            for (left, top) in [(true, true), (false, true), (true, false), (false, false)] {
+                let at = Rect::from_center_size(corner(places[i], left, top), Vec2::splat(hit));
+                let cursor = if left == top { egui::CursorIcon::ResizeNwSe } else { egui::CursorIcon::ResizeNeSw };
+                let r = ui.interact(at, ui.id().with(("corner", left, top)), Sense::DRAG).on_hover_cursor(cursor);
+                parts.push((i, Some((left, top)), r));
+            }
+        }
+        for (i, corner, r) in parts {
+            if r.drag_started()
+                && let Some(start) = ui.input(|i| i.pointer.press_origin())
+            {
+                let from = self.settings.arrangement(displays);
+                let of = (displays.to_vec(), self.settings.format);
+                self.grab = Some(Grab { display: i, corner, start, now: from.clone(), from, guides: [None, None], of });
+            }
+            let Some(grab) = self.grab.as_mut().filter(|g| g.display == i && g.corner == corner) else { continue };
+            if r.dragged() || r.drag_stopped() {
+                let (to, alt) = ui.input(|i| (i.pointer.latest_pos(), i.modifiers.alt));
+                if let Some(to) = to {
+                    let by = ((to.x - grab.start.x) as f64 * per_point, (to.y - grab.start.y) as f64 * per_point);
+                    let reach = (!alt).then_some(SNAP * per_point);
+                    grab.now = grab.from.clone();
+                    grab.guides = match corner {
+                        Some(c) => grab.now.resize(i, c, by, reach),
+                        None => grab.now.shift(i, by, reach),
+                    };
+                }
+            }
+            if r.drag_stopped()
+                && let Some(mut grab) = self.grab.take()
+            {
+                grab.now.settle();
+                self.rearrange(displays, &grab.now);
+            }
+        }
+        // For example if the window lost the mouse.
+        if self.grab.as_ref().is_some_and(|g| g.of.0 != displays || g.of.1 != self.settings.format) || !ui.input(|i| i.pointer.any_down()) {
+            self.grab = None;
+        }
+    }
+
+    /// Arrow keys move a display, plus and minus change its size.
+    fn nudge(&mut self, ui: &Ui, displays: &[MonitorInfo], i: usize) {
+        use egui::Key;
+        let (x, y, size) = ui.input(|input| {
+            if input.modifiers.command || input.modifiers.alt {
+                return (0, 0, 0);
+            }
+            let n = |key: Key| input.num_presses(key) as i32;
+            (n(Key::ArrowRight) - n(Key::ArrowLeft), n(Key::ArrowDown) - n(Key::ArrowUp), n(Key::Plus) + n(Key::Equals) - n(Key::Minus))
+        });
+        if (x, y, size) == (0, 0, 0) || self.grab.is_some() {
+            return;
+        }
+        let mut a = self.settings.arrangement(displays);
+        let before = a.clone();
+        let step = a.size.0.max(a.size.1) / 100.0;
+        a.shift(i, (x as f64 * step, y as f64 * step), None);
+        if size != 0 {
+            a.scale(i, 1.03f64.powi(size));
+        }
+        a.settle();
+        if a == before {
+            return;
+        }
+        let id = &displays[i].id;
+        if self.nudged.as_ref().is_some_and(|(last, at)| last == id && at.elapsed() < Duration::from_secs(1)) {
+            self.settings.arrange(displays, &a);
+            self.dirty = true;
+        } else {
+            self.rearrange(displays, &a);
+        }
+        self.nudged = Some((id.clone(), Instant::now()));
+    }
+
+    /// Frame, handles and name of the display that was clicked, a thin frame around the one below the mouse, and the lines it has snapped to.
+    /// `id`: the one `arrange_displays` works with.
+    fn paint_handles(&self, ui: &Ui, id: egui::Id, canvas: Rect, displays: &[MonitorInfo], places: &[Rect], per_point: f64) {
+        let p = ui.painter();
+        if let Some(g) = &self.grab {
+            for (axis, at) in g.guides.iter().enumerate().filter_map(|(axis, g)| g.map(|at| (axis, (at / per_point) as f32))) {
+                let line_at = |stroke| match axis {
+                    0 => p.vline(canvas.left() + at, canvas.y_range(), stroke),
+                    _ => p.hline(canvas.x_range(), canvas.top() + at, stroke),
+                };
+                line_at(line(3.0, video::INK));
+                line_at(line(1.0, video::PAPER));
+            }
+        }
+        let picked = displays.iter().position(|m| Some(&m.id) == self.picked.as_ref());
+        let hovered = |m: &MonitorInfo| ui.ctx().read_response(id.with(("place", &m.id))).is_some_and(|r| r.hovered());
+        if let Some(i) = displays.iter().position(hovered).filter(|i| Some(*i) != picked) {
+            p.rect_stroke(places[i], CornerRadius::ZERO, line(2.0, video::PAPER), StrokeKind::Inside);
+        }
+        let Some(i) = picked else { return };
+        let rect = places[i];
+        p.rect_stroke(rect, CornerRadius::ZERO, line(2.0, video::PAPER), StrokeKind::Inside);
+        if ui.ctx().memory(|m| m.has_focus(id.with(("place", &displays[i].id)))) {
+            theme::focus(p, rect, 0.0);
+        }
+        for (left, top) in [(true, true), (false, true), (true, false), (false, false)] {
+            let handle = Rect::from_center_size(corner(rect, left, top), Vec2::splat(2.0 * HANDLE));
+            p.rect(handle, CornerRadius::same(1), video::PAPER, line(1.5, video::INK), StrokeKind::Inside);
+        }
+        let name = p.layout_no_wrap(displays[i].name.clone(), bold(12.0), video::PAPER);
+        let tag = name_tag(rect);
+        if name.size().x + 12.0 <= tag.width() {
+            let tag = Rect::from_min_size(tag.min, vec2(name.size().x + 12.0, tag.height()));
+            p.rect_filled(tag, CornerRadius::same(4), video::INK);
+            p.galley(tag.center() - name.size() / 2.0, name, video::PAPER);
+        }
     }
 
     fn target_row(&mut self, ui: &mut Ui) {
@@ -1533,14 +2135,22 @@ impl App {
         theme::icon(&p, Icon::Check, middle.center(), 42.0, c.accent);
     }
 
-    /// Shows the finished video; `canvas` has its shape.
-    fn paint_preview(&mut self, ui: &mut Ui, canvas: Rect, m: &MonitorInfo) {
+    /// Shows a finished video; `canvas` has its shape. `all`: the chosen displays.
+    fn paint_preview(&mut self, ui: &mut Ui, canvas: Rect, all: &[MonitorInfo], video: &Video) {
+        let layout = &video.layout;
+        let displays: Vec<MonitorInfo> = video.displays.iter().map(|&i| all[i].clone()).collect();
+        let displays = &displays[..];
         if self.preview.is_none() {
-            let (w, h) = (1280, (1280.0 * m.h as f32 / m.w as f32) as u32);
-            match wallpaper::render(&self.settings.wallpaper, w, h) {
-                Ok(image) => {
-                    let dark = wallpaper::wants_dark_labels(&image);
-                    self.preview = Some(Preview { tex: texture(ui.ctx(), "preview", &image), dark, image, backdrop: None });
+            // Longer side 1280, and less for many displays.
+            let longest = if all.len() > 2 { 800.0 } else { 1280.0 };
+            let size = |m: &MonitorInfo| {
+                let k = longest / m.w.max(m.h) as f32;
+                ((m.w as f32 * k) as u32, (m.h as f32 * k) as u32)
+            };
+            match wallpaper::render_all(&self.settings.wallpaper, &all.iter().map(size).collect::<Vec<_>>()) {
+                Ok(images) => {
+                    let textures = images.iter().enumerate().map(|(i, img)| texture(ui.ctx(), &format!("preview{i}"), img)).collect();
+                    self.preview = Some(Preview { textures, dark: wallpaper::wants_dark_labels(&images[0]), images, backdrop: None });
                 }
                 Err(e) => {
                     self.msg = Message::error(e);
@@ -1551,37 +2161,99 @@ impl App {
             }
         }
         let Some(preview) = &mut self.preview else { return };
-        let display = (m.w as u32, m.h as u32);
-        let out = self.settings.output_size(display.0, display.1);
-        let layout = FrameLayout::new(display, out, self.settings.fit, self.settings.section);
-        if !layout.covers(out) {
-            let shape = (out.0 / 8, out.1 / 8);
-            if preview.backdrop.as_ref().is_none_or(|b| b.1 != shape) {
-                let img = wallpaper::backdrop(&preview.image, shape.0, shape.1);
-                preview.backdrop = Some((texture(ui.ctx(), "backdrop", &img), shape));
+        let out = layout.out;
+        if !layout.covers() || self.grab.is_some() {
+            let (shape, of) = ((out.0 / 8, out.1 / 8), video.displays[0]);
+            if preview.backdrop.as_ref().is_none_or(|b| b.1 != (shape, of)) {
+                let img = wallpaper::backdrop(&preview.images[of], shape.0, shape.1);
+                preview.backdrop = Some((texture(ui.ctx(), "backdrop", &img), (shape, of)));
             }
             if let Some((t, _)) = &preview.backdrop {
                 egui::Image::new(t).paint_at(ui, canvas);
             }
         }
-        // The whole display in preview coordinates; with "Fill" it sticks out of the video.
-        let (src, dst) = (layout.src.map(|v| v as f32), layout.dst.map(|v| v as f32));
+        // Each whole display in preview coordinates; with "Fill" it sticks out of the video.
         let to_canvas = canvas.width() / out.0 as f32;
-        let scale = dst[2] / src[2];
-        let rect = Rect::from_min_size(
-            canvas.min + vec2(dst[0] - src[0] * scale, dst[1] - src[1] * scale) * to_canvas,
-            vec2(m.w as f32, m.h as f32) * scale * to_canvas,
-        );
-        self.drag_section(ui, canvas, &layout, m, scale * to_canvas);
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(canvas).id_salt("display"));
-        child.set_clip_rect(ui.clip_rect().intersect(canvas).intersect(rect));
-        self.paint_display(&mut child, rect, canvas.intersect(rect), self.webcam_rect(canvas, out), m);
-        self.paint_webcam(ui, canvas, out);
+        let mut places: Vec<(Rect, Rect)> = displays
+            .iter()
+            .zip(&layout.places)
+            .map(|(m, place)| {
+                let (src, dst) = (place.src.map(|v| v as f32), place.dst.map(|v| v as f32));
+                let scale = dst[2] / src[2];
+                let whole = Rect::from_min_size(
+                    canvas.min + vec2(dst[0] - src[0] * scale, dst[1] - src[1] * scale) * to_canvas,
+                    vec2(m.w as f32, m.h as f32) * scale * to_canvas,
+                );
+                (whole, whole.intersect(canvas))
+            })
+            .collect();
+        if let ([m], [place]) = (displays, &layout.places[..]) {
+            self.drag_section(ui, canvas, place, m, places[0].0.width() / m.w as f32, all.len() > 1);
+        }
+        let several = displays.len() > 1;
+        if !several {
+            self.grab = None;
+        }
+        let per_point = self.settings.arrangement(displays).size.0 / canvas.width() as f64;
+        if several {
+            let visible: Vec<Rect> = places.iter().map(|p| p.1).collect();
+            self.arrange_displays(ui, canvas, displays, &layout.order, &visible, per_point);
+        }
+        if let Some(g) = &self.grab {
+            let [x, y, w, h] = g.now.places[g.display].map(|v| (v / per_point) as f32);
+            let place = Rect::from_min_size(canvas.min + vec2(x, y), vec2(w, h));
+            places[g.display] = (place, place);
+        }
+        // The webcam moves on its display, or in the whole video if there is only one.
+        let webcam = video.place_of(self.settings.webcam.home(all.iter().map(|m| m.id.as_str()))).map(|at| {
+            let [_, _, w, h] = layout.webcam_area(at);
+            (if several { places[at].1 } else { canvas }, (w, h))
+        });
+        // Windows draws live thumbnails on top of everything, so they must not touch any of this.
+        let mut above: Vec<Rect> = webcam.and_then(|(area, out)| self.webcam_rect(area, out)).into_iter().collect();
+        if let Some(i) = displays.iter().position(|m| several && Some(&m.id) == self.picked.as_ref()) {
+            let handle = |(left, top)| Rect::from_center_size(corner(places[i].1, left, top), Vec2::splat(2.0 * HANDLE));
+            above.extend([(true, true), (false, true), (true, false), (false, false)].map(handle));
+            above.push(name_tag(places[i].1));
+        }
+        // By their place in the list of all displays. Of those in other videos nothing is visible.
+        let mut everywhere = vec![(Rect::from_min_size(egui::Pos2::ZERO, Vec2::splat(1.0)), Rect::from_min_size(egui::Pos2::ZERO, Vec2::ZERO)); all.len()];
+        for (&i, place) in video.displays.iter().zip(&places) {
+            everywhere[i] = *place;
+        }
+        let order: Vec<usize> = layout.order.iter().map(|&k| video.displays[k]).collect();
+        let live = self.update_live(ui, &everywhere, &order, &above, all);
+        // If the video adapts, a display can be dragged out of it and is then above everything else.
+        let outside = self.grab.as_ref().map(|g| g.display).filter(|&i| !canvas.expand(1.0).contains_rect(places[i].1));
+        let id = ui.id();
+        let mut above = outside.map(|_| {
+            let layer = egui::LayerId::new(egui::Order::Foreground, id.with("dragged"));
+            let mut above = ui.new_child(UiBuilder::new().max_rect(canvas).id_salt("dragged").layer_id(layer));
+            above.set_clip_rect(ui.ctx().viewport_rect());
+            above
+        });
+        for &i in &layout.order {
+            let (whole, visible) = places[i];
+            let on = above.as_mut().filter(|_| outside == Some(i)).unwrap_or(&mut *ui);
+            let mut child = on.new_child(UiBuilder::new().max_rect(canvas).id_salt(("display", i)));
+            child.set_clip_rect(on.clip_rect().intersect(visible));
+            self.paint_display(&mut child, video.displays[i], whole, &displays[i], live);
+        }
+        let on = above.as_mut().unwrap_or(&mut *ui);
+        if several {
+            let visible: Vec<Rect> = places.iter().map(|p| p.1).collect();
+            self.paint_handles(on, id, canvas, displays, &visible, per_point);
+        }
+        // Above everything, also for the mouse.
+        if let Some((area, out)) = webcam {
+            self.paint_webcam(on, area, out, canvas, displays, layout);
+        }
         ui.painter().rect_stroke(canvas, CornerRadius::ZERO, line(1.0, palette(ui).muted.gamma_multiply(0.5)), StrokeKind::Outside);
     }
 
-    /// With "Fill", dragging the preview chooses which part of the display is visible.
-    fn drag_section(&mut self, ui: &mut Ui, canvas: Rect, layout: &FrameLayout, m: &MonitorInfo, scale: f32) {
+    /// With "Fill", dragging the preview chooses which part of the display is visible. `own`: only for this
+    /// display, the others have files of their own.
+    fn drag_section(&mut self, ui: &mut Ui, canvas: Rect, layout: &FrameLayout, m: &MonitorInfo, scale: f32, own: bool) {
         let free = vec2(m.w as f32 - layout.src[2] as f32, m.h as f32 - layout.src[3] as f32) * scale;
         if free.max_elem() < 1.0 {
             return;
@@ -1589,7 +2261,11 @@ impl App {
         let r = ui.interact(canvas, ui.id().with("section"), Sense::DRAG).on_hover_cursor(egui::CursorIcon::Grab);
         let r = r.on_hover_text("Drag to choose the visible part");
         let moved = if free.x >= free.y { r.drag_delta().x / free.x } else { r.drag_delta().y / free.y };
-        self.settings.section = (self.settings.section - moved).clamp(0.0, 1.0);
+        if moved != 0.0 {
+            let all = self.settings.section;
+            let section = if own { self.settings.sections.entry(m.id.clone()).or_insert(all) } else { &mut self.settings.section };
+            *section = (*section - moved).clamp(0.0, 1.0);
+        }
         self.dirty |= r.drag_stopped();
     }
 
@@ -1603,34 +2279,58 @@ impl App {
         })
     }
 
-    /// Only for the mouse, so nothing here takes the keyboard focus.
-    fn paint_webcam(&mut self, ui: &mut Ui, canvas: Rect, out: (u32, u32)) {
-        let Some(rect) = self.webcam_rect(canvas, out) else { return };
+    /// The webcam can be dragged to every display of the preview; `area` is where it is now. Only for the
+    /// mouse, so nothing here takes the keyboard focus.
+    fn paint_webcam(&mut self, ui: &mut Ui, area: Rect, out: (u32, u32), canvas: Rect, displays: &[MonitorInfo], layout: &VideoLayout) {
+        let Some(rect) = self.webcam_rect(area, out) else { return };
         let body = ui.interact(rect, ui.id().with("webcam"), Sense::DRAG).on_hover_cursor(egui::CursorIcon::Move);
-        let w = &mut self.settings.webcam;
         // The handle sits at the corner facing the middle, the opposite corner stays in place.
-        let (left, top) = (w.x > 0.5, w.y > 0.5);
-        let corner = pos2(if left { rect.left() } else { rect.right() }, if top { rect.top() } else { rect.bottom() });
+        let facing = |w: &Webcam| (w.x > 0.5, w.y > 0.5);
+        let (left, top) = match &self.webcam_drag {
+            Some(WebcamDrag { from: WebcamGrab { corner: Some(c), .. }, .. }) => *c,
+            _ => facing(&self.settings.webcam),
+        };
         let cursor = if left == top { egui::CursorIcon::ResizeNwSe } else { egui::CursorIcon::ResizeNeSw };
-        let handle = ui.interact(Rect::from_center_size(corner, Vec2::splat(24.0)), ui.id().with("webcam-size"), Sense::DRAG).on_hover_cursor(cursor);
+        let handle = ui.interact(Rect::from_center_size(corner(rect, left, top), Vec2::splat(24.0)), ui.id().with("webcam-size"), Sense::DRAG);
+        let handle = handle.on_hover_cursor(cursor);
 
-        let free = canvas.size() - rect.size();
-        let moved = |pos: f32, delta: f32, free: f32| if free > 0.5 { (pos + delta / free).clamp(0.0, 1.0) } else { pos };
-        w.x = moved(w.x, body.drag_delta().x, free.x);
-        w.y = moved(w.y, body.drag_delta().y, free.y);
-        let d = handle.drag_delta();
-        let (dx, dy) = (if left { -d.x } else { d.x }, if top { -d.y } else { d.y } * self.camera_aspect);
-        let grown = if dx.abs() > dy.abs() { dx } else { dy };
-        if grown != 0.0 {
-            w.size = ((rect.width() + grown) / canvas.width()).clamp(Webcam::MIN, 1.0);
+        // In pixels of the video.
+        let k = out.0 as f32 / area.width();
+        for (r, corner) in [(&body, None), (&handle, Some((left, top)))] {
+            if r.drag_started()
+                && let Some(start) = ui.input(|i| i.pointer.press_origin())
+            {
+                let at = ((rect.min - canvas.min) * k).round();
+                let size = (rect.size() * k).round();
+                let from = WebcamGrab { webcam: self.settings.webcam.clone(), rect: [at.x as i32, at.y as i32, size.x as i32, size.y as i32], corner };
+                self.webcam_drag = Some(WebcamDrag { start, from });
+            }
         }
-        self.dirty |= body.drag_stopped() || handle.drag_stopped();
+        if let (Some(d), Some(to)) = (&self.webcam_drag, ui.input(|i| i.pointer.latest_pos())) {
+            let spots: Vec<WebcamSpot> = displays
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    let place = layout.webcam_area(i);
+                    WebcamSpot { id: m.id.clone(), place: WebcamPlace::in_video(place), display: place.map(|v| v as i32), scale: 1.0, connected: true }
+                })
+                .collect();
+            let (at, by) = ((to - canvas.min) * k, (to - d.start) * k);
+            // The one in front, where displays overlap.
+            let over = layout.order.iter().rev().copied().find(|&i| spot_at(&spots[i..=i], (at.x as i32, at.y as i32)).is_some());
+            d.from.drag(&mut self.settings.webcam, &spots, over, self.camera_aspect, (by.x.round() as i32, by.y.round() as i32));
+        }
+        if self.webcam_drag.is_some() && !ui.input(|i| i.pointer.any_down()) {
+            self.webcam_drag = None;
+            self.dirty = true;
+        }
+        let corner = corner(rect, left, top);
 
         match self.camera.as_ref().and_then(|c| c.tex.as_ref()) {
             Some(t) => egui::Image::new(t).paint_at(ui, rect),
             None => {
                 ui.painter().rect_filled(rect, CornerRadius::ZERO, video::INK);
-                ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Webcam", bold(13.0), video::PAPER);
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Webcam", bold((rect.width() / 5.0).min(13.0)), video::PAPER);
             }
         }
         if body.hovered() || body.dragged() || handle.hovered() || handle.dragged() {
@@ -1639,15 +2339,44 @@ impl App {
         ui.painter().circle(corner, 6.0, video::PAPER, line(1.5, video::INK));
     }
 
-    fn paint_display(&mut self, ui: &mut Ui, rect: Rect, visible: Rect, webcam: Option<Rect>, m: &MonitorInfo) {
+    /// Reads which windows are open and updates their live thumbnails. Returns whether those are visible.
+    /// `places`: each display as a whole and the part of it that is in the video. `order`: from back to front.
+    /// `above`: what is drawn on top of the windows.
+    fn update_live(&mut self, ui: &Ui, places: &[(Rect, Rect)], order: &[usize], above: &[Rect], displays: &[MonitorInfo]) -> bool {
+        if self.live_at.is_none_or(|t| t.elapsed() > Duration::from_millis(400)) {
+            self.live = platform::live_windows(&self.apps, displays);
+            self.live_at = Some(Instant::now());
+        }
+        let covered = |l: &LiveWindow| {
+            let Some((whole, visible)) = places.get(l.display) else { return false };
+            // A little smaller: displays next to each other share an edge.
+            let r = live_rect(*whole, l).intersect(*visible).shrink(1.0);
+            let in_front = order.iter().skip_while(|&&i| i != l.display).skip(1).map(|&i| places[i].1);
+            r.is_positive() && above.iter().copied().chain(in_front).any(|other| r.intersects(other))
+        };
+        let blocked = self.overlay
+            || self.saved.is_some()
+            || self.grab.is_some()
+            || egui::Popup::is_any_open(ui.ctx())
+            || self.live.iter().any(covered);
+        if blocked {
+            self.thumbs.clear();
+            return false;
+        }
+        self.thumbs.update(&self.live, places, ui.ctx().pixels_per_point())
+    }
+
+    /// `i`: which of the chosen displays; the icons are on the first one. `live`: Windows draws the open windows.
+    fn paint_display(&mut self, ui: &mut Ui, i: usize, rect: Rect, m: &MonitorInfo, live: bool) {
         let Some(preview) = &self.preview else { return };
-        egui::Image::new(&preview.tex).paint_at(ui, rect);
+        let Some(wallpaper) = preview.textures.get(i) else { return };
+        egui::Image::new(wallpaper).paint_at(ui, rect);
         let p = ui.painter().clone();
         let k = rect.width() / m.w as f32;
         let bar_h = if self.settings.taskbar { 48.0 * m.scale } else { 0.0 };
         let ink = if preview.dark { video::INK } else { video::PAPER };
 
-        let shown: Vec<usize> = (0..self.apps.len()).filter(|&i| self.apps[i].selected()).collect();
+        let shown: Vec<usize> = (0..self.apps.len()).filter(|&a| i == 0 && self.apps[a].selected()).collect();
         for (c, &i) in icon_cells(shown.len(), m.w as f32, m.h as f32, m.scale, bar_h).iter().zip(&shown) {
             let icon = Rect::from_min_size(
                 rect.min + vec2(c.x + (c.w - c.icon) / 2.0, c.y + 6.0 * m.scale) * k,
@@ -1666,29 +2395,9 @@ impl App {
             p.galley(pos2(icon.center().x, icon.bottom() + 5.0 * m.scale * k), g, ink);
         }
 
-        if self.live_at.is_none_or(|t| t.elapsed() > Duration::from_millis(400)) {
-            self.live = platform::live_windows(&self.apps, m);
-            self.live_at = Some(Instant::now());
-        }
-        // Windows draws live thumbnails on top of everything, so they must not touch the webcam.
-        let blocked = self.overlay
-            || self.saved.is_some()
-            || egui::Popup::is_any_open(ui.ctx())
-            || webcam.is_some_and(|w| {
-                self.live.iter().any(|l| {
-                    let r = Rect::from_min_size(rect.min + vec2(l.rect[0], l.rect[1]) * rect.size(), vec2(l.rect[2], l.rect[3]) * rect.size());
-                    r.intersect(visible).intersects(w)
-                })
-            });
-        if blocked {
-            self.thumbs.clear();
-        }
-        if blocked || !self.thumbs.update(&self.live, rect, visible, ui.ctx().pixels_per_point()) {
-            for l in &self.live {
-                let r = Rect::from_min_max(
-                    rect.lerp_inside(vec2(l.rect[0], l.rect[1])),
-                    rect.lerp_inside(vec2(l.rect[0] + l.rect[2], l.rect[1] + l.rect[3])),
-                );
+        if !live {
+            for l in self.live.iter().filter(|l| l.display == i) {
+                let r = live_rect(rect, l);
                 p.rect(r, CornerRadius::same(5), video::PAPER, line(1.0, video::WINDOW_EDGE), StrokeKind::Outside);
                 p.text(r.center(), Align2::CENTER_CENTER, &self.apps[l.app].name, bold(15.0), video::WINDOW_NAME);
             }
@@ -1711,9 +2420,28 @@ impl App {
     }
 }
 
+fn corner(r: Rect, left: bool, top: bool) -> egui::Pos2 {
+    pos2(if left { r.left() } else { r.right() }, if top { r.top() } else { r.bottom() })
+}
+
+/// Room for the name of a display in the preview.
+fn name_tag(r: Rect) -> Rect {
+    Rect::from_min_size(r.min + vec2(9.0, 9.0), vec2((r.width() - 18.0).clamp(0.0, 90.0), 18.0))
+}
+
+/// An open window in the preview; `display` is its whole display there.
+fn live_rect(display: Rect, l: &LiveWindow) -> Rect {
+    Rect::from_min_size(display.min + vec2(l.rect[0], l.rect[1]) * display.size(), vec2(l.rect[2], l.rect[3]) * display.size())
+}
+
 /// Height of the control window in points; small displays have less room.
 fn control_height(m: &MonitorInfo) -> f32 {
     CONTROL.y.min(m.h as f32 / m.scale - 120.0)
+}
+
+/// In desktop pixels.
+fn display_rect(m: &MonitorInfo) -> Rect {
+    Rect::from_min_size(pos2(m.x as f32, m.y as f32), vec2(m.w as f32, m.h as f32))
 }
 
 /// Place of the control window in desktop pixels: on another display if there is one. Otherwise in the
@@ -1722,7 +2450,7 @@ fn control_place(m: &MonitorInfo, other: Option<&MonitorInfo>, taskbar: bool, we
     let at = other.unwrap_or(m);
     // Including title bar and borders.
     let size = vec2(CONTROL.x + 16.0, control_height(at) + 40.0) * at.scale;
-    let area = Rect::from_min_size(pos2(at.x as f32, at.y as f32), vec2(at.w as f32, at.h as f32));
+    let area = display_rect(at);
     if other.is_some() {
         return (area.center() - size / 2.0).round();
     }
@@ -1781,6 +2509,15 @@ impl eframe::App for App {
             return;
         }
 
+        if self.monitors_at.elapsed() > Duration::from_secs(1) {
+            self.update_monitors();
+            self.update_devices();
+        }
+        self.follow_trial(ctx);
+        if self.session.is_some() {
+            ctx.request_repaint();
+            return;
+        }
         self.update_camera(ctx);
         let frame = Frame::new().fill(palette_of(ctx).ground);
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| self.main_window(ui));
@@ -1813,7 +2550,7 @@ mod tests {
 
     #[test]
     fn control_window_stays_clear_of_the_webcam() {
-        let m = MonitorInfo { handle: 0, name: String::new(), x: 1920, y: 0, w: 1920, h: 1080, scale: 1.0 };
+        let m = MonitorInfo { x: 1920, y: 0, w: 1920, h: 1080, scale: 1.0, ..Default::default() };
         let at = |x: f32, y: f32, w: f32, h: f32| Some(Rect::from_min_size(pos2(x, y), vec2(w, h)));
         assert_eq!(control_place(&m, None, false, None), pos2(3368.0, 384.0));
         assert_eq!(control_place(&m, None, true, None), pos2(3368.0, 336.0));
@@ -1821,7 +2558,7 @@ mod tests {
         // Nowhere is enough room: the usual place, in front of the webcam.
         assert_eq!(control_place(&m, None, false, at(1920.0, 0.0, 1920.0, 1080.0)), pos2(3368.0, 384.0));
         // Another display is always better, even if it is small.
-        let other = MonitorInfo { handle: 0, name: String::new(), x: 0, y: 0, w: 1280, h: 720, scale: 1.25 };
+        let other = MonitorInfo { x: 0, y: 0, w: 1280, h: 720, scale: 1.25, ..Default::default() };
         let p = control_place(&m, Some(&other), false, None);
         assert_eq!(p, pos2(355.0, 50.0));
     }

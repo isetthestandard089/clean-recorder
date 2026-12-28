@@ -4,25 +4,31 @@
 
 <p align="center">Screen recorder for Windows 11. The video shows only the wallpaper, icons and apps you choose.</p>
 
-![Demo: choose apps, switch on webcam and sound, pick a platform, record](docs/demo.gif)
+![Demo: choose apps and displays, arrange them, place the webcam, check the sound, pick a platform, record](docs/demo.gif)
 
 [Watch the demo in full quality](docs/demo.mp4)
 
 - Records a clean desktop: no private icons, no unexpected windows
+- One display, several or all of them: freely arranged in one video, or one video per display
 - Microphone, PC sound and webcam, each with its own switch
 - PC sound only from the apps in the video, so a chat in the background stays silent
 - Volume for the microphone, the PC sound and every app, with a sound check before you record
 - Separate audio tracks for editing, if you like
 - Ready-made formats for TikTok, Instagram, YouTube and other platforms
 - Control window while recording: duration, pause, stop, add and remove apps, change settings
-- Move, resize, hide and show the webcam while recording
+- Move, resize, hide and show the webcam while recording, on any display you record
 - Pause and continue
 - Light and dark look
+- Choice of the graphics card, if your PC has more than one
 - Templates for setups you use often
 
-| Set up | Vertical for TikTok | Result |
+| Set up | Arrange displays | One video per display |
 | --- | --- | --- |
-| ![Main window with webcam](docs/screenshot.png) | ![Main window with the TikTok format, dark look](docs/formats.png) | ![Frame of a finished video](docs/result.png) |
+| ![Main window with three displays in one video and the webcam](docs/screenshot.png) | ![A display is moved in the preview and snaps to the one next to it](docs/arrange.png) | ![Menu with the videos of three displays](docs/per-display.png) |
+
+| Vertical for TikTok | While recording | Result |
+| --- | --- | --- |
+| ![Main window with the TikTok format, dark look](docs/formats.png) | ![Control window with volumes, dark look](docs/control.png) | ![Frame of a finished video](docs/result.png) |
 
 ## Start
 
@@ -43,7 +49,7 @@ The program is not signed, so Windows may show a warning the first time.
 
 ## While recording
 
-The main window turns into a small control window. It is not visible in the video. With a second display it opens there, otherwise in a corner of the recorded one; you can drag it anywhere.
+The main window turns into a small control window. It is not visible in the video. It opens on a display you do not record if there is one, otherwise in a corner of a recorded one; you can drag it anywhere.
 
 - **Top**: duration, **Pause** and **Stop**
 - **Apps**: add or remove apps. **On launch** starts the app right away or brings its window to the front, **Open** lets you open it yourself, **Hidden** removes it from the video.
@@ -52,9 +58,35 @@ The main window turns into a small control window. It is not visible in the vide
 
 Press **Ctrl+Shift+F6** to hide the control window and to show it again. The recording continues.
 
-Changes apply to the current recording only. Afterwards your setup is as it was before, except for the place and size of the webcam. Format, resolution, frames per second, quality and separate audio tracks cannot change during a recording.
+Changes apply to the current recording only. Afterwards your setup is as it was before, except for the place and size of the webcam. Displays and their arrangement, format, resolution, frames per second, quality, graphics card and separate audio tracks cannot change during a recording.
 
 Save a setup as a **template** to load it again later.
+
+## Several displays
+
+Under **Display**, choose as many displays as you like, or **All displays**. The chosen ones are pressed in and have a red dot. Each gets the wallpaper and, if you like, the taskbar; the icons are only on one of them: your main display if it is chosen, otherwise the first one. Displays that are not chosen stay as they are.
+
+The menu below the preview decides what you get.
+
+### One video
+
+All displays are in one picture. They are arranged automatically, as large as possible, and you can change that in the preview. This never touches the display settings of Windows.
+
+- **Mouse**: drag a display to move it, drag a corner to resize it. It snaps to the edges and the middle of the video and to other displays; hold **Alt** to place it freely. Displays may overlap.
+- **Keyboard**: **Tab** chooses a display, the arrow keys move it, **+** and **-** resize it, **Ctrl+Z** takes back the last step.
+- **Layout** has ready-made arrangements (**Side by side**, **Stacked**, **Like in Windows**, **Large and small**), brings the chosen display to the front or to the back, and returns to the automatic arrangement with **Reset layout**.
+
+With **Same as displays**, the video adapts to the arrangement, so there is no empty border. Every other shape has its own size and remembers its own arrangement.
+
+### One video per display
+
+You get one file for each display: `Name.display-1.mp4`, `Name.display-2.mp4` and so on. They are equally long, in sync and have the same sound. The menu below chooses which one the preview shows.
+
+Before the first recording the program tries out for a few seconds whether your graphics card can write that many videos at once. If not, it tells you so. A lower resolution, 30 frames per second, fewer displays or **One video** help then.
+
+### If a display is missing
+
+If you unplug a display while recording, the video goes on with its last picture and the control window tells you so. If a display of a template is not connected, the others keep their place and the template stays unchanged. If none of them is connected, your main display is used.
 
 ## Light and dark
 
@@ -71,24 +103,29 @@ Choose the platform under **Format**, and the video gets the right size:
 | Square 1:1 | 1080 × 1080 | Square posts |
 | Landscape 16:9 | 1920 × 1080 | YouTube, X, LinkedIn, Facebook, Twitch, Reddit, Bluesky, Vimeo |
 
-**Whole display** shows everything with a soft background around it. **Fill video** cuts off the sides; drag the preview to choose the visible part. Length limits differ per platform and change often, so check them before you upload.
+**Whole display** shows everything with a soft background around it. **Fill video** cuts off the sides; drag the preview to choose the visible part. It is available with a single display and with **One video per display**. Length limits differ per platform and change often, so check them before you upload.
 
 ## Sound and webcam
 
 - **Microphone** and **PC sound** have their own switches. Both end up in one audio track, which is silent if both are off, unless you choose separate tracks. Use headphones, otherwise the microphone picks up the PC sound again.
+- If the chosen microphone is not connected, the default one of Windows is used, and a line below the preview tells you so. As soon as you plug yours in again, it is back.
 - For PC sound, choose what is recorded:
   - **Only apps in the video**: apps set to **On launch** or **Open**, even while their window is closed. Apps set to **Hidden**, File Explorer and the sounds of Windows itself stay silent. Apps you add or remove while recording are heard or silent from then on.
   - **All sound**: everything Windows plays.
-- **Webcam** adds your camera to the video. Drag it in the preview to move it, drag its round handle to resize it.
+- **Webcam** adds your camera to the video. Drag it in the preview to move it, drag its round handle to resize it. With several displays it belongs to the one it lies on and moves with it; drag it to any other chosen display. With **One video per display** it is only in the video of its display.
 
 While recording, you see the webcam on your screen and can change it at any time; the video follows immediately:
 
-- Drag it to move it, drag a corner to resize it.
+- Drag it to move it, also to another recorded display, and drag a corner to resize it.
 - Press **Ctrl+Shift+F7** or use the switch in the control window to hide it and to show it again. The camera stays on while hidden.
 
 The webcam stays where you put it for the next recording. If the video has a background around the display, the edges of your screen stand for the edges of the video.
 
 Templates remember all of this.
+
+## Graphics card
+
+If your PC has more than one graphics card, as many laptops do, choose under **Graphics card** which one records. **Automatic** leaves it to Windows; the menu shows which one that is. A faster card manages more and larger videos at once.
 
 ### Volume and sound check
 
@@ -124,14 +161,15 @@ All tracks have the same length. What is switched off or muted is silent in ever
 
 ## File size
 
-Below the preview you see roughly how large the video gets per minute. The estimate is for a lot of motion; recordings with little motion are much smaller.
+Below the preview you see roughly how large the video gets per minute. The estimate is for a lot of motion; recordings with little motion are much smaller. With **One video per display** it is the sum of all files.
 
 The sound takes about 1.4 MB per minute, with separate audio tracks about 4.3 MB. Track 4 needs no extra space.
 
 ## What happens while recording
 
-- The Windows taskbar on the recorded display is hidden.
-- Windows that are not allowed are minimized. Until they are gone, the video holds the last clean frame.
+- The Windows taskbar is hidden on every recorded display. Displays you do not record stay untouched.
+- Allowed windows stay on their display if it is recorded. Otherwise they are moved to a recorded one.
+- Windows that are not allowed are minimized. Until they are gone, the displays they are on keep their last clean picture in the video.
 - At the end, also of a test run, the apps opened by Clean Recorder or from its desktop and taskbar are closed, like with the X. What was open before stays open, and so does an app that asks whether to save. Apps that keep running in the notification area do so here as well.
 - Everything else comes back at the end. After a crash, start the program once to restore the taskbar.
 
@@ -140,7 +178,8 @@ The sound takes about 1.4 MB per minute, with separate audio tracks about 4.3 MB
 - If the webcam covers an open window in the preview, that window is shown as a placeholder.
 - Windows notifications are not hidden. Turn on Do not disturb first.
 - Programs running as administrator cannot be minimized. The video then freezes and the control window shows a message.
-- Videos are at most 4096 pixels wide. Larger displays are scaled down.
+- Videos are at most 4096 pixels wide and high, and very large pictures with several displays may have to be smaller still, because graphics cards refuse them. Everything is then scaled down evenly.
+- Very large recordings, for example several displays in 4K at 60 frames per second, need a fast graphics card.
 
 ## Roadmap
 
@@ -173,23 +212,24 @@ The program is then in `target\release\clean-recorder.exe`.
 | --- | --- |
 | `src/ui.rs` | User interface |
 | `src/theme.rs` | Colors, distances, fonts and controls of the user interface |
-| `src/model.rs` | Settings, templates, app name (`APP_NAME`) |
+| `src/model.rs` | Settings, templates, arrangement of displays, app name (`APP_NAME`) |
 | `src/wallpaper.rs` | Wallpapers |
+| `src/platform/windows/display.rs` | Connected displays |
 | `src/platform/windows/apps.rs` | Reads and starts installed apps |
 | `src/platform/windows/filter.rs` | Decides which windows are visible and which apps are heard |
 | `src/platform/windows/stage.rs` | The clean desktop |
 | `src/platform/windows/session.rs` | Course of a recording |
 | `src/platform/windows/opened.rs` | Closes the apps a recording has opened |
-| `src/platform/windows/capture.rs` | Captures the display, writes the MP4 |
+| `src/platform/windows/capture.rs` | Captures the displays, writes the MP4 files |
 | `src/platform/windows/audio.rs` | Microphone, PC sound, volumes, mixing |
 | `src/platform/windows/soundcheck.rs` | Sound check before a recording |
 | `src/platform/windows/clock.rs` | Time in the video, leaves out pauses |
 | `src/platform/windows/webcam.rs` | Webcam |
 | `src/platform/windows/overlay.rs` | The webcam on the screen while recording |
 | `src/platform/windows/thumbs.rs` | Live thumbnails in the preview |
-| `src/platform/stub.rs` | Sample data to view the user interface without Windows |
+| `src/platform/stub.rs` | Sample data to view the user interface without Windows, or on Windows with `cargo run --features sample` |
 
-To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.4.0`. GitHub then builds the program and prepares a draft release, which you check and publish.
+To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.5.0`. GitHub then builds the program and prepares a draft release, which you check and publish.
 
 Settings and templates are stored in `%APPDATA%\Clean Recorder\settings.json`.
 

@@ -1,7 +1,7 @@
 //! Shared data types: apps, settings, icon layout.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 /// Name of the app. Change it only here.
@@ -111,9 +111,11 @@ impl AppEntry {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MonitorInfo {
     pub handle: isize,
+    /// Stays the same after a restart and when other displays come or go.
+    pub id: String,
     pub name: String,
     pub x: i32,
     pub y: i32,
@@ -264,8 +266,9 @@ pub struct SoundConfig {
 }
 
 impl SoundConfig {
-    pub fn new(s: &Settings, apps: &[AppEntry]) -> Self {
-        Self { microphone: s.microphone().cloned(), system_audio: s.system_audio, sound_from: s.sound_from, volumes: Volumes::new(s, apps) }
+    /// `microphones`: the ones that are connected.
+    pub fn new(s: &Settings, microphones: &[Device], apps: &[AppEntry]) -> Self {
+        Self { microphone: s.microphone_among(microphones).cloned(), system_audio: s.system_audio, sound_from: s.sound_from, volumes: Volumes::new(s, apps) }
     }
 }
 
@@ -391,6 +394,16 @@ impl Format {
         ),
     ];
 
+    pub fn shape(self) -> CanvasShape {
+        match self.size() {
+            None => CanvasShape::Display,
+            Some((w, h)) if w > h => CanvasShape::Landscape,
+            Some((w, h)) if w == h => CanvasShape::Square,
+            Some((w, h)) if w * 5 == h * 4 => CanvasShape::FourFive,
+            Some(_) => CanvasShape::Portrait,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Format::Display => "Same as display",
@@ -442,21 +455,30 @@ pub enum Fit {
 pub struct Webcam {
     pub on: bool,
     pub device: Option<Device>,
-    /// Position within the free space: 0 = left or top, 1 = right or bottom.
+    /// Id of the display it lies on. If that one is not chosen, or for settings from before there were
+    /// several, it is on the first one.
+    pub display: String,
+    /// Position within the free space of that display: 0 = left or top, 1 = right or bottom. If the display
+    /// is alone in its video, the whole video counts instead.
     pub x: f32,
     pub y: f32,
-    /// Width relative to the video.
+    /// Width, relative to the same.
     pub size: f32,
 }
 
 impl Default for Webcam {
     fn default() -> Self {
-        Self { on: false, device: None, x: 0.98, y: 0.96, size: 0.25 }
+        Self { on: false, device: None, display: String::new(), x: 0.98, y: 0.96, size: 0.25 }
     }
 }
 
 impl Webcam {
     pub const MIN: f32 = 0.08;
+
+    /// Which of these displays it lies on.
+    pub fn home<'a>(&self, mut ids: impl Iterator<Item = &'a str>) -> usize {
+        ids.position(|id| id == self.display).unwrap_or(0)
+    }
 
     /// Place in the video as x, y, width, height. Never sticks out.
     pub fn rect(&self, aspect: f32, out: (u32, u32)) -> [u32; 4] {
@@ -501,10 +523,532 @@ impl FrameLayout {
         }
         Self { src, dst }
     }
+}
 
-    /// Does the display fill the whole video?
-    pub fn covers(&self, out: (u32, u32)) -> bool {
-        self.dst == [0, 0, out.0, out.1]
+/// Largest width and height of a video.
+const LIMIT: f64 = 4096.0;
+
+/// Most blocks of 16 × 16 pixels in a picture, by level 5.2 of H.264.
+const LEVEL: u32 = 36_864;
+
+/// Shrinks a video evenly until it is within level 5.2 of H.264. Graphics cards refuse more than that,
+/// and many players cannot play it.
+fn within_level(out: (u32, u32), fps: u32) -> (u32, u32) {
+    let blocks = |(w, h): (u32, u32)| w.div_ceil(16) * h.div_ceil(16);
+    let most = LEVEL.min(2_073_600 / fps.max(1));
+    let (mut size, mut k) = (out, 1.0);
+    while blocks(size) > most {
+        k = (k * 0.998f64).min((most as f64 / blocks(out) as f64).sqrt());
+        size = (even(out.0 as f64 * k, out.0), even(out.1 as f64 * k, out.1));
+    }
+    size
+}
+
+fn even(v: f64, max: u32) -> u32 {
+    (((v / 2.0).round() as u32) * 2).clamp(2, max)
+}
+
+/// The order in which displays are read: rows from top to bottom, each from left to right.
+fn reading_order(displays: &[MonitorInfo]) -> Vec<usize> {
+    let mut list: Vec<usize> = (0..displays.len()).collect();
+    list.sort_by_key(|&i| (displays[i].y, displays[i].x));
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    for i in list {
+        let middle = displays[i].y + displays[i].h / 2;
+        match rows.last_mut() {
+            Some(row) if middle < displays[row[0]].y + displays[row[0]].h => row.push(i),
+            _ => rows.push(vec![i]),
+        }
+    }
+    for row in &mut rows {
+        row.sort_by_key(|&i| displays[i].x);
+    }
+    rows.concat()
+}
+
+/// Shapes of a video. Each one has its own arrangement of the displays.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+pub enum CanvasShape {
+    /// Adapts to the displays.
+    Display,
+    Landscape,
+    Portrait,
+    FourFive,
+    Square,
+}
+
+/// An arrangement as it is saved.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct SavedArrangement {
+    /// Only `CanvasShape::Display` needs it: the size of the video in pixels, before any limits.
+    size: (f64, f64),
+    /// From back to front.
+    places: Vec<SavedPlace>,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+struct SavedPlace {
+    /// `MonitorInfo::id`
+    id: String,
+    /// x, y, width, height relative to the video.
+    rect: [f64; 4],
+}
+
+/// Ready-made arrangements.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Preset {
+    SideBySide,
+    Stacked,
+    Windows,
+    LargeAndSmall,
+}
+
+impl Preset {
+    pub const ALL: [Preset; 4] = [Preset::SideBySide, Preset::Stacked, Preset::Windows, Preset::LargeAndSmall];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Preset::SideBySide => "Side by side",
+            Preset::Stacked => "Stacked",
+            Preset::Windows => "Like in Windows",
+            Preset::LargeAndSmall => "Large and small",
+        }
+    }
+}
+
+/// Lines a display has snapped to: x of a vertical one, y of a horizontal one.
+pub type Guides = [Option<f64>; 2];
+
+/// Smallest display: this share of the width or of the height of the video.
+const MIN_SHARE: f64 = 0.15;
+
+fn overlapping(a: &[f64; 4], b: &[f64; 4]) -> bool {
+    // Neighbours may touch, also after rounding.
+    let e = 1e-6 * (a[2] + b[2]);
+    a[0] + e < b[0] + b[2] && b[0] + e < a[0] + a[2] && a[1] + e < b[1] + b[3] && b[1] + e < a[1] + a[3]
+}
+
+/// Smallest rectangle around all of them: left, top, right, bottom.
+fn bounds(places: &[[f64; 4]]) -> [f64; 4] {
+    places.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| {
+        [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0] + p[2]), b[3].max(p[1] + p[3])]
+    })
+}
+
+/// Several displays in one picture, never distorted. In any unit, only the proportions count.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Arrangement {
+    pub size: (f64, f64),
+    /// x, y, width, height in the order of the displays.
+    pub places: Vec<[f64; 4]>,
+    /// From back to front. Numbers from `places.len()` on stand for `absent`.
+    order: Vec<usize>,
+    /// Displays with a saved place that are not there right now, by id.
+    absent: Vec<(String, [f64; 4])>,
+    /// The video adapts to the displays, otherwise its size is fixed.
+    pub adapts: bool,
+}
+
+impl Arrangement {
+    fn new(size: (f64, f64), places: Vec<[f64; 4]>, adapts: bool) -> Self {
+        Self { size, order: (0..places.len()).collect(), places, absent: Vec::new(), adapts }
+    }
+
+    /// `large`: the display that gets most of the room in `Preset::LargeAndSmall`.
+    pub fn preset(preset: Preset, displays: &[MonitorInfo], canvas: Option<(u32, u32)>, large: usize) -> Self {
+        let shape = |i: usize| displays[i].w as f64 / displays[i].h as f64;
+        let mut order: Vec<usize> = (0..displays.len()).collect();
+        match preset {
+            Preset::SideBySide => {
+                order.sort_by_key(|&i| (displays[i].x, displays[i].y));
+                let row = (order.iter().map(|&i| shape(i)).sum(), order);
+                Self::from_rows(displays, &[row], canvas).0
+            }
+            Preset::Stacked => {
+                order.sort_by_key(|&i| (displays[i].y, displays[i].x));
+                let rows: Vec<_> = order.into_iter().map(|i| (shape(i), vec![i])).collect();
+                Self::from_rows(displays, &rows, canvas).0
+            }
+            Preset::Windows => {
+                Self::fitted(displays.iter().map(|m| [m.x as f64, m.y as f64, m.w as f64, m.h as f64]).collect(), canvas).0
+            }
+            Preset::LargeAndSmall => {
+                let (w, h) = (displays[large].w as f64, displays[large].h as f64);
+                let small: Vec<usize> = reading_order(displays).into_iter().filter(|&i| i != large).collect();
+                // The others in a strip beside or below, at most a third as high or as wide as the large one.
+                let sum = |f: &dyn Fn(usize) -> f64| small.iter().map(|&i| f(i)).sum::<f64>();
+                let (narrowest, widest) = small.iter().fold((f64::MAX, 0.0f64), |(a, b), &i| (a.min(shape(i)), b.max(shape(i))));
+                let column = (h / sum(&|i| 1.0 / shape(i))).min(h / 3.0 * narrowest);
+                let row = (w / sum(&|i| shape(i))).min(w / 3.0 / widest);
+                let mut beside = vec![[0.0, 0.0, w, h]; displays.len()];
+                let mut below = beside.clone();
+                let mut y = (h - sum(&|i| column / shape(i))) / 2.0;
+                let mut x = (w - sum(&|i| row * shape(i))) / 2.0;
+                for &i in &small {
+                    beside[i] = [w, y, column, column / shape(i)];
+                    below[i] = [x, h, row * shape(i), row];
+                    y += column / shape(i);
+                    x += row * shape(i);
+                }
+                let (beside, below) = (Self::fitted(beside, canvas), Self::fitted(below, canvas));
+                if below.1 > beside.1 * 1.001 { below.0 } else { beside.0 }
+            }
+        }
+    }
+
+    /// Puts any rectangles into the middle of the video, or the video around them. Also how much they were scaled,
+    /// including the limits of a video.
+    fn fitted(places: Vec<[f64; 4]>, canvas: Option<(u32, u32)>) -> (Self, f64) {
+        let [left, top, right, bottom] = bounds(&places);
+        let (w, h) = (right - left, bottom - top);
+        let (size, k) = match canvas {
+            Some((cw, ch)) => ((cw as f64, ch as f64), (cw as f64 / w).min(ch as f64 / h)),
+            None => ((w, h), 1.0),
+        };
+        let (dx, dy) = ((size.0 - w * k) / 2.0, (size.1 - h * k) / 2.0);
+        let places = places.into_iter().map(|[x, y, w, h]| [(x - left) * k + dx, (y - top) * k + dy, w * k, h * k]).collect();
+        let scale = if canvas.is_some() { k } else { Self::shrink(size) };
+        (Self::new(size, places, canvas.is_none()), scale)
+    }
+
+    /// What is left of a size once the video is within its limits.
+    fn shrink((w, h): (f64, f64)) -> f64 {
+        (LIMIT / w).min(LIMIT / h).min(f64::sqrt(LEVEL as f64 * 256.0 / w / h)).min(1.0)
+    }
+
+    fn from_rows(displays: &[MonitorInfo], rows: &[(f64, Vec<usize>)], canvas: Option<(u32, u32)>) -> (Self, f64, bool) {
+        match canvas {
+            Some((w, h)) => Self::centered(displays, rows, (w as f64, h as f64)),
+            None => Self::filled(displays, rows),
+        }
+    }
+
+    /// Displays from back to front.
+    pub fn order(&self) -> Vec<usize> {
+        self.order.iter().copied().filter(|&i| i < self.places.len()).collect()
+    }
+
+    pub fn to_front(&mut self, i: usize) {
+        self.order.retain(|&x| x != i);
+        self.order.push(i);
+    }
+
+    pub fn to_back(&mut self, i: usize) {
+        self.order.retain(|&x| x != i);
+        self.order.insert(0, i);
+    }
+
+    /// Moves a display by this much from where it is. `reach`: how far away it snaps, `None` for not at all.
+    /// If the video adapts, the display may leave it until `settle`, but not further than to its edge.
+    pub fn shift(&mut self, i: usize, by: (f64, f64), reach: Option<f64>) -> Guides {
+        let start = self.places[i];
+        let [x, y, w, h] = start;
+        let mut guides = [None, None];
+        let mut to = [x + by.0, y + by.1];
+        for axis in 0..2 {
+            let (length, end) = ([w, h][axis], [self.size.0, self.size.1][axis]);
+            let snapped = reach.and_then(|reach| {
+                let at = to[axis];
+                self.targets(i, axis)
+                    .into_iter()
+                    .flat_map(|(line, middle)| if middle { vec![(line, line - length / 2.0)] } else { vec![(line, line), (line, line - length)] })
+                    .filter(|(_, new)| (new - at).abs() <= reach)
+                    .min_by(|a, b| (a.1 - at).abs().total_cmp(&(b.1 - at).abs()))
+            });
+            if let Some((_, new)) = snapped {
+                to[axis] = new;
+            }
+            let (least, most) = if self.adapts { (-length, end) } else { (0.0, (end - length).max(0.0)) };
+            let free = to[axis];
+            to[axis] = free.clamp(least, most);
+            guides[axis] = snapped.filter(|_| to[axis] == free).map(|s| s.0);
+        }
+        let place = |t: f64| [x + (to[0] - x) * t, y + (to[1] - y) * t, w, h];
+        let t = self.allowed(i, place);
+        self.places[i] = place(t);
+        if t < 1.0 { [None, None] } else { guides }
+    }
+
+    /// Drags a corner (left, top) by this much; the opposite one stays where it is.
+    pub fn resize(&mut self, i: usize, (left, top): (bool, bool), by: (f64, f64), reach: Option<f64>) -> Guides {
+        let [x, y, w, h] = self.places[i];
+        let aspect = w / h;
+        let (dx, dy) = (if left { -by.0 } else { by.0 }, if top { -by.1 } else { by.1 } * aspect);
+        let mut width = w + if dx.abs() > dy.abs() { dx } else { dy };
+        // The corner that stays, and the width at which an edge reaches a line.
+        let fixed = (if left { x + w } else { x }, if top { y + h } else { y });
+        let to_x = |line: f64| if left { fixed.0 - line } else { line - fixed.0 };
+        let to_y = |line: f64| (if top { fixed.1 - line } else { line - fixed.1 }) * aspect;
+        let mut guides = [None, None];
+        if let Some(reach) = reach {
+            // An edge can snap to the middle of the video, but not to the middle of another display.
+            let lines = |axis: usize| {
+                let middle = [self.size.0, self.size.1][axis] / 2.0;
+                self.targets(i, axis).into_iter().filter(move |t| !t.1 || t.0 == middle).map(|t| t.0)
+            };
+            let best = lines(0)
+                .map(|line| (0, line, to_x(line), reach))
+                .chain(lines(1).map(|line| (1, line, to_y(line), reach * aspect)))
+                .filter(|(_, _, new, reach)| (new - width).abs() <= *reach)
+                .min_by(|a, b| (a.2 - width).abs().total_cmp(&(b.2 - width).abs()));
+            if let Some((axis, line, new, _)) = best {
+                width = new;
+                guides[axis] = Some(line);
+            }
+        }
+        // If the video adapts, there is half of it as room on each side.
+        let out = if self.adapts { 0.5 } else { 0.0 };
+        let ends = |size: f64| (-out * size, (1.0 + out) * size);
+        let (across, down) = (ends(self.size.0), ends(self.size.1));
+        let most = to_x(if left { across.0 } else { across.1 }).min(to_y(if top { down.0 } else { down.1 }));
+        let least = self.least_width(i).min(most);
+        let wanted = width.clamp(least, most);
+        let place = |t: f64| {
+            let w = w + (wanted - w) * t;
+            let h = w / aspect;
+            [if left { fixed.0 - w } else { fixed.0 }, if top { fixed.1 - h } else { fixed.1 }, w, h]
+        };
+        let t = self.allowed(i, place);
+        self.places[i] = place(t);
+        if t < 1.0 || wanted != width { [None, None] } else { guides }
+    }
+
+    /// Makes a display larger or smaller around its middle.
+    pub fn scale(&mut self, i: usize, factor: f64) {
+        let [x, y, w, h] = self.places[i];
+        let mut most = w.max(self.size.0.min(self.size.1 * w / h));
+        if self.adapts {
+            most *= 2.0;
+        }
+        let wanted = (w * factor).clamp(self.least_width(i), most);
+        let (size, adapts) = (self.size, self.adapts);
+        let place = |t: f64| {
+            let k = 1.0 + (wanted / w - 1.0) * t;
+            let (nw, nh) = (w * k, h * k);
+            let (nx, ny) = (x + (w - nw) / 2.0, y + (h - nh) / 2.0);
+            match adapts {
+                true => [nx, ny, nw, nh],
+                false => [nx.clamp(0.0, (size.0 - nw).max(0.0)), ny.clamp(0.0, (size.1 - nh).max(0.0)), nw, nh],
+            }
+        };
+        let t = self.allowed(i, place);
+        self.places[i] = place(t);
+    }
+
+    fn least_width(&self, i: usize) -> f64 {
+        let [_, _, w, h] = self.places[i];
+        // One that is smaller already may stay so.
+        (MIN_SHARE * self.size.0).min(MIN_SHARE * self.size.1 * w / h).min(w)
+    }
+
+    /// Lines to snap to, and whether they are for the middle of a display instead of its edges.
+    fn targets(&self, i: usize, axis: usize) -> Vec<(f64, bool)> {
+        let end = [self.size.0, self.size.1][axis];
+        let others = self.places.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, p)| (p[axis], p[axis + 2]));
+        [(0.0, false), (end, false), (end / 2.0, true)]
+            .into_iter()
+            .chain(others.flat_map(|(at, length)| [(at, false), (at + length, false), (at + length / 2.0, true)]))
+            .collect()
+    }
+
+    /// If the video adapts, a large or distant display makes all others smaller. How far on its way (0 to 1) a
+    /// display can go until one of them would fall below the smallest size.
+    fn allowed(&self, i: usize, place: impl Fn(f64) -> [f64; 4]) -> f64 {
+        if !self.adapts {
+            return 1.0;
+        }
+        let share = |p: &[f64; 4], size: (f64, f64)| (p[2] / size.0).max(p[3] / size.1);
+        let fine = |t: f64| {
+            let mut places = self.places.clone();
+            places[i] = place(t);
+            let [left, top, right, bottom] = bounds(&places);
+            places.iter().zip(&self.places).all(|(new, old)| share(new, (right - left, bottom - top)) >= MIN_SHARE.min(share(old, self.size)) - 1e-9)
+        };
+        if fine(1.0) {
+            return 1.0;
+        }
+        let (mut good, mut bad) = (0.0, 1.0);
+        for _ in 0..24 {
+            let t = (good + bad) / 2.0;
+            if fine(t) { good = t } else { bad = t }
+        }
+        good
+    }
+
+    /// After a change: the video adapts to the displays, or every display goes back into the video.
+    pub fn settle(&mut self) {
+        if self.adapts {
+            let [left, top, right, bottom] = bounds(&self.places);
+            for p in self.places.iter_mut().chain(self.absent.iter_mut().map(|a| &mut a.1)) {
+                (p[0], p[1]) = (p[0] - left, p[1] - top);
+            }
+            self.size = (right - left, bottom - top);
+            return;
+        }
+        for [x, y, w, h] in &mut self.places {
+            let k = (self.size.0 / *w).min(self.size.1 / *h).min(1.0);
+            (*w, *h) = (*w * k, *h * k);
+            (*x, *y) = (x.clamp(0.0, (self.size.0 - *w).max(0.0)), y.clamp(0.0, (self.size.1 - *h).max(0.0)));
+        }
+    }
+
+    /// The largest free place for a display of this shape, if it is not much smaller than the others.
+    fn free_place(size: (f64, f64), taken: &[[f64; 4]], aspect: f64) -> Option<[f64; 4]> {
+        let lines = |axis: usize, end: f64| {
+            let mut list: Vec<f64> = taken.iter().flat_map(|p| [p[axis], p[axis] + p[axis + 2]]).chain([0.0, end]).filter(|v| (0.0..=end).contains(v)).collect();
+            list.sort_by(f64::total_cmp);
+            list.dedup();
+            list
+        };
+        let (xs, ys) = (lines(0, size.0), lines(1, size.1));
+        let mut best: Option<[f64; 4]> = None;
+        for (a, &left) in xs.iter().enumerate() {
+            for &right in &xs[a + 1..] {
+                for (b, &top) in ys.iter().enumerate() {
+                    for &bottom in &ys[b + 1..] {
+                        let w = (right - left).min((bottom - top) * aspect);
+                        if best.is_none_or(|p| w > p[2]) && !taken.iter().any(|p| overlapping(p, &[left, top, right - left, bottom - top])) {
+                            let h = w / aspect;
+                            best = Some([(left + right - w) / 2.0, (top + bottom - h) / 2.0, w, h]);
+                        }
+                    }
+                }
+            }
+        }
+        let area = |p: &[f64; 4]| p[2] * p[3];
+        let smallest = taken.iter().map(area).fold(f64::MAX, f64::min);
+        best.filter(|p| area(p) >= smallest / 4.0)
+    }
+
+    /// Rows and columns so that the displays get as large as possible; side by side if that makes no difference.
+    /// `canvas`: the size of the video, `None` if it adapts to the displays. Then one unit is one pixel and no
+    /// display is smaller than in reality.
+    pub fn automatic(displays: &[MonitorInfo], canvas: Option<(u32, u32)>) -> Self {
+        let order = reading_order(displays);
+        let shape = |i: usize| displays[i].w as f64 / displays[i].h as f64;
+        let mut best: Option<(Self, f64, bool)> = None;
+        // Break the row like a text, at every width that makes a difference.
+        let mut widths: Vec<f64> =
+            (0..order.len()).flat_map(|a| (a..order.len()).map(move |b| (a, b))).map(|(a, b)| order[a..=b].iter().map(|&i| shape(i)).sum()).collect();
+        widths.sort_by(|a, b| b.total_cmp(a));
+        for width in widths {
+            let mut rows: Vec<(f64, Vec<usize>)> = Vec::new();
+            for &i in &order {
+                match rows.last_mut() {
+                    Some((sum, row)) if *sum + shape(i) <= width + 1e-9 => {
+                        *sum += shape(i);
+                        row.push(i);
+                    }
+                    _ => rows.push((shape(i), vec![i])),
+                }
+            }
+            let (arrangement, value, blown_up) = Self::from_rows(displays, &rows, canvas);
+            // The first ones have the fewest rows.
+            let better = best.as_ref().is_none_or(|(_, v, b)| value > v * 1.001 || value > v * 0.999 && *b && !blown_up);
+            if better {
+                best = Some((arrangement, value, blown_up));
+            }
+        }
+        best.map_or(Self::new((1.0, 1.0), Vec::new(), canvas.is_none()), |b| b.0)
+    }
+
+    /// Each row as high as possible, all of them in the middle. The more is better: the average height of a
+    /// display. It is the geometric mean, so a large one does not make up for a tiny one.
+    fn centered(displays: &[MonitorInfo], rows: &[(f64, Vec<usize>)], size: (f64, f64)) -> (Self, f64, bool) {
+        // Rows that already have the full width leave their room to the others.
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_by(|&a, &b| rows[b].0.total_cmp(&rows[a].0));
+        let (mut heights, mut left) = (vec![0.0; rows.len()], size.1);
+        for (n, &r) in order.iter().enumerate() {
+            heights[r] = (size.0 / rows[r].0).min(left / (rows.len() - n) as f64);
+            left -= heights[r];
+        }
+        let sum: f64 = rows.iter().zip(&heights).map(|((_, row), h)| row.len() as f64 * h.ln()).sum();
+        let value = (sum / displays.len() as f64).exp();
+        (Self::new(size, Self::rows(displays, rows, &heights, left / 2.0, size), false), value, false)
+    }
+
+    /// All rows have the same width, so nothing stays empty. The more is better: how large the displays still are
+    /// once the video is within its limits. Also whether a display is enlarged a lot.
+    fn filled(displays: &[MonitorInfo], rows: &[(f64, Vec<usize>)]) -> (Self, f64, bool) {
+        let real = |i: usize| displays[i].h as f64;
+        let width = rows.iter().flat_map(|(sum, row)| row.iter().map(move |&i| real(i) * sum)).fold(0.0, f64::max);
+        let heights: Vec<f64> = rows.iter().map(|(sum, _)| width / sum).collect();
+        let size: (f64, f64) = (width, heights.iter().sum());
+        let blown_up = rows.iter().zip(&heights).any(|((_, row), h)| row.iter().any(|&i| h / real(i) > 1.5));
+        (Self::new(size, Self::rows(displays, rows, &heights, 0.0, size), true), Self::shrink(size), blown_up)
+    }
+
+    fn rows(displays: &[MonitorInfo], rows: &[(f64, Vec<usize>)], heights: &[f64], top: f64, size: (f64, f64)) -> Vec<[f64; 4]> {
+        let mut places = vec![[0.0; 4]; displays.len()];
+        let mut y = top;
+        for ((sum, row), &h) in rows.iter().zip(heights) {
+            let mut x = (size.0 - sum * h) / 2.0;
+            for &i in row {
+                let w = h * displays[i].w as f64 / displays[i].h as f64;
+                places[i] = [x, y, w, h];
+                x += w;
+            }
+            y += h;
+        }
+        places
+    }
+
+    /// The same in pixels of the video. Displays next to each other stay without a gap.
+    fn layouts(&self, displays: &[MonitorInfo], out: (u32, u32)) -> Vec<FrameLayout> {
+        let edge = |v: f64, size: f64, out: u32| (((v / size * out as f64 / 2.0).round() as u32) * 2).min(out);
+        let place = |&[x, y, w, h]: &[f64; 4]| {
+            let (left, top) = (edge(x, self.size.0, out.0).min(out.0 - 2), edge(y, self.size.1, out.1).min(out.1 - 2));
+            let (right, bottom) = (edge(x + w, self.size.0, out.0), edge(y + h, self.size.1, out.1));
+            [left, top, right.max(left + 2) - left, bottom.max(top + 2) - top]
+        };
+        displays.iter().zip(&self.places).map(|(m, p)| FrameLayout { src: [0, 0, m.w as u32, m.h as u32], dst: place(p) }).collect()
+    }
+}
+
+/// How the whole video is put together. Preview and recording use the same.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct VideoLayout {
+    pub out: (u32, u32),
+    /// In the order of the displays.
+    pub places: Vec<FrameLayout>,
+    /// The same from back to front.
+    pub order: Vec<usize>,
+}
+
+impl VideoLayout {
+    pub fn single(place: FrameLayout, out: (u32, u32)) -> Self {
+        Self { out, places: vec![place], order: vec![0] }
+    }
+
+    /// Is there no room left for the background?
+    pub fn covers(&self) -> bool {
+        let edges = |axis: usize, end: u32| {
+            let mut list: Vec<u32> = self.places.iter().flat_map(|p| [p.dst[axis], p.dst[axis] + p.dst[axis + 2]]).chain([0, end]).collect();
+            list.sort();
+            list.dedup();
+            list
+        };
+        let (xs, ys) = (edges(0, self.out.0), edges(1, self.out.1));
+        let covered = |x: u32, y: u32| {
+            self.places.iter().any(|p| (p.dst[0]..p.dst[0] + p.dst[2]).contains(&x) && (p.dst[1]..p.dst[1] + p.dst[3]).contains(&y))
+        };
+        xs[..xs.len() - 1].iter().all(|&x| ys[..ys.len() - 1].iter().all(|&y| covered(x, y)))
+    }
+
+    /// The part of the video in which the webcam moves if it is on the display at this place.
+    pub fn webcam_area(&self, at: usize) -> [u32; 4] {
+        match &self.places[..] {
+            [_] => [0, 0, self.out.0, self.out.1],
+            list => list[at].dst,
+        }
+    }
+
+    /// Place of the webcam in the video.
+    pub fn webcam_rect(&self, at: usize, webcam: &Webcam, aspect: f32) -> [u32; 4] {
+        let [x, y, w, h] = self.webcam_area(at);
+        let [wx, wy, ww, wh] = webcam.rect(aspect, (w, h));
+        [x + wx, y + wy, ww, wh]
     }
 }
 
@@ -523,6 +1067,16 @@ impl WebcamPlace {
     pub fn new(m: &MonitorInfo, layout: &FrameLayout, out: (u32, u32)) -> Self {
         let [x, y, w, h] = layout.src.map(|v| v as i32);
         Self { area: [m.x + x, m.y + y, w, h], out }
+    }
+
+    /// The same in the video itself instead of on the screen, for the preview.
+    pub fn in_video(area: [u32; 4]) -> Self {
+        Self { area: area.map(|v| v as i32), out: (area[2], area[3]) }
+    }
+
+    /// Size of a webcam that is this wide here.
+    fn size_of(&self, width: i32) -> f32 {
+        (width as f32 / (self.out.0 as f32 * self.scale())).clamp(Webcam::MIN, 1.0)
     }
 
     /// Pixels on the display per pixel in the video.
@@ -566,10 +1120,57 @@ impl WebcamPlace {
     }
 }
 
+/// A display the webcam can be dragged to.
+#[derive(Clone, PartialEq, Debug)]
+pub struct WebcamSpot {
+    /// Of the display.
+    pub id: String,
+    pub place: WebcamPlace,
+    /// The whole display, in the same coordinates as `place`.
+    pub display: [i32; 4],
+    pub scale: f32,
+    pub connected: bool,
+}
+
+/// The webcam when a drag began.
+#[derive(Clone, PartialEq, Debug)]
+pub struct WebcamGrab {
+    pub webcam: Webcam,
+    pub rect: [i32; 4],
+    /// Left, top; `None` moves the webcam.
+    pub corner: Option<(bool, bool)>,
+}
+
+impl WebcamGrab {
+    /// `over`: the display below the mouse. The webcam belongs to it from now on and stays as large as it was.
+    /// `by`: mouse movement since the drag began.
+    pub fn drag(&self, webcam: &mut Webcam, spots: &[WebcamSpot], over: Option<usize>, aspect: f32, by: (i32, i32)) {
+        let home = self.webcam.home(spots.iter().map(|s| s.id.as_str()));
+        let now = webcam.home(spots.iter().map(|s| s.id.as_str()));
+        // Between two displays it stays where it was last.
+        let to = if self.corner.is_some() { home } else { over.unwrap_or(now) };
+        let Some(spot) = spots.get(to) else { return };
+        webcam.display = spot.id.clone();
+        webcam.size = if to == home { self.webcam.size } else { spot.place.size_of(self.rect[2]) };
+        spot.place.drag(webcam, aspect, self.rect, self.corner, by);
+    }
+}
+
+/// Which connected display is at this point of the screen.
+pub fn spot_at(spots: &[WebcamSpot], (px, py): (i32, i32)) -> Option<usize> {
+    let inside = |[x, y, w, h]: [i32; 4]| (x..x + w).contains(&px) && (y..y + h).contains(&py);
+    spots.iter().position(|s| s.connected && inside(s.display))
+}
+
 /// A named setup: everything except file name and save location.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Template {
+    /// Number of the first display. Only for older versions, which know no `displays`.
+    #[serde(default)]
     pub monitor: usize,
+    /// `MonitorInfo::id` of the chosen displays. Empty in templates from older versions.
+    #[serde(default)]
+    pub displays: BTreeSet<String>,
     pub wallpaper: Wallpaper,
     pub taskbar: bool,
     pub cursor: bool,
@@ -599,6 +1200,14 @@ pub struct Template {
     pub fit: Fit,
     #[serde(default = "middle")]
     pub section: f32,
+    /// How several displays are arranged; shapes without an entry are arranged automatically.
+    #[serde(default)]
+    pub arrangements: BTreeMap<CanvasShape, SavedArrangement>,
+    #[serde(default)]
+    pub files: Files,
+    /// Like `section`, for each display with `Files::PerDisplay`, by id.
+    #[serde(default)]
+    pub sections: BTreeMap<String, f32>,
     pub choices: BTreeMap<String, Choice>,
 }
 
@@ -608,6 +1217,25 @@ fn on() -> bool {
 
 fn middle() -> f32 {
     0.5
+}
+
+/// How several displays are saved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Files {
+    #[default]
+    OneVideo,
+    PerDisplay,
+}
+
+impl Files {
+    pub const ALL: [Files; 2] = [Files::OneVideo, Files::PerDisplay];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Files::OneVideo => "One video",
+            Files::PerDisplay => "One video per display",
+        }
+    }
 }
 
 /// Light or dark user interface.
@@ -624,7 +1252,10 @@ pub enum Look {
 #[serde(default)]
 pub struct Settings {
     pub look: Look,
+    /// As in `Template`.
     pub monitor: usize,
+    /// As in `Template`. Displays that are not connected stay in here until another choice is made.
+    pub displays: BTreeSet<String>,
     pub wallpaper: Wallpaper,
     pub taskbar: bool,
     pub cursor: bool,
@@ -647,6 +1278,15 @@ pub struct Settings {
     pub fit: Fit,
     /// Visible part of the display with `Fit::Fill`.
     pub section: f32,
+    /// As in `Template`.
+    pub arrangements: BTreeMap<CanvasShape, SavedArrangement>,
+    /// Matters only if several displays are chosen.
+    pub files: Files,
+    /// Name of the graphics card that records; `None` leaves the choice to Windows. Belongs to the PC, so it
+    /// is not in templates.
+    pub graphics: Option<String>,
+    /// As in `Template`.
+    pub sections: BTreeMap<String, f32>,
     pub choices: BTreeMap<String, Choice>,
     pub templates: BTreeMap<String, Template>,
     /// Most recently loaded or saved template.
@@ -664,6 +1304,7 @@ impl Default for Settings {
         Self {
             look: Look::System,
             monitor: 0,
+            displays: BTreeSet::new(),
             wallpaper: Wallpaper::BuiltIn(0),
             taskbar: false,
             cursor: true,
@@ -681,6 +1322,10 @@ impl Default for Settings {
             format: Format::Display,
             fit: Fit::Whole,
             section: middle(),
+            arrangements: BTreeMap::new(),
+            files: Files::default(),
+            graphics: None,
+            sections: BTreeMap::new(),
             choices: BTreeMap::new(),
             templates: BTreeMap::new(),
             template: None,
@@ -693,11 +1338,14 @@ impl Default for Settings {
 
 impl Settings {
     pub fn dir() -> PathBuf {
-        dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("Clean Recorder")
+        // The sample data must not get into the real settings.
+        let name = if cfg!(feature = "sample") { "Clean Recorder Sample" } else { "Clean Recorder" };
+        dirs::config_dir().unwrap_or_else(std::env::temp_dir).join(name)
     }
     pub fn to_template(&self) -> Template {
         Template {
             monitor: self.monitor,
+            displays: self.displays.clone(),
             wallpaper: self.wallpaper.clone(),
             taskbar: self.taskbar,
             cursor: self.cursor,
@@ -715,12 +1363,16 @@ impl Settings {
             format: self.format,
             fit: self.fit,
             section: self.section,
+            arrangements: self.arrangements.clone(),
+            files: self.files,
+            sections: self.sections.clone(),
             choices: self.choices.clone(),
         }
     }
 
     pub fn apply_template(&mut self, t: &Template) {
         self.monitor = t.monitor;
+        self.displays = t.displays.clone();
         self.wallpaper = t.wallpaper.clone();
         self.taskbar = t.taskbar;
         self.cursor = t.cursor;
@@ -738,12 +1390,188 @@ impl Settings {
         self.format = t.format;
         self.fit = t.fit;
         self.section = t.section;
+        self.arrangements = t.arrangements.clone();
+        self.files = t.files;
+        self.sections = t.sections.clone();
         self.choices = t.choices.clone();
     }
 
-    /// The microphone to record, if it is switched on.
+    /// Whether a template would change nothing.
+    pub fn matches(&self, t: &Template) -> bool {
+        let mut own = self.to_template();
+        // The same display can have another number by now.
+        if !own.displays.is_empty() {
+            own.monitor = t.monitor;
+        }
+        own == *t
+    }
+
+    /// Turns display numbers from older versions into ids. A display that is not connected keeps its
+    /// number, perhaps it comes back.
+    pub fn adopt_displays(&mut self, all: &[MonitorInfo]) {
+        let own = (self.monitor, &mut self.displays);
+        for (number, ids) in self.templates.values_mut().map(|t| (t.monitor, &mut t.displays)).chain([own]) {
+            if ids.is_empty() {
+                ids.extend(all.get(number).map(|m| m.id.clone()));
+            }
+        }
+    }
+
+    /// The chosen displays as places in `all`, which has the main display first. The main display if none
+    /// of them is connected.
+    pub fn chosen_displays(&self, all: &[MonitorInfo]) -> Vec<usize> {
+        let mut list: Vec<usize> = (0..all.len()).filter(|&i| self.displays.contains(&all[i].id)).collect();
+        if list.is_empty() && !all.is_empty() {
+            list.push(0);
+        }
+        list
+    }
+
+    /// How many of the chosen displays are not connected.
+    pub fn missing_displays(&self, all: &[MonitorInfo]) -> usize {
+        match self.displays.len() {
+            0 => (self.monitor >= all.len()) as usize,
+            _ => self.displays.iter().filter(|id| !all.iter().any(|m| m.id == **id)).count(),
+        }
+    }
+
+    /// Displays that are not connected are no longer part of the choice afterwards.
+    pub fn choose_displays(&mut self, all: &[MonitorInfo], list: &[usize]) {
+        self.displays = list.iter().map(|&i| all[i].id.clone()).collect();
+        self.monitor = list.iter().copied().min().unwrap_or(0);
+    }
+
+    /// Adds a display to the choice or removes it. The last one stays.
+    pub fn toggle_display(&mut self, all: &[MonitorInfo], i: usize) {
+        let mut list = self.chosen_displays(all);
+        match list.iter().position(|x| *x == i) {
+            Some(at) if list.len() > 1 => drop(list.remove(at)),
+            Some(_) => {}
+            None => list.push(i),
+        }
+        self.choose_displays(all, &list);
+    }
+
+    /// The chosen microphone, if it is switched on. Perhaps it is not connected.
     pub fn microphone(&self) -> Option<&Device> {
         self.audio.as_ref().filter(|_| self.mic)
+    }
+
+    /// The microphone that is really recorded. If the chosen one is missing, the first of `connected` takes its
+    /// place, the default one of Windows. The choice stays, so it is back as soon as it is plugged in.
+    pub fn microphone_among<'a>(&self, connected: &'a [Device]) -> Option<&'a Device> {
+        let chosen = self.microphone()?;
+        let same = connected.iter().find(|d| d.id == chosen.id);
+        // At another USB port Windows takes it for a new device.
+        same.or_else(|| connected.iter().find(|d| d.name == chosen.name)).or(connected.first())
+    }
+
+    /// What to tell if the chosen microphone is not the one that is recorded.
+    pub fn microphone_note(&self, connected: &[Device]) -> Option<String> {
+        let chosen = &self.microphone()?.name;
+        match self.microphone_among(connected) {
+            Some(d) if d.name == *chosen || self.audio.as_ref().is_some_and(|a| a.id == d.id) => None,
+            Some(d) => Some(format!("“{chosen}” is not connected. “{}” is used instead.", d.name)),
+            None => Some(format!("“{chosen}” is not connected. No microphone is recorded.")),
+        }
+    }
+
+    /// The files of a recording of these displays, still without background. Preview, estimate and recording
+    /// use the same.
+    pub fn videos(&self, displays: &[MonitorInfo]) -> Vec<Video> {
+        let video = |displays: Vec<usize>, layout: VideoLayout| {
+            let size = layout.out;
+            let spec = VideoSpec { size, fps: self.fps, bitrate: self.quality.bitrate(size.0, size.1, self.fps) };
+            Video { displays, layout, background: None, spec }
+        };
+        if self.files == Files::OneVideo || displays.len() < 2 {
+            return vec![video((0..displays.len()).collect(), self.video_layout(displays))];
+        }
+        let each = displays.iter().enumerate().map(|(i, m)| {
+            let display = (m.w as u32, m.h as u32);
+            let out = within_level(self.output_size(display.0, display.1), self.fps);
+            let section = self.sections.get(&m.id).copied().unwrap_or(self.section);
+            video(vec![i], VideoLayout::single(FrameLayout::new(display, out, self.fit, section), out))
+        });
+        each.collect()
+    }
+
+    /// How these displays get into one video.
+    pub fn video_layout(&self, displays: &[MonitorInfo]) -> VideoLayout {
+        if let [m] = displays {
+            let display = (m.w as u32, m.h as u32);
+            let out = self.output_size(display.0, display.1);
+            return VideoLayout::single(FrameLayout::new(display, out, self.fit, self.section), out);
+        }
+        let arrangement = self.arrangement(displays);
+        let out = self.format.size().unwrap_or_else(|| {
+            let (w, h) = arrangement.size;
+            within_level(self.resolution.output_size(w.round() as u32, h.round() as u32), self.fps)
+        });
+        let places = arrangement.layouts(displays, out);
+        VideoLayout { out, places, order: arrangement.order() }
+    }
+
+    /// How several displays are arranged in the video: as saved for this shape, otherwise automatically.
+    pub fn arrangement(&self, displays: &[MonitorInfo]) -> Arrangement {
+        let canvas = self.format.size();
+        self.saved_arrangement(displays, canvas).unwrap_or_else(|| Arrangement::automatic(displays, canvas))
+    }
+
+    /// `None` if nothing is saved for these displays, or if there is no room for one that was added.
+    fn saved_arrangement(&self, displays: &[MonitorInfo], canvas: Option<(u32, u32)>) -> Option<Arrangement> {
+        let saved = self.arrangements.get(&self.format.shape())?;
+        let size = canvas.map_or(saved.size, |(w, h)| (w as f64, h as f64));
+        let usable = |v: f64| v.is_finite() && v > 0.0;
+        if !usable(size.0) || !usable(size.1) {
+            return None;
+        }
+        let mut known = vec![None; displays.len()];
+        let (mut absent, mut order) = (Vec::new(), Vec::new());
+        for p in &saved.places {
+            let [x, y, w, h] = [p.rect[0] * size.0, p.rect[1] * size.1, p.rect[2] * size.0, p.rect[3] * size.1];
+            if !x.is_finite() || !y.is_finite() || !usable(w) || !usable(h) {
+                continue;
+            }
+            match displays.iter().position(|m| m.id == p.id) {
+                Some(i) if known[i].is_none() => {
+                    // Another resolution or turned by now: as large as possible in the same place.
+                    let aspect = displays[i].w as f64 / displays[i].h as f64;
+                    let (nw, nh) = if (w / h / aspect - 1.0).abs() < 1e-6 { (w, h) } else { (w.min(h * aspect), h.min(w / aspect)) };
+                    known[i] = Some([x + (w - nw) / 2.0, y + (h - nh) / 2.0, nw, nh]);
+                    order.push(i);
+                }
+                Some(_) => {}
+                None => {
+                    order.push(displays.len() + absent.len());
+                    absent.push((p.id.clone(), [x, y, w, h]));
+                }
+            }
+        }
+        if known.iter().all(|p| p.is_none()) {
+            return None;
+        }
+        for (i, m) in displays.iter().enumerate() {
+            if known[i].is_none() {
+                let taken: Vec<[f64; 4]> = known.iter().flatten().copied().collect();
+                known[i] = Some(Arrangement::free_place(size, &taken, m.w as f64 / m.h as f64)?);
+                order.push(i);
+            }
+        }
+        let mut a = Arrangement { size, places: known.into_iter().flatten().collect(), order, absent, adapts: canvas.is_none() };
+        a.settle();
+        Some(a)
+    }
+
+    /// Saves an arrangement for the current shape. Displays that are chosen but not connected keep their place.
+    pub fn arrange(&mut self, displays: &[MonitorInfo], a: &Arrangement) {
+        let relative = |[x, y, w, h]: [f64; 4]| [x / a.size.0, y / a.size.1, w / a.size.0, h / a.size.1];
+        let place = |i: usize| match displays.get(i) {
+            Some(m) => Some((&m.id, a.places[i])),
+            None => a.absent.get(i - displays.len()).filter(|(id, _)| self.displays.contains(id)).map(|(id, p)| (id, *p)),
+        };
+        let places = a.order.iter().filter_map(|&i| place(i)).map(|(id, p)| SavedPlace { id: id.clone(), rect: relative(p) }).collect();
+        self.arrangements.insert(self.format.shape(), SavedArrangement { size: a.size, places });
     }
 
     /// Size of the video for a display of this size.
@@ -751,11 +1579,12 @@ impl Settings {
         self.format.size().unwrap_or_else(|| self.resolution.output_size(w, h))
     }
 
-    /// Estimated megabytes per minute with a lot of motion; still pictures need far less.
-    pub fn megabytes_per_minute(&self, out: (u32, u32)) -> f64 {
+    /// Estimated megabytes per minute with a lot of motion, all files together; still pictures need far less.
+    pub fn megabytes_per_minute(&self, sizes: &[(u32, u32)]) -> f64 {
         // The audio tracks are always there and need the same space even when they are silent.
         let tracks = if self.separate_tracks { AUDIO_TRACKS as u32 } else { 1 };
-        (self.quality.bitrate(out.0, out.1, self.fps) + tracks * AUDIO_BITRATE) as f64 * 60.0 / 8.0 / 1e6
+        let bits = |&(w, h): &(u32, u32)| (self.quality.bitrate(w, h, self.fps) + tracks * AUDIO_BITRATE) as f64;
+        sizes.iter().map(bits).sum::<f64>() * 60.0 / 8.0 / 1e6
     }
 
     pub fn output_dir(&self) -> PathBuf {
@@ -764,8 +1593,9 @@ impl Settings {
         })
     }
 
-    /// Creates the folder and returns a path that does not overwrite an existing file.
-    pub fn next_output(&self) -> Result<PathBuf, String> {
+    /// Creates the folder and returns paths that do not overwrite an existing file. `displays`: names of the
+    /// displays that get a file each; none for a single file.
+    pub fn next_output(&self, displays: &[&str]) -> Result<Vec<PathBuf>, String> {
         let dir = self.output_dir();
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("The save location {} is not available: {e}", dir.display()))?;
@@ -773,13 +1603,22 @@ impl Settings {
         if name.is_empty() {
             name = chrono::Local::now().format("Recording %Y-%m-%d %H-%M-%S").to_string();
         }
-        let mut path = dir.join(format!("{name}.mp4"));
+        let paths = |name: &str| -> Vec<PathBuf> {
+            match displays {
+                [] => vec![dir.join(format!("{name}.mp4"))],
+                // "Display 1" becomes "Name.display-1.mp4".
+                _ => displays.iter().map(|d| dir.join(format!("{name}.{}.mp4", d.to_lowercase().replace(' ', "-")))).collect(),
+            }
+        };
+        let taken = |p: &PathBuf| p.exists() || side_files(p).iter().any(|p| p.exists());
+        let mut list = paths(&name);
         let mut n = 2;
-        while path.exists() || side_files(&path).iter().any(|p| p.exists()) {
-            path = dir.join(format!("{name} ({n}).mp4"));
+        // All files of a recording have the same number.
+        while list.iter().any(taken) {
+            list = paths(&format!("{name} ({n})"));
             n += 1;
         }
-        Ok(path)
+        Ok(list)
     }
 
     pub fn load() -> Self {
@@ -821,13 +1660,56 @@ pub fn clean_file_name(raw: &str) -> String {
     if reserved { format!("_{s}") } else { s }
 }
 
+/// A display that gets the clean desktop.
+#[derive(Clone)]
+pub struct StageDisplay {
+    pub monitor: MonitorInfo,
+    /// Wallpaper at monitor size, RGBA.
+    pub wallpaper: std::sync::Arc<image::RgbaImage>,
+    /// Not connected any more.
+    pub gone: bool,
+}
+
+/// Size and quality of one file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct VideoSpec {
+    pub size: (u32, u32),
+    pub fps: u32,
+    pub bitrate: u32,
+}
+
+/// Whether the graphics card can write several videos at the same time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Trial {
+    Works,
+    TooSlow,
+    TooMany,
+}
+
+/// One file of a recording: which displays are in it and how.
+#[derive(Clone)]
+pub struct Video {
+    /// Places in the list of the chosen displays, in the order of `layout.places`.
+    pub displays: Vec<usize>,
+    pub layout: VideoLayout,
+    /// Visible wherever no display is; `None` if there is no such place.
+    pub background: Option<std::sync::Arc<image::RgbaImage>>,
+    pub spec: VideoSpec,
+}
+
+impl Video {
+    /// Where in `layout.places` a display is.
+    pub fn place_of(&self, display: usize) -> Option<usize> {
+        self.displays.iter().position(|&d| d == display)
+    }
+}
+
 /// Everything a recording or test run needs. Wallpaper, background, apps, taskbar, mouse pointer and
 /// sound can be changed while it is running.
 #[derive(Clone)]
 pub struct SessionConfig {
-    pub monitor: MonitorInfo,
-    /// Wallpaper at monitor size, RGBA.
-    pub wallpaper: std::sync::Arc<image::RgbaImage>,
+    /// Never empty. The icons are on the first one that is connected.
+    pub displays: Vec<StageDisplay>,
     pub label_dark: bool,
     pub label_shadow: bool,
     pub apps: Vec<AppEntry>,
@@ -838,14 +1720,60 @@ pub struct SessionConfig {
     /// Cannot change while recording.
     pub separate_tracks: bool,
     pub webcam: Webcam,
-    pub layout: FrameLayout,
-    /// Visible around the display if it does not fill the video.
-    pub background: Option<std::sync::Arc<image::RgbaImage>>,
-    pub out_size: (u32, u32),
+    /// Never empty. All of them have the same pictures per second, length and sound.
+    pub videos: Vec<Video>,
     pub fps: u32,
-    pub bitrate: u32,
-    /// `None` = test run without recording.
-    pub output: Option<PathBuf>,
+    /// As in `Settings`.
+    pub graphics: Option<String>,
+    /// One file for each video; empty for a test run without recording.
+    pub output: Vec<PathBuf>,
+}
+
+impl SessionConfig {
+    /// Where the webcam can be on the screen: on every display, in the same order.
+    pub fn webcam_spots(&self) -> Vec<WebcamSpot> {
+        let spot = |(i, d): (usize, &StageDisplay)| {
+            let (layout, at) = self.videos.iter().find_map(|v| Some((&v.layout, v.place_of(i)?)))?;
+            let ([_, _, w, h], m) = (layout.webcam_area(at), &d.monitor);
+            Some(WebcamSpot {
+                id: m.id.clone(),
+                place: WebcamPlace::new(m, &layout.places[at], (w, h)),
+                display: [m.x, m.y, m.w, m.h],
+                scale: m.scale,
+                connected: !d.gone,
+            })
+        };
+        self.displays.iter().enumerate().filter_map(spot).collect()
+    }
+
+    /// Where the webcam is on the screen.
+    pub fn webcam_rect(&self, aspect: f32) -> [i32; 4] {
+        let spots = self.webcam_spots();
+        spots[self.webcam.home(spots.iter().map(|s| s.id.as_str()))].place.rect(&self.webcam, aspect)
+    }
+
+    /// The displays that are connected, with their place in the list.
+    pub fn connected(&self) -> impl Iterator<Item = (usize, &StageDisplay)> {
+        self.displays.iter().enumerate().filter(|(_, d)| !d.gone)
+    }
+
+    /// Takes over which displays there are now and where. Windows moves the others when one is unplugged.
+    /// Returns whether anything is different.
+    pub fn follow(&mut self, now: &[MonitorInfo]) -> bool {
+        let mut changed = false;
+        for d in &mut self.displays {
+            let found = now.iter().find(|m| m.id == d.monitor.id);
+            changed |= d.gone != found.is_none();
+            d.gone = found.is_none();
+            let Some(m) = found.filter(|m| **m != d.monitor) else { continue };
+            changed = true;
+            if (m.w, m.h) != (d.monitor.w, d.monitor.h) {
+                d.wallpaper = std::sync::Arc::new(crate::wallpaper::cover(&d.wallpaper, m.w as u32, m.h as u32));
+            }
+            d.monitor = m.clone();
+        }
+        changed
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -853,14 +1781,17 @@ pub enum SessionState {
     Countdown(u32),
     Running { seconds: u64, paused: bool, note: Option<String> },
     Finishing,
-    Done(Result<Option<PathBuf>, String>),
+    /// With the saved files; none after a test run.
+    Done(Result<Vec<PathBuf>, String>),
 }
 
-/// A running window for the preview, coordinates relative to the monitor (0..1).
+/// A running window for the preview, coordinates relative to its display (0..1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveWindow {
     pub hwnd: isize,
     pub app: usize,
+    /// Place in the list of displays. A window on two of them is listed for both.
+    pub display: usize,
     pub rect: [f32; 4],
 }
 
@@ -894,6 +1825,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn another_microphone_is_used_if_the_chosen_one_is_missing() {
+        let mic = |id: &str, name: &str| Device { id: id.into(), name: name.into() };
+        let (usb, laptop) = (mic("usb", "USB Mic"), mic("laptop", "Laptop"));
+        let mut s = Settings { audio: Some(usb.clone()), mic: true, ..Default::default() };
+        let used = |s: &Settings, list: &[Device]| (SoundConfig::new(s, list, &[]).microphone, s.microphone_note(list));
+
+        assert_eq!(used(&s, &[laptop.clone(), usb.clone()]), (Some(usb.clone()), None));
+        let (d, note) = used(&s, std::slice::from_ref(&laptop));
+        assert_eq!((d, note.unwrap()), (Some(laptop.clone()), "“USB Mic” is not connected. “Laptop” is used instead.".into()));
+        assert_eq!(s.audio, Some(usb.clone()), "the choice stays");
+        // Without any microphone the recording works too, but says so.
+        let (d, note) = used(&s, &[]);
+        assert_eq!((d, note.unwrap()), (None, "“USB Mic” is not connected. No microphone is recorded.".into()));
+        // The same one at another port, and one with a new name.
+        let other_port = mic("usb.2", "USB Mic");
+        assert_eq!(used(&s, &[laptop.clone(), other_port.clone()]), (Some(other_port), None));
+        assert_eq!(used(&s, &[laptop.clone(), mic("usb", "Renamed")]), (Some(mic("usb", "Renamed")), None));
+        s.mic = false;
+        assert_eq!(used(&s, &[laptop]), (None, None));
+    }
+
+    #[test]
     fn output_size_keeps_ratio_and_is_even() {
         assert_eq!(Resolution::P1080.output_size(2560, 1440), (1920, 1080));
         assert_eq!(Resolution::Original.output_size(1920, 1200), (1920, 1200));
@@ -922,15 +1875,26 @@ mod tests {
     fn never_overwrites() {
         let dir = std::env::temp_dir().join(format!("sr-test-{}", std::process::id()));
         let s = Settings { folder: Some(dir.clone()), file_name: "Demo".into(), ..Default::default() };
-        let a = s.next_output().unwrap();
+        let next = || s.next_output(&[]).unwrap().remove(0);
+        let a = next();
         std::fs::write(&a, b"x").unwrap();
-        let b = s.next_output().unwrap();
+        let b = next();
         assert_eq!(b.file_name().unwrap(), "Demo (2).mp4");
         // Files with separate tracks count as well, even without their video.
         let side = side_files(&b);
         assert_eq!(side[0].file_name().unwrap(), "Demo (2).microphone.m4a");
         std::fs::write(&side[1], b"x").unwrap();
-        assert_eq!(s.next_output().unwrap().file_name().unwrap(), "Demo (3).mp4");
+        assert_eq!(next().file_name().unwrap(), "Demo (3).mp4");
+        // One file for each display. They get a number together, also if only one of them exists.
+        let each = || -> Vec<String> {
+            let list = s.next_output(&["Display 1", "Display 3"]).unwrap();
+            list.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect()
+        };
+        assert_eq!(each(), ["Demo.display-1.mp4", "Demo.display-3.mp4"]);
+        std::fs::write(dir.join("Demo.display-3.mp4"), b"x").unwrap();
+        assert_eq!(each(), ["Demo (2).display-1.mp4", "Demo (2).display-3.mp4"]);
+        std::fs::write(dir.join("Demo (2).display-1.apps.m4a"), b"x").unwrap();
+        assert_eq!(each(), ["Demo (3).display-1.mp4", "Demo (3).display-3.mp4"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -977,6 +1941,117 @@ mod tests {
         assert_eq!(s.output_size(1920, 1080), (1920, 1080));
     }
 
+    /// The main display and others with these ids.
+    fn displays(ids: &[&str]) -> Vec<MonitorInfo> {
+        ids.iter().map(|id| MonitorInfo { id: id.to_string(), w: 1920, h: 1080, scale: 1.0, ..Default::default() }).collect()
+    }
+
+    #[test]
+    fn display_numbers_from_older_versions_become_ids() {
+        let template = |n: usize| {
+            let old = format!(
+                r#"{{"monitor":{n},"wallpaper":{{"BuiltIn":1}},"taskbar":true,"cursor":true,"resolution":"Original",
+                "fps":60,"quality":"High","choices":{{}}}}"#
+            );
+            serde_json::from_str::<Template>(&old).unwrap()
+        };
+        let mut s: Settings = serde_json::from_str(r#"{"monitor":1}"#).unwrap();
+        s.templates.extend([("first".to_string(), template(0)), ("third".to_string(), template(2))]);
+
+        // The second display is not connected: the main one takes its place, but its number is kept.
+        let one = displays(&["a"]);
+        s.adopt_displays(&one);
+        assert_eq!((s.chosen_displays(&one), s.missing_displays(&one)), (vec![0], 1));
+        assert!(s.displays.is_empty() && s.monitor == 1);
+        assert!(s.templates["first"].displays.iter().eq(["a"]));
+
+        let two = displays(&["a", "b"]);
+        s.adopt_displays(&two);
+        assert_eq!((s.chosen_displays(&two), s.missing_displays(&two)), (vec![1], 0));
+        assert_eq!(s.templates["third"], template(2));
+
+        // Now the display is known, wherever it is in the list.
+        assert_eq!(s.chosen_displays(&displays(&["b", "c", "a"])), [0]);
+        // Older versions still find a number in every template.
+        assert!(serde_json::to_string(&s.templates["first"]).unwrap().contains(r#""monitor":0"#));
+    }
+
+    #[test]
+    fn any_number_of_displays_can_be_chosen() {
+        for count in 1..=6 {
+            let ids: Vec<String> = (0..count).map(|i| format!("d{i}")).collect();
+            let all = displays(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+            let mut s = Settings::default();
+            s.adopt_displays(&all);
+            assert_eq!(s.chosen_displays(&all), [0]);
+            (1..count).for_each(|i| s.toggle_display(&all, i));
+            assert_eq!(s.chosen_displays(&all), (0..count).collect::<Vec<_>>());
+            // One after the other off again, but never the last one.
+            (0..count).for_each(|i| s.toggle_display(&all, i));
+            assert_eq!((s.chosen_displays(&all), s.monitor), (vec![count - 1], count - 1));
+        }
+    }
+
+    #[test]
+    fn missing_displays_come_back() {
+        let (both, one) = (displays(&["a", "b", "c"]), displays(&["a", "c"]));
+        let mut s = Settings::default();
+        s.choose_displays(&both, &[1, 2]);
+        s.templates.insert("t".into(), s.to_template());
+        assert!(s.matches(&s.templates["t"]));
+        assert_eq!((s.chosen_displays(&one), s.missing_displays(&one)), (vec![1], 1));
+        // None is left.
+        assert_eq!((s.chosen_displays(&displays(&["a"])), s.missing_displays(&displays(&["a"]))), (vec![0], 2));
+        assert_eq!((s.chosen_displays(&both), s.chosen_displays(&[])), (vec![1, 2], vec![]));
+
+        // Another choice counts from now on. The template still knows all of its displays.
+        s.toggle_display(&one, 0);
+        assert_eq!((s.chosen_displays(&both), s.missing_displays(&one)), (vec![0, 2], 0));
+        let t = s.templates["t"].clone();
+        assert!(!s.matches(&t) && t.displays.iter().eq(["b", "c"]));
+        s.apply_template(&t);
+        assert!(s.matches(&t));
+        // The same displays in another order.
+        s.monitor = 0;
+        assert!(s.matches(&t));
+    }
+
+    #[test]
+    fn a_session_follows_the_displays() {
+        // Small, so that the pictures are made quickly.
+        let displays = |ids: &[&str]| -> Vec<MonitorInfo> { displays(ids).into_iter().map(|m| MonitorInfo { w: 192, h: 108, ..m }).collect() };
+        let all = displays(&["a", "b", "c"]);
+        let image = std::sync::Arc::new(image::RgbaImage::new(192, 108));
+        let mut cfg = SessionConfig {
+            displays: all.iter().map(|m| StageDisplay { monitor: m.clone(), wallpaper: image.clone(), gone: false }).collect(),
+            label_dark: false,
+            label_shadow: false,
+            apps: Vec::new(),
+            taskbar: false,
+            cursor: false,
+            sound: SoundConfig::new(&Settings::default(), &[], &[]),
+            separate_tracks: false,
+            webcam: Webcam::default(),
+            videos: Settings::default().videos(&all),
+            fps: 60,
+            graphics: None,
+            output: Vec::new(),
+        };
+        // The order and displays that were not chosen do not matter.
+        assert!(!cfg.follow(&displays(&["other", "c", "b", "a"])));
+
+        // "a" is unplugged, "b" moves and "c" is turned upright.
+        let mut now = displays(&["b", "c"]);
+        now[0].x = -192;
+        (now[1].w, now[1].h) = (108, 192);
+        assert!(cfg.follow(&now) && !cfg.follow(&now));
+        assert!(cfg.connected().map(|(i, d)| (i, d.monitor.x, d.wallpaper.dimensions())).eq([(1, -192, (192, 108)), (2, 0, (108, 192))]));
+        assert!(std::sync::Arc::ptr_eq(&cfg.displays[1].wallpaper, &image));
+
+        assert!(cfg.follow(&all));
+        assert_eq!(cfg.connected().count(), 3);
+    }
+
     #[test]
     fn settings_from_older_versions_have_full_volume() {
         let old = r#"{"mic":true,"system_audio":true,"choices":{"x":{"icon":false,"window":"Launchable"}}}"#;
@@ -1006,13 +2081,13 @@ mod tests {
     #[test]
     fn file_size_follows_the_settings() {
         let mut s = Settings { fps: 60, quality: Quality::High, ..Default::default() };
-        let high = s.megabytes_per_minute((1920, 1080));
+        let high = s.megabytes_per_minute(&[(1920, 1080)]);
         assert!((high - 150.7).abs() < 0.1, "{high}");
         s.separate_tracks = true;
-        let more = s.megabytes_per_minute((1920, 1080)) - high;
+        let more = s.megabytes_per_minute(&[(1920, 1080)]) - high;
         assert!((more - 2.88).abs() < 0.01, "{more}");
         (s.fps, s.quality) = (30, Quality::Small);
-        assert!(s.megabytes_per_minute((1920, 1080)) < high / 5.0);
+        assert!(s.megabytes_per_minute(&[(1920, 1080)]) < high / 5.0);
     }
 
     #[test]
@@ -1028,7 +2103,6 @@ mod tests {
         let (display, out) = ((1920, 1080), (1080, 1920));
         let whole = FrameLayout::new(display, out, Fit::Whole, 0.5);
         assert_eq!(whole, FrameLayout { src: [0, 0, 1920, 1080], dst: [0, 656, 1080, 608] });
-        assert!(!whole.covers(out));
         for (section, x) in [(0.0, 0), (0.5, 656), (1.0, 1312)] {
             let fill = FrameLayout::new(display, out, Fit::Fill, section);
             assert_eq!(fill, FrameLayout { src: [x, 0, 608, 1080], dst: [0, 0, 1080, 1920] });
@@ -1036,7 +2110,488 @@ mod tests {
         // Same shape: nothing is cut off and there is no border, even after rounding.
         for out in [(1920, 1080), (1366, 768)] {
             assert_eq!(FrameLayout::new(display, out, Fit::Fill, 0.0).src, [0, 0, 1920, 1080]);
-            assert!(FrameLayout::new(display, out, Fit::Whole, 0.0).covers(out));
+            assert_eq!(FrameLayout::new(display, out, Fit::Whole, 0.0).dst, [0, 0, out.0, out.1]);
+        }
+    }
+
+    /// Displays at these places: x, y, width, height.
+    fn placed(list: &[(i32, i32, i32, i32)]) -> Vec<MonitorInfo> {
+        list.iter().enumerate().map(|(i, &(x, y, w, h))| MonitorInfo { id: format!("d{i}"), x, y, w, h, scale: 1.0, ..Default::default() }).collect()
+    }
+
+    /// From one to six displays: equal ones, mixed sizes, upright ones, left of and above the main display.
+    fn setups() -> Vec<Vec<MonitorInfo>> {
+        let equal = [(0, 0, 1920, 1080), (1920, 0, 1920, 1080), (-1920, 0, 1920, 1080), (0, -1080, 1920, 1080), (1920, -1080, 1920, 1080), (-1920, -1080, 1920, 1080)];
+        let mixed = [(0, 0, 2560, 1440), (-1080, -300, 1080, 1920), (320, -1080, 1920, 1080), (2560, 0, 3840, 2160), (6400, 200, 1200, 1920), (-6200, 0, 5120, 1440)];
+        let large = [(0, 0, 3840, 2160), (3840, 0, 7680, 4320), (-2160, 0, 2160, 3840), (0, 2160, 3840, 2160), (0, -600, 800, 600), (0, -1624, 1280, 1024)];
+        [equal, mixed, large].iter().flat_map(|all| (1..=6).map(|n| placed(&all[..n]))).collect()
+    }
+
+    fn overlap(a: [u32; 4], b: [u32; 4]) -> bool {
+        a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+    }
+
+    #[test]
+    fn displays_are_arranged_without_gaps_and_distortion() {
+        let formats = [Format::Display, Format::TikTok, Format::InstagramFeed, Format::Square, Format::YouTube];
+        for displays in setups() {
+            for format in formats {
+                for (resolution, fps) in Resolution::ALL.into_iter().flat_map(|r| [(r, 30), (r, 60)]) {
+                    let s = Settings { format, resolution, fps, ..Default::default() };
+                    let v = s.video_layout(&displays);
+                    let what = format!("{} displays, {format:?}, {resolution:?}, {fps} fps: {v:?}", displays.len());
+                    assert_eq!(v.places.len(), displays.len());
+                    assert!(v.out.0 <= 4096 && v.out.1 <= 4096 && v.out.0 % 2 == 0 && v.out.1 % 2 == 0, "{what}");
+                    for (i, (p, m)) in v.places.iter().zip(&displays).enumerate() {
+                        let [x, y, w, h] = p.dst;
+                        // A single display is centered to the pixel, as before.
+                        assert!(displays.len() == 1 || p.dst.iter().all(|v| v % 2 == 0), "{what}");
+                        assert!(w > 0 && h > 0 && x + w <= v.out.0 && y + h <= v.out.1, "{what}");
+                        // Edges are rounded to two pixels.
+                        assert!((w as f64 - h as f64 * m.w as f64 / m.h as f64).abs() <= 2.0 + 2.0 * m.w as f64 / m.h as f64, "{i}: {what}");
+                        assert!(v.places[..i].iter().all(|other| !overlap(other.dst, p.dst)), "{i}: {what}");
+                    }
+                    if displays.len() > 1 {
+                        assert_eq!(v.out, format.size().unwrap_or(v.out));
+                        assert!(format != Format::Display || v.covers(), "{what}");
+                        assert!(v.out.0.div_ceil(16) * v.out.1.div_ceil(16) * fps <= 2_073_600 || format != Format::Display, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_display_can_get_a_file_of_its_own() {
+        for displays in setups() {
+            for format in SHAPES {
+                let mut s = Settings { format, files: Files::PerDisplay, fit: Fit::Fill, ..Default::default() };
+                let videos = s.videos(&displays);
+                assert_eq!(videos.len(), displays.len());
+                assert!((0..displays.len()).all(|d| videos.iter().filter(|v| v.place_of(d).is_some()).count() == 1));
+                for (i, (v, m)) in videos.iter().zip(&displays).enumerate() {
+                    assert_eq!((&v.displays[..], v.spec.size, v.layout.places.len()), (&[i][..], v.layout.out, 1));
+                    assert_eq!(v.layout.out, format.size().unwrap_or(v.layout.out));
+                    // As if it was the only one, apart from the limits of a video.
+                    let alone = Settings { files: Files::OneVideo, ..s.clone() }.videos(std::slice::from_ref(m)).remove(0);
+                    assert!(alone.layout.out.0.div_ceil(16) * alone.layout.out.1.div_ceil(16) > 34_560 || alone.layout == v.layout);
+                    assert!(v.layout.covers());
+                }
+                // The estimate is for all files together.
+                let sizes: Vec<_> = videos.iter().map(|v| v.layout.out).collect();
+                let sum: f64 = sizes.iter().map(|size| s.megabytes_per_minute(&[*size])).sum();
+                assert!((s.megabytes_per_minute(&sizes) - sum).abs() < 1e-6);
+                s.files = Files::OneVideo;
+                let one = s.videos(&displays);
+                assert_eq!((one.len(), one[0].displays.len()), (1, displays.len()));
+                assert_eq!(one[0].layout, s.video_layout(&displays));
+            }
+        }
+        // Each one has its own visible part.
+        let displays = &setups()[1];
+        let mut s = Settings { format: Format::TikTok, files: Files::PerDisplay, fit: Fit::Fill, ..Default::default() };
+        s.sections.insert(displays[1].id.clone(), 0.0);
+        let left: Vec<u32> = s.videos(displays).iter().map(|v| v.layout.places[0].src[0]).collect();
+        assert_eq!(left, [656, 0]);
+        assert!(Settings::default().matches(&Settings::default().to_template()) && !Settings::default().matches(&s.to_template()));
+    }
+
+    #[test]
+    fn displays_get_as_large_as_possible() {
+        let two = placed(&[(0, 0, 1920, 1080), (1920, 0, 1920, 1080)]);
+        let dst = |displays: &[MonitorInfo], s: &Settings| {
+            let v = s.video_layout(displays);
+            (v.out, v.places.iter().map(|p| p.dst).collect::<Vec<_>>())
+        };
+        let same = Settings::default();
+        let to = |format| Settings { format, ..Default::default() };
+        // No difference: side by side. In a high video they are larger one below the other.
+        assert_eq!(dst(&two, &same), ((3840, 1080), vec![[0, 0, 1920, 1080], [1920, 0, 1920, 1080]]));
+        assert_eq!(dst(&two, &to(Format::YouTube)).1, [[0, 270, 960, 540], [960, 270, 960, 540]]);
+        assert_eq!(dst(&two, &to(Format::TikTok)).1, [[0, 352, 1080, 608], [0, 960, 1080, 608]]);
+        // Side by side these two would be wider than 4096 pixels. The smaller one is enlarged.
+        let unequal = placed(&[(0, 0, 1920, 1080), (-2560, 0, 2560, 1440)]);
+        assert_eq!(dst(&unequal, &same), ((2560, 2880), vec![[0, 1440, 2560, 1440], [0, 0, 2560, 1440]]));
+        // The resolution is the height of the whole video.
+        assert_eq!(dst(&unequal, &Settings { resolution: Resolution::P1440, ..Default::default() }).0, (1280, 1440));
+        // Four make a square, in the order in which they stand.
+        let four = placed(&[(0, 0, 1920, 1080), (1920, 1080, 1920, 1080), (0, 1080, 1920, 1080), (1920, 0, 1920, 1080)]);
+        assert_eq!(dst(&four, &same), ((3840, 2160), vec![[0, 0, 1920, 1080], [1920, 1080, 1920, 1080], [0, 1080, 1920, 1080], [1920, 0, 1920, 1080]]));
+        // An upright one gets the room that a wide one leaves.
+        let mixed = placed(&[(0, 0, 1920, 1080), (0, 1080, 1080, 1920)]);
+        assert_eq!(dst(&mixed, &to(Format::TikTok)).1, [[0, 0, 1080, 608], [170, 608, 740, 1312]]);
+        // The upright one shares a row, so the two others get the full width.
+        let four = placed(&[(0, 0, 2560, 1440), (-1080, -300, 1080, 1920), (320, -1080, 1920, 1080), (2560, 0, 3840, 2160)]);
+        let (_, list) = dst(&four, &to(Format::TikTok));
+        assert_eq!(list.iter().filter(|p| p[2] == 1080).count(), 2, "{list:?}");
+        assert!(list.iter().all(|p| p[3] >= 460), "{list:?}");
+    }
+
+    #[test]
+    fn original_size_is_not_reduced_within_the_limits() {
+        for displays in setups().into_iter().filter(|d| d.len() > 1) {
+            let v = Settings { fps: 30, ..Default::default() }.video_layout(&displays);
+            let smallest = v.places.iter().zip(&displays).map(|(p, m)| p.dst[2] as f64 / m.w as f64).fold(f64::MAX, f64::min);
+            let full = v.out.0 >= 4094 || v.out.1 >= 4094 || v.out.0.div_ceil(16) * v.out.1.div_ceil(16) > 36_000;
+            assert!(smallest > 0.998 || full, "{smallest}: {v:?}");
+        }
+        assert_eq!(within_level((4096, 2160), 60), (4096, 2160));
+        assert_eq!(within_level((4096, 2304), 30), (4096, 2304));
+        let (w, h) = within_level((4096, 4096), 60);
+        assert!(w == h && (2900..3008).contains(&w), "{w}");
+    }
+
+    /// What must be true for every arrangement.
+    fn check(a: &Arrangement, displays: &[MonitorInfo], what: &str) {
+        assert_eq!(a.places.len(), displays.len(), "{what}");
+        let mut order = a.order();
+        order.sort();
+        assert_eq!(order, (0..displays.len()).collect::<Vec<_>>(), "{what}");
+        let e = 1e-6 * (a.size.0 + a.size.1);
+        for ([x, y, w, h], m) in a.places.iter().zip(displays) {
+            assert!((w / h * m.h as f64 / m.w as f64 - 1.0).abs() < 1e-6, "distorted, {what}: {a:?}");
+            assert!(*x >= -e && *y >= -e && x + w <= a.size.0 + e && y + h <= a.size.1 + e, "outside, {what}: {a:?}");
+        }
+        if a.adapts {
+            let [left, top, right, bottom] = bounds(&a.places);
+            assert!(left.abs() < e && top.abs() < e && (right - a.size.0).abs() < e && (bottom - a.size.1).abs() < e, "empty border, {what}: {a:?}");
+        }
+    }
+
+    const SHAPES: [Format; 5] = [Format::Display, Format::TikTok, Format::InstagramFeed, Format::Square, Format::YouTube];
+
+    #[test]
+    fn presets_never_overlap() {
+        for displays in setups() {
+            for format in SHAPES {
+                for preset in Preset::ALL {
+                    for large in 0..displays.len() {
+                        let a = Arrangement::preset(preset, &displays, format.size(), large);
+                        let what = format!("{} displays, {format:?}, {preset:?}, {large}", displays.len());
+                        check(&a, &displays, &what);
+                        for (i, p) in a.places.iter().enumerate() {
+                            // The displays of the setups with real gaps between them do not overlap in Windows either.
+                            let real = |i: usize| [displays[i].x, displays[i].y, displays[i].w, displays[i].h].map(f64::from);
+                            assert!(a.places[..i].iter().enumerate().all(|(k, o)| !overlapping(o, p) || preset == Preset::Windows && overlapping(&real(k), &real(i))), "{what}: {a:?}");
+                            assert!(preset != Preset::LargeAndSmall || i == large || p[3] * p[2] < a.places[large][2] * a.places[large][3] / 2.0, "{what}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn presets_look_like_their_names() {
+        let two = placed(&[(0, 0, 1920, 1080), (-2560, 0, 2560, 1440)]);
+        let places = |p, canvas, large| Arrangement::preset(p, &two, canvas, large);
+        let a = places(Preset::SideBySide, None, 0);
+        assert_eq!((a.size, a.places), ((5120.0, 1440.0), vec![[2560.0, 0.0, 2560.0, 1440.0], [0.0, 0.0, 2560.0, 1440.0]]));
+        let a = places(Preset::Stacked, None, 0);
+        assert_eq!((a.size, a.places), ((2560.0, 2880.0), vec![[0.0, 1440.0, 2560.0, 1440.0], [0.0, 0.0, 2560.0, 1440.0]]));
+        let a = places(Preset::Windows, None, 0);
+        assert_eq!((a.size, a.places), ((4480.0, 1440.0), vec![[2560.0, 0.0, 1920.0, 1080.0], [0.0, 0.0, 2560.0, 1440.0]]));
+        // In a high video the small one is below, in a wide one beside the large one.
+        let a = places(Preset::LargeAndSmall, Some((1080, 1920)), 1);
+        assert!(a.places[1][2] > 1079.9 && a.places[0][1] >= a.places[1][1] + a.places[1][3] - 0.1, "{a:?}");
+        let a = places(Preset::LargeAndSmall, Some((1920, 1080)), 0);
+        assert!((a.places[0][0], a.places[1][0]) == (0.0, a.places[0][2]) && (a.places[1][3] * 3.0 - a.places[0][3]).abs() < 0.1, "{a:?}");
+    }
+
+    #[test]
+    fn displays_snap_to_edges_middle_and_each_other() {
+        let displays = placed(&[(0, 0, 1600, 900), (1600, 0, 1600, 900)]);
+        let mut start = Arrangement::automatic(&displays, Some((1920, 1080)));
+        start.places = vec![[100.0, 100.0, 800.0, 450.0], [1000.0, 500.0, 640.0, 360.0]];
+        let moved = |x: f64, y: f64, reach: Option<f64>| {
+            let mut a = start.clone();
+            let guides = a.shift(1, (x - 1000.0, y - 500.0), reach);
+            (a.places[1][0], a.places[1][1], guides)
+        };
+        // Edge of the video, right and bottom; its middle; the edge and the middle of the other display.
+        assert_eq!(moved(1275.0, 725.0, Some(10.0)), (1280.0, 720.0, [Some(1920.0), Some(1080.0)]));
+        assert_eq!(moved(645.0, 600.0, Some(10.0)), (640.0, 600.0, [Some(960.0), None]));
+        assert_eq!(moved(907.0, 141.0, Some(10.0)), (900.0, 145.0, [Some(900.0), Some(325.0)]));
+        // Not with the Alt key, and not from further away.
+        assert_eq!(moved(1275.0, 725.0, None), (1275.0, 720.0, [None, None]));
+        assert_eq!(moved(1265.0, 600.0, Some(10.0)), (1265.0, 600.0, [None, None]));
+        // Never outside.
+        assert_eq!(moved(5000.0, -400.0, None), (1280.0, 0.0, [None, None]));
+
+        // The lower right corner snaps to the edge of the video, the upper left one stays.
+        let mut a = start.clone();
+        assert_eq!(a.resize(1, (false, false), (276.0, 0.0), Some(10.0)), [Some(1920.0), None]);
+        assert_eq!(a.places[1], [1000.0, 500.0, 920.0, 517.5]);
+        // The upper left corner; the lower right one stays.
+        let mut a = start.clone();
+        assert_eq!(a.resize(1, (true, true), (-96.0, 0.0), Some(10.0)), [Some(900.0), None]);
+        assert_eq!(a.places[1], [900.0, 443.75, 740.0, 416.25]);
+    }
+
+    #[test]
+    fn displays_keep_a_smallest_size() {
+        let displays = placed(&[(0, 0, 1920, 1080), (1920, 0, 1920, 1080)]);
+        for canvas in [None, Some((1080, 1920)), Some((1920, 1080))] {
+            let mut a = Arrangement::automatic(&displays, canvas);
+            for _ in 0..80 {
+                a.scale(0, 0.9);
+                a.settle();
+            }
+            a.resize(0, (false, false), (-9e9, -9e9), None);
+            a.settle();
+            check(&a, &displays, "smallest");
+            let share = (a.places[0][2] / a.size.0).max(a.places[0][3] / a.size.1);
+            assert!((0.14..0.3).contains(&share), "{share}: {a:?}");
+        }
+        // Growing without end does not make the other one tiny, neither does moving away again and again.
+        let mut a = Arrangement::automatic(&displays, None);
+        for n in 0..60 {
+            a.resize(0, (true, true), (-9e9, -9e9), None);
+            a.settle();
+            a.shift(n % 2, (9e9, 0.0), None);
+            a.settle();
+            a.scale(0, 1.5);
+            a.settle();
+        }
+        check(&a, &displays, "largest");
+        let share = (a.places[1][2] / a.size.0).max(a.places[1][3] / a.size.1);
+        assert!(share >= MIN_SHARE - 1e-6, "{share}: {a:?}");
+    }
+
+    /// Many random steps, always the same ones, with every kind of display.
+    #[test]
+    fn displays_stay_whole_whatever_happens() {
+        let mut seed = 1u64;
+        let mut random = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 40) as f64 / (1u64 << 24) as f64
+        };
+        for displays in setups().into_iter().filter(|d| d.len() > 1) {
+            for format in SHAPES {
+                let mut s = Settings { format, ..Default::default() };
+                for step in 0..60 {
+                    let mut a = s.arrangement(&displays);
+                    let i = (random() * displays.len() as f64) as usize;
+                    let by = ((random() - 0.5) * 2.0 * a.size.0, (random() - 0.5) * 2.0 * a.size.1);
+                    let reach = (random() < 0.5).then_some(a.size.0 / 50.0);
+                    match (random() * 5.0) as u32 {
+                        0 => drop(a.shift(i, by, reach)),
+                        1 => drop(a.resize(i, (random() < 0.5, random() < 0.5), by, reach)),
+                        2 => a.scale(i, 0.5 + random() * 1.5),
+                        3 => a.to_front(i),
+                        _ => a.to_back(i),
+                    }
+                    a.settle();
+                    let what = format!("{} displays, {format:?}, step {step}", displays.len());
+                    check(&a, &displays, &what);
+                    s.arrange(&displays, &a);
+                    let v = s.video_layout(&displays);
+                    assert!(v.out.0 <= 4096 && v.out.1 <= 4096, "{what}");
+                    assert!(v.places.iter().all(|p| p.dst[0] + p.dst[2] <= v.out.0 && p.dst[1] + p.dst[3] <= v.out.1), "{what}");
+                    assert_eq!(v.order, a.order());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn video_adapts_to_the_arrangement() {
+        let displays = placed(&[(0, 0, 1920, 1080), (1920, 0, 1920, 1080)]);
+        let mut s = Settings::default();
+        // One display goes from the right side to below the other one.
+        let mut a = s.arrangement(&displays);
+        a.shift(1, (-1915.0, 1072.0), Some(20.0));
+        assert_eq!(a.places[1], [0.0, 1080.0, 1920.0, 1080.0]);
+        a.settle();
+        s.arrange(&displays, &a);
+        let v = s.video_layout(&displays);
+        assert_eq!((v.out, v.covers()), ((1920, 2160), true));
+        // Smaller only where it was made smaller; the other one keeps every pixel.
+        let mut a = s.arrangement(&displays);
+        a.resize(1, (false, false), (-960.0, 0.0), None);
+        a.settle();
+        s.arrange(&displays, &a);
+        let v = s.video_layout(&displays);
+        assert_eq!((v.out, v.places[0].dst, v.places[1].dst), ((1920, 1620), [0, 0, 1920, 1080], [0, 1080, 960, 540]));
+        // Moved into the other one, the video gets smaller again. The first one can go to the back and to the front.
+        let mut a = s.arrangement(&displays);
+        a.shift(1, (960.0, -540.0), None);
+        a.settle();
+        a.to_front(0);
+        s.arrange(&displays, &a);
+        let v = s.video_layout(&displays);
+        assert_eq!((v.out, v.places[1].dst, v.order.clone(), v.covers()), ((1920, 1080), [960, 540, 960, 540], vec![1, 0], true));
+    }
+
+    #[test]
+    fn every_shape_has_its_own_arrangement() {
+        let displays = placed(&[(0, 0, 1920, 1080), (1920, 0, 1920, 1080)]);
+        let shapes: std::collections::BTreeSet<CanvasShape> = SHAPES.iter().map(|f| f.shape()).collect();
+        assert_eq!(shapes.len(), 5);
+        assert_eq!(Format::InstagramStory.shape(), Format::TikTok.shape());
+        let mut s = Settings { format: Format::TikTok, ..Default::default() };
+        let mut a = s.arrangement(&displays);
+        a.shift(0, (0.0, -9e9), None);
+        a.settle();
+        s.arrange(&displays, &a);
+        assert_eq!(s.arrangement(&displays).places[0][1], 0.0);
+        s.format = Format::Square;
+        assert_eq!(s.arrangement(&displays), Arrangement::automatic(&displays, Some((1080, 1080))));
+        // Saved, loaded and part of a template.
+        let read: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(read.arrangements.len(), 1);
+        let t = s.to_template();
+        let mut other = Settings::default();
+        assert!(!other.matches(&t));
+        other.apply_template(&t);
+        assert!(other.matches(&t));
+        assert_eq!(other.arrangements, s.arrangements);
+    }
+
+    #[test]
+    fn missing_and_new_displays_leave_the_others_in_place() {
+        let all = placed(&[(0, 0, 1920, 1080), (1920, 0, 1920, 1080), (3840, 0, 1080, 1920)]);
+        for format in SHAPES {
+            let mut s = Settings { format, displays: all.iter().map(|m| m.id.clone()).collect(), ..Default::default() };
+            let mut a = Arrangement::preset(Preset::Windows, &all, format.size(), 0);
+            a.scale(0, 0.8);
+            a.settle();
+            s.arrange(&all, &a);
+            let before = s.arrangement(&all);
+            // The first one is unplugged: the others stay as they are to each other.
+            let left = s.arrangement(&all[1..]);
+            check(&left, &all[1..], "one is missing");
+            let between = |a: &[f64; 4], b: &[f64; 4]| [b[0] - a[0], b[1] - a[1], a[2], b[2]];
+            let same = |a: [f64; 4], b: [f64; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6 * before.size.0);
+            assert!(same(between(&left.places[0], &left.places[1]), between(&before.places[1], &before.places[2])), "{format:?}");
+            // A change in the meantime does not take its place away.
+            let mut changed = left.clone();
+            changed.to_front(0);
+            s.arrange(&all[1..], &changed);
+            let back = s.arrangement(&all);
+            assert!(same(between(&back.places[0], &back.places[1]), between(&before.places[0], &before.places[1])), "{format:?}");
+            // No longer chosen and something changed: its place is forgotten.
+            s.displays.remove(&all[0].id);
+            let left = s.arrangement(&all[1..]);
+            s.arrange(&all[1..], &left);
+            assert_eq!(s.arrangements[&format.shape()].places.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_new_display_gets_a_free_place() {
+        let all = placed(&[(0, 0, 1920, 1080), (1920, 0, 1920, 1080), (3840, 0, 1920, 1080)]);
+        // Two in the corners of a square leave room at the right and below.
+        let mut s = Settings { format: Format::Square, ..Default::default() };
+        let mut a = Arrangement::preset(Preset::Stacked, &all[..2], Format::Square.size(), 0);
+        a.shift(0, (0.0, -9e9), None);
+        a.scale(1, 0.5);
+        a.shift(1, (-9e9, 9e9), None);
+        a.settle();
+        s.arrange(&all[..2], &a);
+        let two = s.arrangement(&all[..2]);
+        let three = s.arrangement(&all);
+        check(&three, &all, "a new one");
+        assert_eq!(three.places[..2], two.places[..]);
+        assert!(!three.places[..2].iter().any(|p| overlapping(p, &three.places[2])), "{three:?}");
+        assert_eq!(three.order(), [0, 1, 2]);
+        // Side by side nothing is free, so all of them are arranged again. The saved one stays.
+        let mut s = Settings::default();
+        s.arrange(&all[..2], &Arrangement::preset(Preset::SideBySide, &all[..2], None, 0));
+        assert_eq!(s.arrangement(&all), Arrangement::automatic(&all, None));
+        assert_eq!(s.arrangement(&all[..2]).size, (3840.0, 1080.0));
+        // Turned by now: not distorted and still in the same place.
+        let turned = placed(&[(0, 0, 1080, 1920), (1920, 0, 1920, 1080)]);
+        check(&s.arrangement(&turned), &turned, "turned");
+        // Damaged values are ignored.
+        let broken = SavedArrangement { size: (0.0, 1.0), places: Vec::new() };
+        s.arrangements.insert(CanvasShape::Display, broken);
+        assert_eq!(s.arrangement(&all), Arrangement::automatic(&all, None));
+    }
+
+    #[test]
+    fn displays_are_read_like_a_text() {
+        let order = |list: &[(i32, i32, i32, i32)]| reading_order(&placed(list));
+        assert_eq!(order(&[(0, 0, 1920, 1080), (-2560, 0, 2560, 1440)]), [1, 0]);
+        // Not exactly at the same height, and one above the others.
+        assert_eq!(order(&[(0, 0, 2560, 1440), (-1080, -300, 1080, 1920), (320, -1080, 1920, 1080), (2560, 0, 3840, 2160)]), [2, 1, 0, 3]);
+        assert!(order(&[]).is_empty());
+    }
+
+    #[test]
+    fn webcam_belongs_to_its_display() {
+        let displays = placed(&[(0, 0, 1920, 1080), (-2560, 0, 2560, 1440)]);
+        let v = Settings::default().video_layout(&displays);
+        let webcam = Webcam { x: 1.0, y: 1.0, size: 0.25, ..Default::default() };
+        assert_eq!(v.webcam_rect(0, &webcam, 16.0 / 9.0), [1920, 2520, 640, 360]);
+        assert_eq!(v.webcam_rect(1, &webcam, 16.0 / 9.0), [1920, 1080, 640, 360]);
+        let ids = || displays.iter().map(|m| m.id.as_str());
+        let on = |id: &str| Webcam { display: id.into(), ..webcam.clone() };
+        assert_eq!([on(""), on(&displays[1].id), on("not chosen")].map(|w| w.home(ids())), [0, 1, 0]);
+        for files in Files::ALL {
+            let mut cfg = config_of(&displays, files);
+            cfg.webcam = on(&displays[0].id);
+            assert_eq!(cfg.webcam_rect(16.0 / 9.0), [1440, 810, 480, 270]);
+            cfg.webcam = on(&displays[1].id);
+            assert_eq!(cfg.webcam_rect(16.0 / 9.0), [-640, 1080, 640, 360]);
+        }
+        // With one display it moves in the whole video, as before.
+        let one = Settings { format: Format::TikTok, ..Default::default() }.video_layout(&displays[..1]);
+        assert_eq!((one.webcam_area(0), one.covers()), ([0, 0, 1080, 1920], false));
+    }
+
+    #[test]
+    fn webcam_can_be_dragged_to_another_display() {
+        let aspect = 16.0 / 9.0;
+        let displays = placed(&[(0, 0, 1920, 1080), (-2560, 0, 2560, 1440), (1920, 0, 1080, 1920)]);
+        for files in Files::ALL {
+            let mut cfg = config_of(&displays, files);
+            cfg.webcam = Webcam { x: 0.0, y: 0.5, size: 0.25, ..Default::default() };
+            let spots = cfg.webcam_spots();
+            let grab = WebcamGrab { webcam: cfg.webcam.clone(), rect: cfg.webcam_rect(aspect), corner: None };
+            // Both sizes are even in the video, so the screen may differ by a pixel or two.
+            let near = |a: [i32; 4], b: [i32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 3);
+            assert!(near(grab.rect, [0, 405, 480, 270]), "{:?}", grab.rect);
+            let mut drag = |x: i32, y: i32| {
+                // Held in the middle.
+                let over = spot_at(&spots, (240 + x, 540 + y));
+                grab.drag(&mut cfg.webcam, &spots, over, aspect, (x, y));
+                (cfg.webcam.display.clone(), cfg.webcam_rect(aspect))
+            };
+            // Not over the other display yet: stops at the edge.
+            assert_eq!(drag(-200, 0), (displays[0].id.clone(), grab.rect));
+            // Same size on every display, and exactly below the mouse.
+            for (x, y, to) in [(-900, 100, 1), (2100, 600, 2), (700, -50, 0)] {
+                let (id, rect) = drag(x, y);
+                assert!(id == displays[to].id && near(rect, [x, 405 + y, 480, 270]), "{files:?} {id} {rect:?}");
+            }
+            assert_eq!(drag(0, 0).1, grab.rect);
+            // Outside of all displays it stays on the last one.
+            drag(-900, 0);
+            assert_eq!(drag(-900, 5000).0, displays[1].id);
+            // An unplugged one is no target.
+            let mut gone = spots.clone();
+            gone[1].connected = false;
+            assert_eq!(spot_at(&gone, (-100, 100)), None);
+        }
+    }
+
+    fn config_of(displays: &[MonitorInfo], files: Files) -> SessionConfig {
+        let s = Settings { files, ..Default::default() };
+        SessionConfig {
+            displays: displays.iter().map(|m| StageDisplay { monitor: m.clone(), wallpaper: Default::default(), gone: false }).collect(),
+            label_dark: false,
+            label_shadow: false,
+            apps: Vec::new(),
+            taskbar: false,
+            cursor: false,
+            sound: SoundConfig::new(&s, &[], &[]),
+            separate_tracks: false,
+            webcam: Webcam::default(),
+            videos: s.videos(displays),
+            fps: 60,
+            graphics: None,
+            output: Vec::new(),
         }
     }
 
@@ -1056,7 +2611,7 @@ mod tests {
     }
 
     fn second_display() -> MonitorInfo {
-        MonitorInfo { handle: 0, name: String::new(), x: -2560, y: 100, w: 2560, h: 1440, scale: 1.0 }
+        MonitorInfo { x: -2560, y: 100, w: 2560, h: 1440, scale: 1.0, ..Default::default() }
     }
 
     #[test]

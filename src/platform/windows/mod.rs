@@ -4,6 +4,7 @@ mod apps;
 mod audio;
 mod capture;
 mod clock;
+mod display;
 mod filter;
 mod opened;
 mod overlay;
@@ -15,6 +16,8 @@ mod webcam;
 
 pub use apps::{AppEvent, load_apps};
 pub use audio::audio_devices;
+pub use capture::{graphics_cards, try_writing};
+pub use display::monitors;
 pub use session::Session;
 pub use soundcheck::SoundCheck;
 pub use thumbs::Thumbnails;
@@ -25,8 +28,6 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
-use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
@@ -85,70 +86,35 @@ pub fn show_file(path: &std::path::Path) {
     }
 }
 
-unsafe extern "system" fn on_monitor(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
-    let list = unsafe { &mut *(out.0 as *mut Vec<(bool, MonitorInfo)>) };
-    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    if unsafe { GetMonitorInfoW(m, &mut mi) }.as_bool() {
-        let (mut dx, mut dy) = (96u32, 96u32);
-        let _ = unsafe { GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
-        let r = mi.rcMonitor;
-        list.push((
-            mi.dwFlags & MONITORINFOF_PRIMARY != 0,
-            MonitorInfo {
-                handle: m.0 as isize,
-                name: String::new(),
-                x: r.left,
-                y: r.top,
-                w: r.right - r.left,
-                h: r.bottom - r.top,
-                scale: dx as f32 / 96.0,
-            },
-        ));
-    }
-    BOOL(1)
-}
-
-pub fn monitors() -> Vec<MonitorInfo> {
-    let mut list: Vec<(bool, MonitorInfo)> = Vec::new();
-    unsafe {
-        let _ = EnumDisplayMonitors(None, None, Some(on_monitor), LPARAM(&mut list as *mut _ as isize));
-    }
-    // Primary display first, then left to right.
-    list.sort_by_key(|(primary, m)| (!*primary, m.x, m.y));
-    list.into_iter()
-        .enumerate()
-        .map(|(i, (_, mut m))| {
-            m.name = format!("Display {}", i + 1);
-            m
-        })
-        .collect()
-}
-
 /// Windows that are already open for apps set to `WindowMode::Open`. Order: back to front.
-pub fn live_windows(apps: &[AppEntry], m: &MonitorInfo) -> Vec<LiveWindow> {
-    if !apps.iter().any(|a| a.choice.window == WindowMode::Open) {
+pub fn live_windows(apps: &[AppEntry], displays: &[MonitorInfo]) -> Vec<LiveWindow> {
+    if displays.is_empty() || !apps.iter().any(|a| a.choice.window == WindowMode::Open) {
         return Vec::new();
     }
     let f = filter::Filter::new(apps);
-    let mut out: Vec<LiveWindow> = filter::app_windows()
-        .into_iter()
-        .filter_map(|w| {
-            let app = f.app_of(w)?;
-            if apps[app].choice.window != WindowMode::Open || unsafe { IsIconic(w) }.as_bool() {
-                return None;
-            }
-            let r = filter::frame_rect(w)?;
+    let mut out = Vec::new();
+    for w in filter::app_windows().into_iter().rev() {
+        let Some(app) = f.app_of(w) else { continue };
+        if apps[app].choice.window != WindowMode::Open || unsafe { IsIconic(w) }.as_bool() {
+            continue;
+        }
+        let Some(r) = filter::frame_rect(w) else { continue };
+        let relative = |m: &MonitorInfo| {
             let (mw, mh) = (m.w as f32, m.h as f32);
-            let (fw, fh) = ((r.right - r.left) as f32 / mw, (r.bottom - r.top) as f32 / mh);
-            let (mut x, mut y) = ((r.left - m.x) as f32 / mw, (r.top - m.y) as f32 / mh);
-            let on_monitor = x < 1.0 && y < 1.0 && x + fw > 0.0 && y + fh > 0.0;
-            if !on_monitor {
-                // On another display; it is moved over when the recording starts.
-                (x, y) = ((1.0 - fw) / 2.0, (1.0 - fh) / 2.0);
+            [(r.left - m.x) as f32 / mw, (r.top - m.y) as f32 / mh, (r.right - r.left) as f32 / mw, (r.bottom - r.top) as f32 / mh]
+        };
+        let before = out.len();
+        for (display, m) in displays.iter().enumerate() {
+            let rect @ [x, y, fw, fh] = relative(m);
+            if x < 1.0 && y < 1.0 && x + fw > 0.0 && y + fh > 0.0 {
+                out.push(LiveWindow { hwnd: w.0 as isize, app, display, rect });
             }
-            Some(LiveWindow { hwnd: w.0 as isize, app, rect: [x, y, fw, fh] })
-        })
-        .collect();
-    out.reverse();
+        }
+        if out.len() == before {
+            // On another display; it is moved over when the recording starts.
+            let [_, _, fw, fh] = relative(&displays[0]);
+            out.push(LiveWindow { hwnd: w.0 as isize, app, display: 0, rect: [(1.0 - fw) / 2.0, (1.0 - fh) / 2.0, fw, fh] });
+        }
+    }
     out
 }
