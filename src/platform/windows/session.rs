@@ -5,7 +5,7 @@ use super::opened::Opened;
 use super::overlay::Overlay;
 use super::stage::{self, Action, Stage};
 use super::webcam::LiveWebcam;
-use super::{apps, capture, main_window};
+use super::{apps, capture, display, main_window};
 use crate::model::*;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -169,25 +169,83 @@ fn appbar_state(set: Option<u32>) -> u32 {
     }
 }
 
+/// The part of a display that maximized windows fill.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct WorkArea {
+    display: RECT,
+    work: RECT,
+}
+
+impl WorkArea {
+    fn of(monitor: HMONITOR) -> Option<Self> {
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        unsafe { GetMonitorInfoW(monitor, &mut mi) }.as_bool().then_some(Self { display: mi.rcMonitor, work: mi.rcWork })
+    }
+
+    /// Height of the Windows taskbar, if it takes up room.
+    fn bar(&self) -> Option<i32> {
+        Some(self.display.bottom - self.work.bottom).filter(|h| *h > 20)
+    }
+
+    /// Without the Windows taskbar, but with room for our own one. Other bars at the edges keep theirs.
+    fn clean(&self, own_bar: i32) -> Self {
+        let free = if self.bar().is_some() { self.display.bottom } else { self.work.bottom };
+        Self { work: RECT { bottom: free.min(self.display.bottom - own_bar), ..self.work }, ..*self }
+    }
+
+    /// Only for this display, unlike "Automatically hide the taskbar", and only until the next restart.
+    /// Does nothing if there is no such display any more.
+    fn apply(&self) {
+        let now = Self::of(unsafe { MonitorFromRect(&self.display, MONITOR_DEFAULTTONEAREST) });
+        if now.is_some_and(|n| n.display == self.display && n.work != self.work) {
+            let mut r = self.work;
+            unsafe {
+                let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut r as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+            }
+        }
+    }
+
+    fn to_text(self) -> String {
+        [self.display, self.work].iter().flat_map(|r| [r.left, r.top, r.right, r.bottom]).map(|v| v.to_string()).collect::<Vec<_>>().join(" ")
+    }
+
+    fn from_text(line: &str) -> Option<Self> {
+        let v: Vec<i32> = line.split(' ').map(|v| v.parse().ok()).collect::<Option<_>>()?;
+        let rect = |v: &[i32]| RECT { left: v[0], top: v[1], right: v[2], bottom: v[3] };
+        (v.len() == 8).then(|| Self { display: rect(&v[..4]), work: rect(&v[4..]) })
+    }
+}
+
 /// After a crash: show the taskbar again.
 pub fn recover() {
     if let Ok(text) = std::fs::read_to_string(marker()) {
+        // Runs before the user interface has set this.
+        display::use_real_pixels();
         for h in taskbars() {
             unsafe {
                 let _ = ShowWindow(h, SW_SHOWNA);
             }
         }
-        if let Ok(state) = text.trim().parse() {
+        // Up to version 1.4.0 the taskbar was set to hide automatically.
+        let mut lines = text.lines();
+        if let Some(state) = lines.next().and_then(|l| l.trim().parse().ok()) {
             appbar_state(Some(state));
         }
+        lines.filter_map(WorkArea::from_text).for_each(|w| w.apply());
         let _ = std::fs::remove_file(marker());
     }
 }
 
+fn handle(m: &MonitorInfo) -> HMONITOR {
+    HMONITOR(m.handle as *mut _)
+}
+
 /// Restores everything on exit, even after errors.
 struct Desktop {
+    /// Hidden taskbars of Windows, only on the chosen displays.
     bars: Vec<HWND>,
-    state: u32,
+    /// Work areas from before, and as they should be now.
+    areas: Vec<(WorkArea, WorkArea)>,
     /// Window and whether it was maximized.
     minimized: Vec<(HWND, bool)>,
     hidden: Vec<HWND>,
@@ -196,31 +254,57 @@ struct Desktop {
     order: Vec<HWND>,
 }
 
+fn show_bar(h: HWND) {
+    unsafe {
+        let _ = ShowWindowAsync(h, SW_SHOWNA);
+    }
+}
+
 impl Desktop {
-    fn new(m: &MonitorInfo, own_bar: bool) -> Self {
-        let monitor = HMONITOR(m.handle as *mut _);
-        let bars: Vec<HWND> =
-            taskbars()
-                .into_iter()
-                .filter(|h| unsafe { IsWindowVisible(*h).as_bool() && MonitorFromWindow(*h, MONITOR_DEFAULTTONEAREST) == monitor })
-                .collect();
-        let state = appbar_state(None);
-        let _ = std::fs::create_dir_all(Settings::dir());
-        let _ = std::fs::write(marker(), state.to_string());
+    fn new(cfg: &SessionConfig, bar_heights: &[i32]) -> Self {
         let order = filter::app_windows();
-        let s = Self { bars, state, minimized: Vec::new(), hidden: Vec::new(), touched: HashSet::new(), order };
-        if !own_bar {
-            s.reserve_bar(false);
-        }
-        s.hide_bars();
+        let mut s = Self { bars: Vec::new(), areas: Vec::new(), minimized: Vec::new(), hidden: Vec::new(), touched: HashSet::new(), order };
+        s.follow(cfg, bar_heights);
         s
     }
 
-    /// Without our own taskbar, a strip would stay empty below maximized windows.
-    fn reserve_bar(&self, on: bool) {
-        if !self.bars.is_empty() {
-            appbar_state(Some(if on { self.state } else { self.state | ABS_AUTOHIDE }));
+    /// Hides the taskbars on the chosen displays and gives maximized windows their room. Also after a
+    /// display was plugged in or unplugged: then Windows moves the taskbars, and those that are not on a
+    /// chosen display any more come back.
+    fn follow(&mut self, cfg: &SessionConfig, bar_heights: &[i32]) {
+        let monitors: Vec<(HMONITOR, i32)> =
+            cfg.connected().map(|(i, d)| (handle(&d.monitor), if cfg.taskbar { bar_heights[i] } else { 0 })).collect();
+        let before = std::mem::take(&mut self.areas);
+        for (monitor, own_bar) in &monitors {
+            let Some(now) = WorkArea::of(*monitor) else { continue };
+            // Anything else than before and than we have set comes from Windows, for example because the
+            // taskbar is on this display now.
+            let known = before.iter().find(|(old, new)| now == *old || now == *new).map(|(old, _)| *old);
+            let old = known.unwrap_or(now);
+            self.areas.push((old, old.clean(*own_bar)));
         }
+        // Before anything changes, so that it can be repaired after a crash.
+        let text: Vec<String> = [appbar_state(None).to_string()].into_iter().chain(self.areas.iter().map(|(old, _)| old.to_text())).collect();
+        let _ = std::fs::create_dir_all(Settings::dir());
+        let _ = std::fs::write(marker(), text.join("\n"));
+
+        let chosen = |h: HWND| monitors.iter().any(|m| m.0 == unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) });
+        let (stay, back): (Vec<HWND>, Vec<HWND>) = self.bars.iter().partition(|h| chosen(**h));
+        back.into_iter().for_each(show_bar);
+        self.bars = stay;
+        for h in taskbars() {
+            if chosen(h) && unsafe { IsWindowVisible(h) }.as_bool() && !self.bars.contains(&h) {
+                self.bars.push(h);
+            }
+        }
+        self.keep();
+    }
+
+    /// Windows shows its taskbar again now and then, and takes the room for it when other windows are opened
+    /// or closed.
+    fn keep(&self) {
+        self.hide_bars();
+        self.areas.iter().for_each(|(_, new)| new.apply());
     }
 
     fn hide_bars(&self) {
@@ -290,12 +374,8 @@ impl Desktop {
 impl Drop for Desktop {
     fn drop(&mut self) {
         unsafe {
-            for h in &self.bars {
-                let _ = ShowWindowAsync(*h, SW_SHOWNA);
-            }
-            if appbar_state(None) != self.state {
-                appbar_state(Some(self.state));
-            }
+            self.bars.iter().copied().for_each(show_bar);
+            self.areas.iter().for_each(|(old, _)| old.apply());
             for h in &self.hidden {
                 if IsWindow(Some(*h)).as_bool() {
                     let _ = ShowWindowAsync(*h, SW_SHOWNA);
@@ -358,14 +438,26 @@ fn overlaps(r: &RECT, a: &RECT) -> bool {
     r.left < a.right && r.right > a.left && r.top < a.bottom && r.bottom > a.top
 }
 
-fn bring_to(w: HWND, area: &RECT) {
+/// The chosen displays that are connected, the one with the icons first.
+fn areas(cfg: &SessionConfig) -> Vec<RECT> {
+    cfg.connected().map(|(_, d)| &d.monitor).map(|m| RECT { left: m.x, top: m.y, right: m.x + m.w, bottom: m.y + m.h }).collect()
+}
+
+/// Whether a window is visible on one of the chosen displays, at least in part.
+fn on_stage(w: HWND, areas: &[RECT]) -> bool {
+    filter::frame_rect(w).is_some_and(|r| areas.iter().any(|a| overlaps(&r, a)))
+}
+
+/// Shows a window on the chosen displays. It stays where it is if that is one of them.
+fn bring_to(w: HWND, areas: &[RECT]) {
+    let Some(area) = areas.first() else { return };
     unsafe {
         let maximized = IsZoomed(w).as_bool();
         if maximized || IsIconic(w).as_bool() {
             let _ = ShowWindow(w, SW_RESTORE);
         }
         let Some(r) = filter::frame_rect(w) else { return };
-        if !overlaps(&r, area) {
+        if !on_stage(w, areas) {
             let (aw, ah) = (area.right - area.left, area.bottom - area.top);
             let (ww, wh) = ((r.right - r.left).min(aw * 9 / 10), (r.bottom - r.top).min(ah * 9 / 10));
             let _ = SetWindowPos(
@@ -428,24 +520,25 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
     }
     let _com = Com;
     let mut cfg = cfg.clone();
-    let m = &cfg.monitor.clone();
-    let area = RECT { left: m.x, top: m.y, right: m.x + m.w, bottom: m.y + m.h };
+    let mut screens = areas(&cfg);
     let filter = Arc::new(Filter::new(&cfg.apps));
-
-    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    let _ = unsafe { GetMonitorInfoW(HMONITOR(m.handle as *mut _), &mut mi) };
-    let gap = mi.rcMonitor.bottom - mi.rcWork.bottom;
-    let bar_height = if gap > 20 { gap } else { (48.0 * m.scale) as i32 };
+    // As high as the taskbar of Windows on the same display.
+    let bar_height = |d: &StageDisplay| WorkArea::of(handle(&d.monitor)).and_then(|w| w.bar()).unwrap_or((48.0 * d.monitor.scale) as i32);
+    let bar_heights: Vec<i32> = cfg.displays.iter().map(bar_height).collect();
 
     let mut opened = Opened::new();
-    let mut desk = Desktop::new(m, cfg.taskbar);
-    let mut stage = Stage::create(&cfg, bar_height)?;
+    let mut desk = Desktop::new(&cfg, &bar_heights);
+    let mut stage = Stage::create(&cfg, &bar_heights)?;
     let hotkeys = HotKeys::new();
     // Starting a webcam takes a moment, so use the countdown for it.
     shared.webcam.sync();
-    let mut overlay = Overlay::open(WebcamPlace::new(m, &cfg.layout, cfg.out_size), shared.webcam.clone(), m.scale);
+    let open_overlay = |cfg: &SessionConfig| {
+        let m = &cfg.displays[0].monitor;
+        Overlay::open(WebcamPlace::new(m, &cfg.layout, cfg.out_size), shared.webcam.clone(), m.scale)
+    };
+    let mut overlay = open_overlay(&cfg);
 
-    // Initial state: only `WindowMode::Open` stays, everything else on this display disappears.
+    // Initial state: only `WindowMode::Open` stays, everything else on these displays disappears.
     let mut present = HashSet::new();
     let mut strays = Vec::new();
     for w in filter::app_windows() {
@@ -455,12 +548,12 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
         {
             present.insert(i);
             strays.push(w);
-        } else if filter::frame_rect(w).is_some_and(|r| overlaps(&r, &area)) && !unsafe { IsIconic(w) }.as_bool() {
+        } else if on_stage(w, &screens) && !unsafe { IsIconic(w) }.as_bool() {
             desk.remove(w, Verdict::Minimize);
         }
     }
     for w in strays.into_iter().rev() {
-        bring_to(w, &area);
+        bring_to(w, &screens);
     }
     // Shown after the countdown, hence the later time.
     let mut note: Note = hotkeys.taken.map(|k| (format!("Another program uses {k}"), Instant::now() + Duration::from_secs(3)));
@@ -472,6 +565,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
 
     let begin = Instant::now();
     let countdown = Duration::from_secs(3);
+    let mut looked = begin;
     let mut recorder: Option<Recorder> = None;
 
     let result = loop {
@@ -498,8 +592,42 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
             }
         }
 
+        // Displays can be unplugged at any time. This takes only a fraction of a millisecond.
+        if looked.elapsed() > Duration::from_millis(200) {
+            looked = Instant::now();
+            let now = display::monitors();
+            if !now.is_empty() && cfg.follow(&now) {
+                screens = areas(&cfg);
+                desk.follow(&cfg, &bar_heights);
+                if let Err(e) = stage.update(&cfg, &bar_heights) {
+                    note = Some((e, Instant::now()));
+                }
+                // The webcam window goes away with its display.
+                match &overlay {
+                    _ if cfg.displays[0].gone => overlay = None,
+                    Some(o) => {
+                        o.set_place(WebcamPlace::new(&cfg.displays[0].monitor, &cfg.layout, cfg.out_size));
+                        o.raise();
+                    }
+                    None => overlay = open_overlay(&cfg),
+                }
+                if let Some(d) = cfg.displays.iter().find(|d| d.gone) {
+                    note = Some((format!("{} is not connected any more", d.monitor.name), Instant::now()));
+                }
+            }
+        }
+
         let update = shared.update.lock().unwrap().take();
-        if let Some(new) = update {
+        if let Some(mut new) = update {
+            // The user interface does not know what has happened to the displays meanwhile.
+            for (n, old) in new.displays.iter_mut().zip(&cfg.displays) {
+                let size = (old.monitor.w as u32, old.monitor.h as u32);
+                if n.wallpaper.dimensions() != size {
+                    // Keep it as it is, unless the wallpaper is another one.
+                    n.wallpaper = Arc::new(crate::wallpaper::cover(&n.wallpaper, size.0, size.1));
+                }
+                (n.monitor, n.gone) = (old.monitor.clone(), old.gone);
+            }
             let old = std::mem::replace(&mut cfg, new);
             cfg.output = old.output.clone();
             cfg.sound.volumes = old.sound.volumes.clone();
@@ -509,13 +637,13 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
                 *r.control.update.lock().unwrap() = Some(cfg.clone());
             }
             if cfg.taskbar != old.taskbar {
-                desk.reserve_bar(cfg.taskbar);
+                desk.follow(&cfg, &bar_heights);
             }
             // Not the volume: the desktop looks the same.
             let choices = |c: &SessionConfig| c.apps.iter().map(|a| a.choice.window).collect::<Vec<_>>();
             let (before, after) = (choices(&old), choices(&cfg));
-            if cfg.taskbar != old.taskbar || before != after || !Arc::ptr_eq(&cfg.wallpaper, &old.wallpaper) {
-                if let Err(e) = stage.update(&cfg, bar_height) {
+            if cfg.taskbar != old.taskbar || before != after || !Arc::ptr_eq(&cfg.displays[0].wallpaper, &old.displays[0].wallpaper) {
+                if let Err(e) = stage.update(&cfg, &bar_heights) {
                     note = Some((e, Instant::now()));
                 }
                 if let Some(o) = &overlay {
@@ -525,7 +653,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
             for i in (0..after.len()).filter(|&i| after[i] == WindowMode::Open && before[i] != WindowMode::Open) {
                 let open: Vec<HWND> = filter::app_windows().into_iter().filter(|w| filter.app_of(*w) == Some(i)).collect();
                 for &w in open.iter().rev() {
-                    bring_to(w, &area);
+                    bring_to(w, &screens);
                 }
                 match open.first() {
                     Some(&w) => unsafe {
@@ -562,7 +690,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
                     if GetForegroundWindow() == w {
                         let _ = ShowWindowAsync(w, SW_MINIMIZE);
                     } else {
-                        bring_to(w, &area);
+                        bring_to(w, &screens);
                         let _ = SetForegroundWindow(w);
                     }
                 }
@@ -574,16 +702,16 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
         // Remove unwanted windows right away.
         for w in filter::visible_windows() {
             let v = filter.verdict(w);
-            if v != Verdict::Show && filter::frame_rect(w).is_some_and(|r| overlaps(&r, &area)) {
+            if v != Verdict::Show && on_stage(w, &screens) {
                 desk.remove(w, v);
             }
         }
-        desk.hide_bars();
+        desk.keep();
 
-        // Move newly opened windows to the recorded display.
+        // Move newly opened windows to the chosen displays, unless they are on one of them.
         for w in opened.arrived(&filter) {
-            if filter::frame_rect(w).is_some_and(|r| !overlaps(&r, &area)) && !unsafe { IsIconic(w) }.as_bool() {
-                bring_to(w, &area);
+            if filter::frame_rect(w).is_some() && !on_stage(w, &screens) && !unsafe { IsIconic(w) }.as_bool() {
+                bring_to(w, &screens);
             }
         }
 
@@ -667,3 +795,99 @@ fn set_state(shared: &Shared, ctx: &eframe::egui::Context, s: SessionState) {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn maximized_windows_leave_room_only_for_our_own_taskbar() {
+        // Left of and above the main display.
+        let display = rect(-2560, -300, 0, 1140);
+        let with_bar = WorkArea { display, work: rect(-2560, -300, 0, 1068) };
+        assert_eq!(with_bar.bar(), Some(72));
+        assert_eq!(with_bar.clean(0).work, display);
+        assert_eq!(with_bar.clean(72), with_bar);
+        // No taskbar on this display, and another bar at the left edge.
+        let other = WorkArea { display, work: rect(-2500, -300, 0, 1140) };
+        assert_eq!((other.bar(), other.clean(0)), (None, other));
+        assert_eq!(other.clean(48).work, rect(-2500, -300, 0, 1092));
+        // What is written down for a crash can be read again.
+        assert_eq!(WorkArea::from_text(&with_bar.to_text()), Some(with_bar));
+        assert_eq!((WorkArea::from_text("1 2 3"), WorkArea::from_text("2")), (None, None));
+    }
+
+    /// Hides the taskbars of Windows for a moment, on all displays: `cargo test -- --ignored`
+    #[test]
+    #[ignore]
+    fn taskbars_come_back() {
+        display::use_real_pixels();
+        let mut cfg = SessionConfig {
+            displays: display::monitors().into_iter().map(|monitor| StageDisplay { monitor, wallpaper: Default::default(), gone: false }).collect(),
+            label_dark: false,
+            label_shadow: false,
+            apps: Vec::new(),
+            taskbar: false,
+            cursor: false,
+            sound: SoundConfig::new(&Settings::default(), &[]),
+            separate_tracks: false,
+            webcam: Webcam::default(),
+            layout: FrameLayout::new((2, 2), (2, 2), Fit::Whole, 0.5),
+            background: None,
+            out_size: (2, 2),
+            fps: 60,
+            bitrate: 1,
+            output: None,
+        };
+        let state = || {
+            let areas: Vec<_> = display::monitors().iter().map(|m| WorkArea::of(handle(m)).unwrap()).collect();
+            let shown: Vec<_> = taskbars().into_iter().map(|h| (h.0 as isize, unsafe { IsWindowVisible(h) }.as_bool())).collect();
+            (areas, shown, appbar_state(None))
+        };
+        let until = |done: &dyn Fn() -> bool| {
+            let begin = Instant::now();
+            while !done() && begin.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            done()
+        };
+        let before = state();
+        let heights = vec![50; cfg.displays.len()];
+
+        // One display after the other: the others must not notice.
+        for i in 0..cfg.displays.len() {
+            let mut one = cfg.clone();
+            one.displays = vec![cfg.displays[i].clone()];
+            let mut desk = Desktop::new(&one, &heights);
+            let clean = |desk: &Desktop, on: bool| {
+                desk.keep();
+                let areas = state().0;
+                let bar = if on { 50 } else { 0 };
+                (0..areas.len()).all(|k| areas[k] == if k == i { before.0[k].clean(bar) } else { before.0[k] })
+            };
+            assert!(until(&|| clean(&desk, false)), "display {i}: {:?}", state());
+            // Windows takes the room for its taskbar again, as it does when windows are opened.
+            before.0[i].apply();
+            assert_eq!(state().0, before.0);
+            assert!(until(&|| clean(&desk, false)), "display {i}, again: {:?}", state());
+            one.taskbar = true;
+            desk.follow(&one, &heights);
+            assert!(until(&|| clean(&desk, true)), "display {i} with our own taskbar: {:?}", state());
+            let hidden: Vec<isize> = desk.bars.iter().map(|h| h.0 as isize).collect();
+            assert!(until(&|| state().1.iter().all(|(h, shown)| *shown != hidden.contains(h))), "{:?}", state());
+            drop(desk);
+            assert!(until(&|| state() == before), "display {i}: {:?} instead of {before:?}", state());
+        }
+
+        // All of them, and a crash instead of a proper end.
+        cfg.taskbar = false;
+        std::mem::forget(Desktop::new(&cfg, &heights));
+        assert!(until(&|| state().1.iter().all(|b| !b.1)));
+        recover();
+        assert!(until(&|| state() == before), "after a crash: {:?} instead of {before:?}", state());
+        assert!(!marker().exists());
+    }
+}

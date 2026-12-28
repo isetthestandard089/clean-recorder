@@ -892,13 +892,22 @@ pub fn clean_file_name(raw: &str) -> String {
     if reserved { format!("_{s}") } else { s }
 }
 
+/// A display that gets the clean desktop.
+#[derive(Clone)]
+pub struct StageDisplay {
+    pub monitor: MonitorInfo,
+    /// Wallpaper at monitor size, RGBA.
+    pub wallpaper: std::sync::Arc<image::RgbaImage>,
+    /// Not connected any more.
+    pub gone: bool,
+}
+
 /// Everything a recording or test run needs. Wallpaper, background, apps, taskbar, mouse pointer and
 /// sound can be changed while it is running.
 #[derive(Clone)]
 pub struct SessionConfig {
-    pub monitor: MonitorInfo,
-    /// Wallpaper at monitor size, RGBA.
-    pub wallpaper: std::sync::Arc<image::RgbaImage>,
+    /// Never empty. The icons are on the first one that is connected.
+    pub displays: Vec<StageDisplay>,
     pub label_dark: bool,
     pub label_shadow: bool,
     pub apps: Vec<AppEntry>,
@@ -917,6 +926,31 @@ pub struct SessionConfig {
     pub bitrate: u32,
     /// `None` = test run without recording.
     pub output: Option<PathBuf>,
+}
+
+impl SessionConfig {
+    /// The displays that are connected, with their place in the list.
+    pub fn connected(&self) -> impl Iterator<Item = (usize, &StageDisplay)> {
+        self.displays.iter().enumerate().filter(|(_, d)| !d.gone)
+    }
+
+    /// Takes over which displays there are now and where. Windows moves the others when one is unplugged.
+    /// Returns whether anything is different.
+    pub fn follow(&mut self, now: &[MonitorInfo]) -> bool {
+        let mut changed = false;
+        for d in &mut self.displays {
+            let found = now.iter().find(|m| m.id == d.monitor.id);
+            changed |= d.gone != found.is_none();
+            d.gone = found.is_none();
+            let Some(m) = found.filter(|m| **m != d.monitor) else { continue };
+            changed = true;
+            if (m.w, m.h) != (d.monitor.w, d.monitor.h) {
+                d.wallpaper = std::sync::Arc::new(crate::wallpaper::cover(&d.wallpaper, m.w as u32, m.h as u32));
+            }
+            d.monitor = m.clone();
+        }
+        changed
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1121,6 +1155,44 @@ mod tests {
         // The same displays in another order.
         s.monitor = 0;
         assert!(s.matches(&t));
+    }
+
+    #[test]
+    fn a_session_follows_the_displays() {
+        // Small, so that the pictures are made quickly.
+        let displays = |ids: &[&str]| -> Vec<MonitorInfo> { displays(ids).into_iter().map(|m| MonitorInfo { w: 192, h: 108, ..m }).collect() };
+        let all = displays(&["a", "b", "c"]);
+        let image = std::sync::Arc::new(image::RgbaImage::new(192, 108));
+        let mut cfg = SessionConfig {
+            displays: all.iter().map(|m| StageDisplay { monitor: m.clone(), wallpaper: image.clone(), gone: false }).collect(),
+            label_dark: false,
+            label_shadow: false,
+            apps: Vec::new(),
+            taskbar: false,
+            cursor: false,
+            sound: SoundConfig::new(&Settings::default(), &[]),
+            separate_tracks: false,
+            webcam: Webcam::default(),
+            layout: FrameLayout::new((1920, 1080), (1920, 1080), Fit::Whole, 0.5),
+            background: None,
+            out_size: (1920, 1080),
+            fps: 60,
+            bitrate: 1,
+            output: None,
+        };
+        // The order and displays that were not chosen do not matter.
+        assert!(!cfg.follow(&displays(&["other", "c", "b", "a"])));
+
+        // "a" is unplugged, "b" moves and "c" is turned upright.
+        let mut now = displays(&["b", "c"]);
+        now[0].x = -192;
+        (now[1].w, now[1].h) = (108, 192);
+        assert!(cfg.follow(&now) && !cfg.follow(&now));
+        assert!(cfg.connected().map(|(i, d)| (i, d.monitor.x, d.wallpaper.dimensions())).eq([(1, -192, (192, 108)), (2, 0, (108, 192))]));
+        assert!(std::sync::Arc::ptr_eq(&cfg.displays[1].wallpaper, &image));
+
+        assert!(cfg.follow(&all));
+        assert_eq!(cfg.connected().count(), 3);
     }
 
     #[test]

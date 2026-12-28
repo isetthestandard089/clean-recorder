@@ -182,13 +182,22 @@ impl Canvas {
     }
 }
 
+/// The windows on one display.
+struct Screen {
+    /// The display they were made for.
+    monitor: MonitorInfo,
+    desktop: isize,
+    bar: Option<isize>,
+}
+
 pub struct Stage {
-    pub desktop: isize,
-    pub bar: Option<isize>,
+    /// In the order of `SessionConfig::displays`; `None` if the display is not connected.
+    screens: Vec<Option<Screen>>,
 }
 
 impl Stage {
-    pub fn create(cfg: &SessionConfig, bar_height: i32) -> Result<Self, String> {
+    /// `bar_heights`: for our own taskbar on each display.
+    pub fn create(cfg: &SessionConfig, bar_heights: &[i32]) -> Result<Self, String> {
         static CLASS: Once = Once::new();
         let instance: HINSTANCE = unsafe { GetModuleHandleW(None) }.map_err(|e| e.message())?.into();
         CLASS.call_once(|| unsafe {
@@ -201,35 +210,49 @@ impl Stage {
                 ..Default::default()
             });
         });
-        let m = &cfg.monitor;
-        let reserved = if cfg.taskbar { bar_height } else { 0 };
-        let desktop = open(instance, desktop_surface(cfg, reserved)?, m.x, m.y, WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, HWND_BOTTOM)?;
-        let mut stage = Self { desktop, bar: None };
-        if cfg.taskbar {
-            stage.open_bar(cfg, bar_height)?;
-        }
+        let mut stage = Self { screens: cfg.displays.iter().map(|_| None).collect() };
+        stage.update(cfg, bar_heights)?;
         Ok(stage)
     }
 
-    fn open_bar(&mut self, cfg: &SessionConfig, height: i32) -> Result<(), String> {
+    /// Takes over changed wallpaper, icons, taskbar and displays. The desktop windows stay if their display
+    /// is the same, so nothing flickers.
+    pub fn update(&mut self, cfg: &SessionConfig, bar_heights: &[i32]) -> Result<(), String> {
         let instance: HINSTANCE = unsafe { GetModuleHandleW(None) }.map_err(|e| e.message())?.into();
-        let m = &cfg.monitor;
-        let ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        self.bar = Some(open(instance, bar_surface(cfg, height)?, m.x, m.y + m.h - height, ex, behind_main())?);
-        Ok(())
-    }
-
-    /// Takes over changed wallpaper, icons and taskbar. The desktop window stays, so nothing flickers.
-    pub fn update(&mut self, cfg: &SessionConfig, bar_height: i32) -> Result<(), String> {
-        replace(self.desktop, desktop_surface(cfg, if cfg.taskbar { bar_height } else { 0 })?);
-        match self.bar {
-            Some(h) if cfg.taskbar => replace(h, bar_surface(cfg, bar_height)?),
-            Some(h) => {
-                close(h);
-                self.bar = None;
+        // Without the display that had the icons, they move to the next one.
+        let icons = cfg.connected().next().map(|(i, _)| i);
+        for (i, ((screen, d), &height)) in self.screens.iter_mut().zip(&cfg.displays).zip(bar_heights).enumerate() {
+            let m = &d.monitor;
+            // Windows moves windows of a display that is gone to another one, there they must not stay.
+            if screen.as_ref().is_some_and(|s| d.gone || s.monitor != *m) {
+                *screen = None;
             }
-            None if cfg.taskbar => self.open_bar(cfg, bar_height)?,
-            None => {}
+            if d.gone {
+                continue;
+            }
+            let surface = desktop_surface(cfg, d, icons == Some(i), if cfg.taskbar { height } else { 0 })?;
+            let screen = match screen {
+                Some(s) => {
+                    replace(s.desktop, surface);
+                    s
+                }
+                None => {
+                    let desktop = open(instance, surface, m.x, m.y, WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, HWND_BOTTOM)?;
+                    screen.insert(Screen { monitor: m.clone(), desktop, bar: None })
+                }
+            };
+            match screen.bar {
+                Some(h) if cfg.taskbar => replace(h, bar_surface(cfg, m, height)?),
+                Some(h) => {
+                    close(h);
+                    screen.bar = None;
+                }
+                None if cfg.taskbar => {
+                    let ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+                    screen.bar = Some(open(instance, bar_surface(cfg, m, height)?, m.x, m.y + m.h - height, ex, behind_main())?);
+                }
+                None => {}
+            }
         }
         Ok(())
     }
@@ -249,9 +272,15 @@ fn close(h: isize) {
     SURFACES.with(|s| s.borrow_mut().remove(&h));
 }
 
-impl Drop for Stage {
+impl Drop for Screen {
     fn drop(&mut self) {
         [Some(self.desktop), self.bar].into_iter().flatten().for_each(close);
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        self.screens.clear();
         take_actions();
     }
 }
@@ -268,11 +297,11 @@ fn open(instance: HINSTANCE, s: Surface, x: i32, y: i32, ex: WINDOW_EX_STYLE, z:
     }
 }
 
-fn desktop_surface(cfg: &SessionConfig, reserved: i32) -> Result<Surface, String> {
-    let m = &cfg.monitor;
+fn desktop_surface(cfg: &SessionConfig, display: &StageDisplay, icons: bool, reserved: i32) -> Result<Surface, String> {
+    let m = &display.monitor;
     let mut c = Canvas::new(m.w, m.h, false)?;
-    c.fill_image(&cfg.wallpaper);
-    let shown: Vec<usize> = (0..cfg.apps.len()).filter(|&i| cfg.apps[i].selected()).collect();
+    c.fill_image(&display.wallpaper);
+    let shown: Vec<usize> = (0..cfg.apps.len()).filter(|&i| icons && cfg.apps[i].selected()).collect();
     let s = m.scale;
     let face = HSTRING::from("Segoe UI");
     unsafe {
@@ -319,8 +348,7 @@ fn desktop_surface(cfg: &SessionConfig, reserved: i32) -> Result<Surface, String
     Ok(c.surface)
 }
 
-fn bar_surface(cfg: &SessionConfig, height: i32) -> Result<Surface, String> {
-    let m = &cfg.monitor;
+fn bar_surface(cfg: &SessionConfig, m: &MonitorInfo, height: i32) -> Result<Surface, String> {
     let mut c = Canvas::new(m.w, height, true)?;
     c.fill([0xF3, 0xF5, 0xF7]);
     let line = (m.w * 4) as usize;
@@ -352,15 +380,21 @@ mod tests {
         SURFACES.with(|s| unsafe { GetPixel(s.borrow()[&h].dc, x, y).0 })
     }
 
-    #[test]
-    #[ignore]
-    fn desktop_changes_while_recording() {
+    fn image((w, h): (u32, u32), c: [u8; 3]) -> Arc<RgbaImage> {
+        Arc::new(RgbaImage::from_pixel(w, h, image::Rgba([c[0], c[1], c[2], 255])))
+    }
+
+    /// One app with a red icon, and displays at these places.
+    fn config(displays: &[(i32, i32, i32, i32)]) -> SessionConfig {
         let size = (400, 300);
-        let image = |c: [u8; 3]| Arc::new(RgbaImage::from_pixel(size.0, size.1, image::Rgba([c[0], c[1], c[2], 255])));
         let icon = IconImage { w: 8, h: 8, rgba: [255, 0, 0, 255].repeat(64) };
-        let mut cfg = SessionConfig {
-            monitor: MonitorInfo { x: 0, y: 0, w: 400, h: 300, scale: 1.0, ..Default::default() },
-            wallpaper: image([0, 0, 200]),
+        let displays = displays.iter().enumerate().map(|(i, &(x, y, w, h))| StageDisplay {
+            monitor: MonitorInfo { id: format!("d{i}"), x, y, w, h, scale: 1.0, ..Default::default() },
+            wallpaper: image((w as u32, h as u32), [0, 0, 200]),
+            gone: false,
+        });
+        SessionConfig {
+            displays: displays.collect(),
             label_dark: false,
             label_shadow: false,
             apps: vec![AppEntry { id: "a".into(), name: "A".into(), icon: Some(icon), ..Default::default() }],
@@ -375,31 +409,94 @@ mod tests {
             fps: 60,
             bitrate: 1,
             output: None,
-        };
-        let mut s = Stage::create(&cfg, 48).unwrap();
+        }
+    }
+
+    fn icon_is_there(desktop: isize) -> bool {
         let cell = icon_cells(1, 400.0, 300.0, 1.0, 0.0)[0];
-        let at = ((cell.x + cell.w / 2.0) as i32, (cell.y + 6.0 + cell.icon / 2.0) as i32);
-        let icon_is_there = |s: &Stage| pixel(s.desktop, at.0, at.1) & 0xFF > 200;
-        assert!(s.bar.is_none() && !icon_is_there(&s));
-        assert_eq!(pixel(s.desktop, 390, 290), 0xC80000);
+        pixel(desktop, (cell.x + cell.w / 2.0) as i32, (cell.y + 6.0 + cell.icon / 2.0) as i32) & 0xFF > 200
+    }
+
+    fn windows(s: &Stage, i: usize) -> (isize, Option<isize>) {
+        s.screens[i].as_ref().map(|s| (s.desktop, s.bar)).unwrap()
+    }
+
+    fn exists(h: isize) -> bool {
+        unsafe { IsWindow(Some(hwnd(h))) }.as_bool()
+    }
+
+    #[test]
+    #[ignore]
+    fn desktop_changes_while_recording() {
+        let mut cfg = config(&[(0, 0, 400, 300)]);
+        let mut s = Stage::create(&cfg, &[48]).unwrap();
+        let (desktop, bar) = windows(&s, 0);
+        assert!(bar.is_none() && !icon_is_there(desktop));
+        assert_eq!(pixel(desktop, 390, 290), 0xC80000);
 
         // App added, other wallpaper, taskbar switched on.
         cfg.apps[0].choice = Choice { window: WindowMode::Open, ..Default::default() };
-        cfg.wallpaper = image([0, 200, 0]);
+        cfg.displays[0].wallpaper = image((400, 300), [0, 200, 0]);
         cfg.taskbar = true;
-        let desktop = s.desktop;
-        s.update(&cfg, 48).unwrap();
-        assert_eq!((s.desktop, pixel(s.desktop, 390, 290)), (desktop, 0x00C800));
-        assert!(icon_is_there(&s));
-        let bar = s.bar.unwrap();
+        s.update(&cfg, &[48]).unwrap();
+        let (same, bar) = windows(&s, 0);
+        assert_eq!((same, pixel(desktop, 390, 290)), (desktop, 0x00C800));
+        assert!(icon_is_there(desktop));
+        let bar = bar.unwrap();
         assert!(pixel(bar, 200, 24) != pixel(bar, 10, 24));
 
         // App removed: its place in the taskbar is empty. Then without taskbar.
         cfg.apps[0].choice = Choice::default();
-        s.update(&cfg, 48).unwrap();
-        assert!(s.bar == Some(bar) && pixel(bar, 200, 24) == pixel(bar, 10, 24) && !icon_is_there(&s));
+        s.update(&cfg, &[48]).unwrap();
+        assert!(windows(&s, 0).1 == Some(bar) && pixel(bar, 200, 24) == pixel(bar, 10, 24) && !icon_is_there(desktop));
         cfg.taskbar = false;
-        s.update(&cfg, 48).unwrap();
-        assert!(s.bar.is_none() && !unsafe { IsWindow(Some(hwnd(bar))) }.as_bool());
+        s.update(&cfg, &[48]).unwrap();
+        assert!(windows(&s, 0).1.is_none() && !exists(bar));
+    }
+
+    /// Windows does not mind that there is no display at these places.
+    #[test]
+    #[ignore]
+    fn every_display_gets_its_own_desktop() {
+        let mut cfg = config(&[(0, 0, 400, 300), (-500, -200, 300, 400), (400, 0, 640, 300)]);
+        cfg.apps[0].choice = Choice { window: WindowMode::Launchable, ..Default::default() };
+        cfg.taskbar = true;
+        let heights = [48, 40, 60];
+        let mut s = Stage::create(&cfg, &heights).unwrap();
+        let place = |h: isize| {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(hwnd(h), &mut r).unwrap() };
+            (r.left, r.top, r.right - r.left, r.bottom - r.top)
+        };
+        for (i, d) in cfg.displays.iter().enumerate() {
+            let (m, (desktop, bar)) = (&d.monitor, windows(&s, i));
+            assert_eq!(place(desktop), (m.x, m.y, m.w, m.h));
+            assert_eq!(place(bar.unwrap()), (m.x, m.y + m.h - heights[i], m.w, heights[i]));
+            // Icons only on the first one, but the taskbar has the app everywhere.
+            assert_eq!(icon_is_there(desktop), i == 0);
+            assert!(pixel(bar.unwrap(), m.w / 2, heights[i] / 2) != pixel(bar.unwrap(), 10, heights[i] / 2));
+        }
+
+        // The first one is unplugged and Windows moves the second one. The third one does not notice.
+        let (old, moved, stays) = (windows(&s, 0), windows(&s, 1), windows(&s, 2));
+        let mut now: Vec<MonitorInfo> = cfg.displays[1..].iter().map(|d| d.monitor.clone()).collect();
+        (now[0].x, now[0].y) = (0, 0);
+        assert!(cfg.follow(&now) && !cfg.follow(&now));
+        s.update(&cfg, &heights).unwrap();
+        assert!(s.screens[0].is_none() && !exists(old.0) && !exists(old.1.unwrap()) && !exists(moved.0));
+        assert_eq!(place(windows(&s, 1).0), (0, 0, 300, 400));
+        assert_eq!(windows(&s, 2), stays);
+        assert!(icon_is_there(windows(&s, 1).0) && !icon_is_there(stays.0));
+
+        // Back again, with another resolution.
+        now.push(MonitorInfo { w: 500, ..cfg.displays[0].monitor.clone() });
+        assert!(cfg.follow(&now));
+        s.update(&cfg, &heights).unwrap();
+        let back = windows(&s, 0).0;
+        assert!(place(back) == (0, 0, 500, 300) && icon_is_there(back) && pixel(back, 490, 200) == 0xC80000);
+        assert!(!icon_is_there(windows(&s, 1).0));
+        let all: Vec<isize> = (0..3).flat_map(|i| [Some(windows(&s, i).0), windows(&s, i).1]).flatten().collect();
+        drop(s);
+        assert!(!all.into_iter().any(exists));
     }
 }

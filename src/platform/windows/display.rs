@@ -101,6 +101,12 @@ pub fn monitors() -> Vec<MonitorInfo> {
         .collect()
 }
 
+/// From here on this thread uses real pixels, whatever the scale of a display. The threads of the user
+/// interface and of a recording do so anyway.
+pub fn use_real_pixels() {
+    unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -62,7 +62,7 @@ fn scene(i: usize, w: u32, h: u32) -> RgbaImage {
 }
 
 /// Fills the area and crops what sticks out.
-fn cover(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
+pub fn cover(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
     let k = (w as f32 / img.width() as f32).max(h as f32 / img.height() as f32);
     let cw = ((w as f32 / k).round() as u32).clamp(1, img.width());
     let ch = ((h as f32 / k).round() as u32).clamp(1, img.height());
@@ -75,15 +75,21 @@ fn cover(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
 }
 
 pub fn render(wp: &Wallpaper, w: u32, h: u32) -> Result<RgbaImage, String> {
+    Ok(render_all(wp, &[(w, h)])?.remove(0))
+}
+
+/// The same wallpaper in several sizes; the file is read only once.
+pub fn render_all(wp: &Wallpaper, sizes: &[(u32, u32)]) -> Result<Vec<RgbaImage>, String> {
     match wp {
-        Wallpaper::BuiltIn(i) => Ok(scene(*i, w, h)),
+        Wallpaper::BuiltIn(i) => Ok(sizes.iter().map(|&(w, h)| scene(*i, w, h)).collect()),
         Wallpaper::File(path) => {
             let img = image::ImageReader::open(path)
                 .and_then(|r| r.with_guessed_format())
                 .map_err(|e| format!("Cannot open image: {e}"))?
                 .decode()
                 .map_err(|e| format!("Image format is not supported: {e}"))?;
-            Ok(cover(&img.to_rgba8(), w, h))
+            let img = img.to_rgba8();
+            Ok(sizes.iter().map(|&(w, h)| cover(&img, w, h)).collect())
         }
     }
 }

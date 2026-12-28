@@ -239,6 +239,14 @@ impl Overlay {
 }
 
 impl Overlay {
+    /// After the display was moved or has another size.
+    pub fn set_place(&self, place: WebcamPlace) {
+        with_view(|v| {
+            v.place = place;
+            Some(())
+        });
+    }
+
     /// Back in front of our own taskbar.
     pub fn raise(&self) {
         unsafe {

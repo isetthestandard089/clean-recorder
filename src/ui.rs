@@ -46,7 +46,8 @@ enum Page {
 /// Wallpaper in full size for a recording or test run.
 struct Scenery {
     of: Wallpaper,
-    image: Arc<image::RgbaImage>,
+    /// One for each display.
+    images: Vec<Arc<image::RgbaImage>>,
     dark: bool,
     background: Option<Arc<image::RgbaImage>>,
 }
@@ -130,8 +131,10 @@ pub struct App {
     page: Page,
     /// Where the control window was placed, in desktop pixels.
     control_placed: egui::Pos2,
-    /// It was dragged somewhere else: recorded display and position, kept for the next recording.
-    control_at: Option<(String, egui::Pos2)>,
+    /// It was dragged somewhere else: cleaned displays and position, kept for the next recording.
+    control_at: Option<(Vec<String>, egui::Pos2)>,
+    /// Displays with the clean desktop, the one with the icons first. Stays the same during a recording.
+    staged: Vec<MonitorInfo>,
     msg: Message,
     dirty: bool,
     /// Height of the card with the video settings; it depends on the width of the window.
@@ -272,6 +275,7 @@ impl App {
             page: Page::Apps,
             control_placed: egui::Pos2::ZERO,
             control_at: None,
+            staged: Vec::new(),
             msg: Message::info("Double-click an icon to start the app in your video."),
             dirty: false,
             video_height: 220.0,
@@ -730,18 +734,20 @@ impl App {
     }
 
     /// Everything a recording needs, from the current settings.
-    fn config(&mut self, m: &MonitorInfo, output: Option<PathBuf>) -> Result<SessionConfig, String> {
+    fn config(&mut self, output: Option<PathBuf>) -> Result<SessionConfig, String> {
         let s = &self.settings;
+        let m = self.staged.first().ok_or("No display found.")?;
         let display = (m.w as u32, m.h as u32);
         let out_size = s.output_size(display.0, display.1);
         let layout = FrameLayout::new(display, out_size, s.fit, s.section);
         if self.scenery.as_ref().is_none_or(|x| x.of != s.wallpaper) {
-            let image = wallpaper::render(&s.wallpaper, display.0, display.1)?;
+            let sizes: Vec<(u32, u32)> = self.staged.iter().map(|m| (m.w as u32, m.h as u32)).collect();
+            let images = wallpaper::render_all(&s.wallpaper, &sizes)?;
             self.scenery = Some(Scenery {
                 of: s.wallpaper.clone(),
-                dark: wallpaper::wants_dark_labels(&image),
-                background: (!layout.covers(out_size)).then(|| Arc::new(wallpaper::backdrop(&image, out_size.0, out_size.1))),
-                image: Arc::new(image),
+                dark: wallpaper::wants_dark_labels(&images[0]),
+                background: (!layout.covers(out_size)).then(|| Arc::new(wallpaper::backdrop(&images[0], out_size.0, out_size.1))),
+                images: images.into_iter().map(Arc::new).collect(),
             });
         }
         let scenery = self.scenery.as_ref().expect("was just made");
@@ -753,7 +759,6 @@ impl App {
             webcam: s.webcam.clone(),
             label_dark: scenery.dark,
             label_shadow: matches!(s.wallpaper, Wallpaper::File(_)),
-            wallpaper: scenery.image.clone(),
             apps: self.apps.clone(),
             taskbar: s.taskbar,
             cursor: s.cursor,
@@ -761,13 +766,23 @@ impl App {
             fps: s.fps,
             bitrate: s.quality.bitrate(out_size.0, out_size.1, s.fps),
             output,
-            monitor: m.clone(),
+            displays: self
+                .staged
+                .iter()
+                .zip(&scenery.images)
+                .map(|(m, image)| StageDisplay { monitor: m.clone(), wallpaper: image.clone(), gone: false })
+                .collect(),
         })
     }
 
     fn start(&mut self, ctx: &egui::Context, record: bool) {
         self.update_monitors();
-        let Some(m) = self.monitor().cloned() else {
+        self.staged = self.settings.chosen_displays(&self.monitors).into_iter().map(|i| self.monitors[i].clone()).collect();
+        if record {
+            // So far a video has only one display. The others stay as they are.
+            self.staged.truncate(1);
+        }
+        let Some(m) = self.staged.first().cloned() else {
             self.msg = Message::error("No display found.");
             return;
         };
@@ -777,7 +792,7 @@ impl App {
         }
         self.scenery = None;
         let output = if record { self.settings.next_output().map(Some) } else { Ok(None) };
-        let cfg = match output.and_then(|o| self.config(&m, o)) {
+        let cfg = match output.and_then(|o| self.config(o)) {
             Ok(c) => c,
             Err(e) => {
                 self.msg = Message::error(e);
@@ -812,9 +827,11 @@ impl App {
             let [x, y, w, h] = WebcamPlace::new(&m, &cfg.layout, cfg.out_size).rect(&cfg.webcam, self.camera_aspect).map(|v| v as f32);
             Rect::from_min_size(pos2(x, y), vec2(w, h))
         });
-        let other = self.monitors.iter().find(|x| x.id != m.id);
+        let other = self.monitors.iter().find(|x| self.staged.iter().all(|s| s.id != x.id));
+        // The display it was dragged to may be gone by now.
+        let reachable = |p: egui::Pos2| self.monitors.iter().any(|m| display_rect(m).contains(p + vec2(40.0, 20.0)));
         self.control_placed = match &self.control_at {
-            Some((monitor, p)) if *monitor == m.id => *p,
+            Some((ids, p)) if self.staged.iter().map(|m| &m.id).eq(ids) && reachable(*p) => *p,
             _ => control_place(&m, other, self.settings.taskbar, webcam),
         };
         for c in [
@@ -869,10 +886,8 @@ impl App {
         let ppp = ctx.pixels_per_point();
         if let Some(r) = ctx.input(|i| i.viewport().outer_rect.filter(|_| i.viewport().minimized != Some(true))) {
             let at = r.min * ppp;
-            if (at - self.control_placed).length() > 4.0
-                && let Some(m) = self.monitor()
-            {
-                self.control_at = Some((m.id.clone(), at));
+            if (at - self.control_placed).length() > 4.0 {
+                self.control_at = Some((self.staged.iter().map(|m| m.id.clone()).collect(), at));
             }
         }
         let (size, pos, max) = self.restore.take().unwrap_or((vec2(1360.0, 880.0), pos2(60.0, 60.0), false));
@@ -908,8 +923,7 @@ impl App {
         if !std::mem::take(&mut self.dirty) {
             return;
         }
-        let Some(m) = self.monitor().cloned() else { return };
-        match self.config(&m, None) {
+        match self.config(None) {
             Ok(cfg) => {
                 if let Some(s) = &mut self.session {
                     s.update(cfg);
@@ -1302,7 +1316,7 @@ impl App {
             }));
         }
         if chosen.len() > 1 {
-            ui.label(muted(ui, format!("For now only {first} is recorded.")));
+            ui.label(muted(ui, format!("Test run on all of them. For now only {first} is recorded.")));
         }
     }
 
@@ -1811,13 +1825,18 @@ fn control_height(m: &MonitorInfo) -> f32 {
     CONTROL.y.min(m.h as f32 / m.scale - 120.0)
 }
 
+/// In desktop pixels.
+fn display_rect(m: &MonitorInfo) -> Rect {
+    Rect::from_min_size(pos2(m.x as f32, m.y as f32), vec2(m.w as f32, m.h as f32))
+}
+
 /// Place of the control window in desktop pixels: on another display if there is one. Otherwise in the
 /// first corner where it does not cover the webcam.
 fn control_place(m: &MonitorInfo, other: Option<&MonitorInfo>, taskbar: bool, webcam: Option<Rect>) -> egui::Pos2 {
     let at = other.unwrap_or(m);
     // Including title bar and borders.
     let size = vec2(CONTROL.x + 16.0, control_height(at) + 40.0) * at.scale;
-    let area = Rect::from_min_size(pos2(at.x as f32, at.y as f32), vec2(at.w as f32, at.h as f32));
+    let area = display_rect(at);
     if other.is_some() {
         return (area.center() - size / 2.0).round();
     }

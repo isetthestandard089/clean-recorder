@@ -157,7 +157,7 @@ impl Source {
         let what = "Cannot start screen capture";
         unsafe {
             let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().ctx(what)?;
-            let item: GraphicsCaptureItem = interop.CreateForMonitor(HMONITOR(cfg.monitor.handle as *mut _)).ctx(what)?;
+            let item: GraphicsCaptureItem = interop.CreateForMonitor(HMONITOR(cfg.displays[0].monitor.handle as *mut _)).ctx(what)?;
             let dxgi: IDXGIDevice = gpu.device.cast().ctx(what)?;
             let device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi).and_then(|d| d.cast()).ctx(what)?;
             let size = item.Size().ctx(what)?;
@@ -1126,7 +1126,7 @@ pub fn record(
     sound.mixer.separate = cfg.separate_tracks;
     let writer = Writer::start(&gpu, path, &cfg, cfg.separate_tracks && can_separate_tracks()).ctx("Cannot start the video encoder")?;
 
-    let m = &cfg.monitor;
+    let m = &cfg.displays[0].monitor;
     let area = RECT { left: m.x, top: m.y, right: m.x + m.w, bottom: m.y + m.h };
     let (mut pending, mut have_clean) = (false, false);
     let mut blocked_until: Option<Instant> = None;
@@ -1289,8 +1289,7 @@ mod tests {
         let display = (1920, 1080);
         let out_size = format.size().unwrap_or(display);
         SessionConfig {
-            monitor: MonitorInfo { x: 0, y: 0, w: 1920, h: 1080, scale: 1.0, ..Default::default() },
-            wallpaper: Default::default(),
+            displays: vec![StageDisplay { monitor: MonitorInfo { x: 0, y: 0, w: 1920, h: 1080, scale: 1.0, ..Default::default() }, wallpaper: Default::default(), gone: false }],
             label_dark: false,
             label_shadow: false,
             apps: Vec::new(),
