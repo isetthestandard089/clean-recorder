@@ -1289,7 +1289,7 @@ mod tests {
         let display = (1920, 1080);
         let out_size = format.size().unwrap_or(display);
         SessionConfig {
-            monitor: MonitorInfo { handle: 0, name: String::new(), x: 0, y: 0, w: 1920, h: 1080, scale: 1.0 },
+            monitor: MonitorInfo { x: 0, y: 0, w: 1920, h: 1080, scale: 1.0, ..Default::default() },
             wallpaper: Default::default(),
             label_dark: false,
             label_shadow: false,

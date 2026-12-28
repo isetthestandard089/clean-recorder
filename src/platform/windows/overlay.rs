@@ -263,7 +263,7 @@ mod tests {
     #[test]
     #[ignore]
     fn can_be_moved_resized_and_hidden() {
-        let m = MonitorInfo { handle: 0, name: String::new(), x: 0, y: 0, w: 1280, h: 720, scale: 1.0 };
+        let m = MonitorInfo { x: 0, y: 0, w: 1280, h: 720, scale: 1.0, ..Default::default() };
         let out = (1280, 720);
         let place = WebcamPlace::new(&m, &FrameLayout::new(out, out, Fit::Whole, 0.5), out);
         let webcam = Arc::new(LiveWebcam::new(Webcam { on: true, x: 0.5, y: 0.5, size: 0.25, ..Default::default() }));

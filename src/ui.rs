@@ -21,6 +21,9 @@ const MAIN: Vec2 = vec2(1060.0, 700.0);
 const HEADER: f32 = 66.0;
 const SIDE: f32 = 380.0;
 const GAP: f32 = 16.0;
+/// Displays next to each other in the right card, and the height all of them get before they scroll.
+const DISPLAYS: usize = 3;
+const DISPLAYS_HEIGHT: f32 = 152.0;
 /// How long the check mark is shown after saving.
 const SAVED: f32 = 1.6;
 
@@ -84,6 +87,8 @@ struct LiveCamera {
 pub struct App {
     settings: Settings,
     monitors: Vec<MonitorInfo>,
+    /// When `monitors` was read.
+    monitors_at: Instant,
     apps: Vec<AppEntry>,
     order: Vec<usize>,
     icons: Vec<Option<TextureHandle>>,
@@ -126,7 +131,7 @@ pub struct App {
     /// Where the control window was placed, in desktop pixels.
     control_placed: egui::Pos2,
     /// It was dragged somewhere else: recorded display and position, kept for the next recording.
-    control_at: Option<(usize, egui::Pos2)>,
+    control_at: Option<(String, egui::Pos2)>,
     msg: Message,
     dirty: bool,
     /// Height of the card with the video settings; it depends on the width of the window.
@@ -224,7 +229,7 @@ impl App {
             settings.wallpaper = Wallpaper::BuiltIn(0);
         }
         let monitors = platform::monitors();
-        settings.monitor = settings.monitor.min(monitors.len().saturating_sub(1));
+        settings.adopt_displays(&monitors);
         let wall_thumbs = (0..wallpaper::count())
             .map(|i| {
                 let img = wallpaper::render(&Wallpaper::BuiltIn(i), 240, 150).expect("built-in wallpaper");
@@ -235,6 +240,7 @@ impl App {
             events: platform::load_apps(settings.extra.clone(), cc.egui_ctx.clone()),
             settings,
             monitors,
+            monitors_at: Instant::now(),
             apps: Vec::new(),
             order: Vec::new(),
             icons: Vec::new(),
@@ -295,7 +301,7 @@ impl App {
         let Some(t) = self.settings.templates.get(name).cloned() else { return };
         self.settings.apply_template(&t);
         self.settings.template = Some(name.to_string());
-        self.settings.monitor = self.settings.monitor.min(self.monitors.len().saturating_sub(1));
+        self.settings.adopt_displays(&self.monitors);
         for a in &mut self.apps {
             a.choice = self.settings.choices.get(&a.id).copied().unwrap_or_default();
         }
@@ -321,7 +327,7 @@ impl App {
 
     fn template_menu(&mut self, ui: &mut Ui) {
         let current = self.settings.template.clone().filter(|n| self.settings.templates.contains_key(n));
-        let changed = current.as_ref().is_some_and(|n| self.settings.templates[n] != self.settings.to_template());
+        let changed = current.as_ref().is_some_and(|n| !self.settings.matches(&self.settings.templates[n]));
         let title = match &current {
             Some(n) if changed => format!("Template: {n} (edited)"),
             Some(n) => format!("Template: {n}"),
@@ -688,8 +694,28 @@ impl App {
         self.events = platform::load_apps(self.settings.extra.clone(), ctx.clone());
     }
 
+    /// The first of the chosen displays: the main one if it is among them.
     fn monitor(&self) -> Option<&MonitorInfo> {
-        self.monitors.get(self.settings.monitor)
+        self.monitors.get(*self.settings.chosen_displays(&self.monitors).first()?)
+    }
+
+    /// Notices displays that were plugged in, unplugged or changed in the Windows settings.
+    fn update_monitors(&mut self) {
+        self.monitors_at = Instant::now();
+        let list = platform::monitors();
+        // While Windows switches over there may be none at all for a moment.
+        if list.is_empty() || list == self.monitors {
+            return;
+        }
+        self.monitors = list;
+        self.settings.adopt_displays(&self.monitors);
+        self.displays_changed();
+    }
+
+    fn displays_changed(&mut self) {
+        self.preview = None;
+        self.live_at = None;
+        self.dirty = true;
     }
 
     fn set_wallpaper(&mut self, wp: Wallpaper) {
@@ -737,6 +763,7 @@ impl App {
     }
 
     fn start(&mut self, ctx: &egui::Context, record: bool) {
+        self.update_monitors();
         let Some(m) = self.monitor().cloned() else {
             self.msg = Message::error("No display found.");
             return;
@@ -782,9 +809,9 @@ impl App {
             let [x, y, w, h] = WebcamPlace::new(&m, &cfg.layout, cfg.out_size).rect(&cfg.webcam, self.camera_aspect).map(|v| v as f32);
             Rect::from_min_size(pos2(x, y), vec2(w, h))
         });
-        let other = self.monitors.iter().enumerate().find(|(i, _)| *i != self.settings.monitor).map(|(_, m)| m);
-        self.control_placed = match self.control_at {
-            Some((monitor, p)) if monitor == self.settings.monitor => p,
+        let other = self.monitors.iter().find(|x| x.id != m.id);
+        self.control_placed = match &self.control_at {
+            Some((monitor, p)) if *monitor == m.id => *p,
             _ => control_place(&m, other, self.settings.taskbar, webcam),
         };
         for c in [
@@ -839,8 +866,10 @@ impl App {
         let ppp = ctx.pixels_per_point();
         if let Some(r) = ctx.input(|i| i.viewport().outer_rect.filter(|_| i.viewport().minimized != Some(true))) {
             let at = r.min * ppp;
-            if (at - self.control_placed).length() > 4.0 {
-                self.control_at = Some((self.settings.monitor, at));
+            if (at - self.control_placed).length() > 4.0
+                && let Some(m) = self.monitor()
+            {
+                self.control_at = Some((m.id.clone(), at));
             }
         }
         let (size, pos, max) = self.restore.take().unwrap_or((vec2(1360.0, 880.0), pos2(60.0, 60.0), false));
@@ -1185,30 +1214,93 @@ impl App {
     }
 
     fn side(&mut self, ui: &mut Ui) {
-        caption(ui, "Display");
-        ui.columns(self.monitors.len().clamp(1, 3), |cols| {
-            for (i, m) in self.monitors.iter().enumerate().take(3) {
-                let on = i == self.settings.monitor;
-                let ui = &mut cols[i];
-                let r = theme::tile(ui, vec2(ui.available_width(), 52.0), on, &m.name);
-                let c = palette(ui);
-                let (name, size) = (r.rect.left_top() + vec2(14.0, 8.0), r.rect.left_bottom() + vec2(14.0, -8.0));
-                ui.painter().text(name, Align2::LEFT_TOP, &m.name, bold(14.0), c.ink);
-                ui.painter().text(size, Align2::LEFT_BOTTOM, format!("{} × {}", m.w, m.h), regular(12.5), c.muted);
-                if r.clicked() && !on {
-                    self.settings.monitor = i;
-                    self.preview = None;
-                    self.live_at = None;
-                    self.dirty = true;
-                }
-            }
-        });
+        self.display_picker(ui);
         ui.add_space(2.0);
         self.wallpaper_picker(ui);
         self.desktop_switches(ui);
         ui.separator();
         let ctx = ui.ctx().clone();
         self.app_list(ui, &ctx);
+    }
+
+    /// All connected displays. Any number of them can be chosen, at least one.
+    fn display_picker(&mut self, ui: &mut Ui) {
+        let count = self.monitors.len();
+        let chosen = self.settings.chosen_displays(&self.monitors);
+        if count > 1 {
+            ui.horizontal(|ui| {
+                caption(ui, "Display");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let all = chosen.len() == count;
+                    if ui.add(pill("All displays").small().chosen(all)).clicked() {
+                        // Once more goes back to the main display.
+                        let list: Vec<usize> = (0..if all { 1 } else { count }).collect();
+                        self.settings.choose_displays(&self.monitors, &list);
+                        self.displays_changed();
+                    }
+                });
+            });
+        } else {
+            caption(ui, "Display");
+        }
+
+        // Many displays get lower tiles, so that there is room for the apps, above all in a small window.
+        let low = count > 2 * DISPLAYS || count > DISPLAYS && ui.ctx().viewport_rect().height() < 800.0;
+        let height = if low { 32.0 } else { 52.0 };
+        let gap = 8.0;
+        let rows = count.div_ceil(DISPLAYS);
+        let mut clicked = None;
+        let mut tiles = |ui: &mut Ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(gap);
+            let columns = count.clamp(1, DISPLAYS) as f32;
+            let width = (ui.available_width() - (columns - 1.0) * gap) / columns;
+            for row in 0..rows {
+                ui.horizontal(|ui| {
+                    for (i, m) in self.monitors.iter().enumerate().skip(row * DISPLAYS).take(DISPLAYS) {
+                        let size = format!("{} × {}", m.w, m.h);
+                        let r = theme::tile(ui, vec2(width, height), chosen.contains(&i), &format!("{}, {size}", m.name));
+                        let c = palette(ui);
+                        if low {
+                            ui.painter().text(r.rect.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, &m.name, bold(14.0), c.ink);
+                        } else {
+                            ui.painter().text(r.rect.left_top() + vec2(14.0, 8.0), Align2::LEFT_TOP, &m.name, bold(14.0), c.ink);
+                            ui.painter().text(r.rect.left_bottom() + vec2(14.0, -8.0), Align2::LEFT_BOTTOM, &size, regular(12.5), c.muted);
+                        }
+                        let r = if low { r.on_hover_text(size) } else { r };
+                        if r.clicked() {
+                            clicked = Some(i);
+                        }
+                    }
+                });
+            }
+        };
+        if rows as f32 * (height + gap) - gap > DISPLAYS_HEIGHT {
+            egui::ScrollArea::vertical().id_salt("displays").max_height(DISPLAYS_HEIGHT).show(ui, |ui| {
+                // Room for the shadows, the list cuts them off otherwise.
+                Frame::new().inner_margin(Margin { left: 6, right: 14, top: 4, bottom: 6 }).show(ui, tiles);
+            });
+        } else {
+            ui.scope(&mut tiles);
+        }
+        if let Some(i) = clicked {
+            self.settings.toggle_display(&self.monitors, i);
+            self.displays_changed();
+        }
+
+        let first = self.monitor().map(|m| m.name.clone()).unwrap_or_default();
+        let missing = self.settings.missing_displays(&self.monitors);
+        if missing > 0 && count > 0 {
+            let connected = self.monitors.iter().any(|m| self.settings.displays.contains(&m.id));
+            ui.label(muted(ui, match missing {
+                1 if connected => "1 chosen display is not connected.".to_string(),
+                n if connected => format!("{n} chosen displays are not connected."),
+                1 => format!("The chosen display is not connected. {first} is used instead."),
+                _ => format!("None of the chosen displays is connected. {first} is used instead."),
+            }));
+        }
+        if chosen.len() > 1 {
+            ui.label(muted(ui, format!("For now only {first} is recorded.")));
+        }
     }
 
     fn wallpaper_picker(&mut self, ui: &mut Ui) {
@@ -1781,6 +1873,9 @@ impl eframe::App for App {
             return;
         }
 
+        if self.monitors_at.elapsed() > Duration::from_secs(1) {
+            self.update_monitors();
+        }
         self.update_camera(ctx);
         let frame = Frame::new().fill(palette_of(ctx).ground);
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| self.main_window(ui));
@@ -1813,7 +1908,7 @@ mod tests {
 
     #[test]
     fn control_window_stays_clear_of_the_webcam() {
-        let m = MonitorInfo { handle: 0, name: String::new(), x: 1920, y: 0, w: 1920, h: 1080, scale: 1.0 };
+        let m = MonitorInfo { x: 1920, y: 0, w: 1920, h: 1080, scale: 1.0, ..Default::default() };
         let at = |x: f32, y: f32, w: f32, h: f32| Some(Rect::from_min_size(pos2(x, y), vec2(w, h)));
         assert_eq!(control_place(&m, None, false, None), pos2(3368.0, 384.0));
         assert_eq!(control_place(&m, None, true, None), pos2(3368.0, 336.0));
@@ -1821,7 +1916,7 @@ mod tests {
         // Nowhere is enough room: the usual place, in front of the webcam.
         assert_eq!(control_place(&m, None, false, at(1920.0, 0.0, 1920.0, 1080.0)), pos2(3368.0, 384.0));
         // Another display is always better, even if it is small.
-        let other = MonitorInfo { handle: 0, name: String::new(), x: 0, y: 0, w: 1280, h: 720, scale: 1.25 };
+        let other = MonitorInfo { x: 0, y: 0, w: 1280, h: 720, scale: 1.25, ..Default::default() };
         let p = control_place(&m, Some(&other), false, None);
         assert_eq!(p, pos2(355.0, 50.0));
     }

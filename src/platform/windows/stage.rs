@@ -359,7 +359,7 @@ mod tests {
         let image = |c: [u8; 3]| Arc::new(RgbaImage::from_pixel(size.0, size.1, image::Rgba([c[0], c[1], c[2], 255])));
         let icon = IconImage { w: 8, h: 8, rgba: [255, 0, 0, 255].repeat(64) };
         let mut cfg = SessionConfig {
-            monitor: MonitorInfo { handle: 0, name: String::new(), x: 0, y: 0, w: 400, h: 300, scale: 1.0 },
+            monitor: MonitorInfo { x: 0, y: 0, w: 400, h: 300, scale: 1.0, ..Default::default() },
             wallpaper: image([0, 0, 200]),
             label_dark: false,
             label_shadow: false,

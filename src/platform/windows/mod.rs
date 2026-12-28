@@ -4,6 +4,7 @@ mod apps;
 mod audio;
 mod capture;
 mod clock;
+mod display;
 mod filter;
 mod opened;
 mod overlay;
@@ -15,6 +16,7 @@ mod webcam;
 
 pub use apps::{AppEvent, load_apps};
 pub use audio::audio_devices;
+pub use display::monitors;
 pub use session::Session;
 pub use soundcheck::SoundCheck;
 pub use thumbs::Thumbnails;
@@ -25,8 +27,6 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
-use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
@@ -83,45 +83,6 @@ pub fn show_file(path: &std::path::Path) {
     unsafe {
         ShellExecuteW(None, PCWSTR::null(), w!("explorer.exe"), &args, PCWSTR::null(), SW_SHOWNORMAL);
     }
-}
-
-unsafe extern "system" fn on_monitor(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
-    let list = unsafe { &mut *(out.0 as *mut Vec<(bool, MonitorInfo)>) };
-    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    if unsafe { GetMonitorInfoW(m, &mut mi) }.as_bool() {
-        let (mut dx, mut dy) = (96u32, 96u32);
-        let _ = unsafe { GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
-        let r = mi.rcMonitor;
-        list.push((
-            mi.dwFlags & MONITORINFOF_PRIMARY != 0,
-            MonitorInfo {
-                handle: m.0 as isize,
-                name: String::new(),
-                x: r.left,
-                y: r.top,
-                w: r.right - r.left,
-                h: r.bottom - r.top,
-                scale: dx as f32 / 96.0,
-            },
-        ));
-    }
-    BOOL(1)
-}
-
-pub fn monitors() -> Vec<MonitorInfo> {
-    let mut list: Vec<(bool, MonitorInfo)> = Vec::new();
-    unsafe {
-        let _ = EnumDisplayMonitors(None, None, Some(on_monitor), LPARAM(&mut list as *mut _ as isize));
-    }
-    // Primary display first, then left to right.
-    list.sort_by_key(|(primary, m)| (!*primary, m.x, m.y));
-    list.into_iter()
-        .enumerate()
-        .map(|(i, (_, mut m))| {
-            m.name = format!("Display {}", i + 1);
-            m
-        })
-        .collect()
 }
 
 /// Windows that are already open for apps set to `WindowMode::Open`. Order: back to front.

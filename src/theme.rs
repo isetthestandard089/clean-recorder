@@ -308,14 +308,14 @@ pub fn inside(ui: &mut Ui, rect: Rect, margin: Vec2, name: &str) -> Ui {
     ui.new_child(UiBuilder::new().max_rect(rect.shrink2(margin)).id_salt(name).layout(Layout::top_down(Align::Min)))
 }
 
-/// Chosen things lie on a raised tile, the others on a sunken one.
+/// Chosen things lie on a raised tile, the others on a sunken one. Several can be chosen.
 pub fn tile(ui: &mut Ui, size: Vec2, on: bool, name: &str) -> Response {
     let c = palette(ui);
     let (rect, r) = ui.allocate_exact_size(size, Sense::click());
-    r.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), on, name));
+    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), on, name));
     if on {
         raised(ui.painter(), rect, TILE, Height::Button, c.raised);
-        ui.painter().circle_filled(pos2(rect.right() - 16.0, rect.top() + 17.0), 3.5, c.mark);
+        ui.painter().circle_filled(pos2(rect.right() - 16.0, rect.top() + 17.0f32.min(size.y / 2.0)), 3.5, c.mark);
     } else {
         inset(ui.painter(), rect, TILE);
     }

@@ -1,7 +1,7 @@
 //! Shared data types: apps, settings, icon layout.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 /// Name of the app. Change it only here.
@@ -111,9 +111,11 @@ impl AppEntry {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MonitorInfo {
     pub handle: isize,
+    /// Stays the same after a restart and when other displays come or go.
+    pub id: String,
     pub name: String,
     pub x: i32,
     pub y: i32,
@@ -569,7 +571,12 @@ impl WebcamPlace {
 /// A named setup: everything except file name and save location.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Template {
+    /// Number of the first display. Only for older versions, which know no `displays`.
+    #[serde(default)]
     pub monitor: usize,
+    /// `MonitorInfo::id` of the chosen displays. Empty in templates from older versions.
+    #[serde(default)]
+    pub displays: BTreeSet<String>,
     pub wallpaper: Wallpaper,
     pub taskbar: bool,
     pub cursor: bool,
@@ -624,7 +631,10 @@ pub enum Look {
 #[serde(default)]
 pub struct Settings {
     pub look: Look,
+    /// As in `Template`.
     pub monitor: usize,
+    /// As in `Template`. Displays that are not connected stay in here until another choice is made.
+    pub displays: BTreeSet<String>,
     pub wallpaper: Wallpaper,
     pub taskbar: bool,
     pub cursor: bool,
@@ -664,6 +674,7 @@ impl Default for Settings {
         Self {
             look: Look::System,
             monitor: 0,
+            displays: BTreeSet::new(),
             wallpaper: Wallpaper::BuiltIn(0),
             taskbar: false,
             cursor: true,
@@ -693,11 +704,14 @@ impl Default for Settings {
 
 impl Settings {
     pub fn dir() -> PathBuf {
-        dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("Clean Recorder")
+        // The sample data must not get into the real settings.
+        let name = if cfg!(feature = "sample") { "Clean Recorder Sample" } else { "Clean Recorder" };
+        dirs::config_dir().unwrap_or_else(std::env::temp_dir).join(name)
     }
     pub fn to_template(&self) -> Template {
         Template {
             monitor: self.monitor,
+            displays: self.displays.clone(),
             wallpaper: self.wallpaper.clone(),
             taskbar: self.taskbar,
             cursor: self.cursor,
@@ -721,6 +735,7 @@ impl Settings {
 
     pub fn apply_template(&mut self, t: &Template) {
         self.monitor = t.monitor;
+        self.displays = t.displays.clone();
         self.wallpaper = t.wallpaper.clone();
         self.taskbar = t.taskbar;
         self.cursor = t.cursor;
@@ -739,6 +754,62 @@ impl Settings {
         self.fit = t.fit;
         self.section = t.section;
         self.choices = t.choices.clone();
+    }
+
+    /// Whether a template would change nothing.
+    pub fn matches(&self, t: &Template) -> bool {
+        let mut own = self.to_template();
+        // The same display can have another number by now.
+        if !own.displays.is_empty() {
+            own.monitor = t.monitor;
+        }
+        own == *t
+    }
+
+    /// Turns display numbers from older versions into ids. A display that is not connected keeps its
+    /// number, perhaps it comes back.
+    pub fn adopt_displays(&mut self, all: &[MonitorInfo]) {
+        let own = (self.monitor, &mut self.displays);
+        for (number, ids) in self.templates.values_mut().map(|t| (t.monitor, &mut t.displays)).chain([own]) {
+            if ids.is_empty() {
+                ids.extend(all.get(number).map(|m| m.id.clone()));
+            }
+        }
+    }
+
+    /// The chosen displays as places in `all`, which has the main display first. The main display if none
+    /// of them is connected.
+    pub fn chosen_displays(&self, all: &[MonitorInfo]) -> Vec<usize> {
+        let mut list: Vec<usize> = (0..all.len()).filter(|&i| self.displays.contains(&all[i].id)).collect();
+        if list.is_empty() && !all.is_empty() {
+            list.push(0);
+        }
+        list
+    }
+
+    /// How many of the chosen displays are not connected.
+    pub fn missing_displays(&self, all: &[MonitorInfo]) -> usize {
+        match self.displays.len() {
+            0 => (self.monitor >= all.len()) as usize,
+            _ => self.displays.iter().filter(|id| !all.iter().any(|m| m.id == **id)).count(),
+        }
+    }
+
+    /// Displays that are not connected are no longer part of the choice afterwards.
+    pub fn choose_displays(&mut self, all: &[MonitorInfo], list: &[usize]) {
+        self.displays = list.iter().map(|&i| all[i].id.clone()).collect();
+        self.monitor = list.iter().copied().min().unwrap_or(0);
+    }
+
+    /// Adds a display to the choice or removes it. The last one stays.
+    pub fn toggle_display(&mut self, all: &[MonitorInfo], i: usize) {
+        let mut list = self.chosen_displays(all);
+        match list.iter().position(|x| *x == i) {
+            Some(at) if list.len() > 1 => drop(list.remove(at)),
+            Some(_) => {}
+            None => list.push(i),
+        }
+        self.choose_displays(all, &list);
     }
 
     /// The microphone to record, if it is switched on.
@@ -977,6 +1048,81 @@ mod tests {
         assert_eq!(s.output_size(1920, 1080), (1920, 1080));
     }
 
+    /// The main display and others with these ids.
+    fn displays(ids: &[&str]) -> Vec<MonitorInfo> {
+        ids.iter().map(|id| MonitorInfo { id: id.to_string(), w: 1920, h: 1080, scale: 1.0, ..Default::default() }).collect()
+    }
+
+    #[test]
+    fn display_numbers_from_older_versions_become_ids() {
+        let template = |n: usize| {
+            let old = format!(
+                r#"{{"monitor":{n},"wallpaper":{{"BuiltIn":1}},"taskbar":true,"cursor":true,"resolution":"Original",
+                "fps":60,"quality":"High","choices":{{}}}}"#
+            );
+            serde_json::from_str::<Template>(&old).unwrap()
+        };
+        let mut s: Settings = serde_json::from_str(r#"{"monitor":1}"#).unwrap();
+        s.templates.extend([("first".to_string(), template(0)), ("third".to_string(), template(2))]);
+
+        // The second display is not connected: the main one takes its place, but its number is kept.
+        let one = displays(&["a"]);
+        s.adopt_displays(&one);
+        assert_eq!((s.chosen_displays(&one), s.missing_displays(&one)), (vec![0], 1));
+        assert!(s.displays.is_empty() && s.monitor == 1);
+        assert!(s.templates["first"].displays.iter().eq(["a"]));
+
+        let two = displays(&["a", "b"]);
+        s.adopt_displays(&two);
+        assert_eq!((s.chosen_displays(&two), s.missing_displays(&two)), (vec![1], 0));
+        assert_eq!(s.templates["third"], template(2));
+
+        // Now the display is known, wherever it is in the list.
+        assert_eq!(s.chosen_displays(&displays(&["b", "c", "a"])), [0]);
+        // Older versions still find a number in every template.
+        assert!(serde_json::to_string(&s.templates["first"]).unwrap().contains(r#""monitor":0"#));
+    }
+
+    #[test]
+    fn any_number_of_displays_can_be_chosen() {
+        for count in 1..=6 {
+            let ids: Vec<String> = (0..count).map(|i| format!("d{i}")).collect();
+            let all = displays(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+            let mut s = Settings::default();
+            s.adopt_displays(&all);
+            assert_eq!(s.chosen_displays(&all), [0]);
+            (1..count).for_each(|i| s.toggle_display(&all, i));
+            assert_eq!(s.chosen_displays(&all), (0..count).collect::<Vec<_>>());
+            // One after the other off again, but never the last one.
+            (0..count).for_each(|i| s.toggle_display(&all, i));
+            assert_eq!((s.chosen_displays(&all), s.monitor), (vec![count - 1], count - 1));
+        }
+    }
+
+    #[test]
+    fn missing_displays_come_back() {
+        let (both, one) = (displays(&["a", "b", "c"]), displays(&["a", "c"]));
+        let mut s = Settings::default();
+        s.choose_displays(&both, &[1, 2]);
+        s.templates.insert("t".into(), s.to_template());
+        assert!(s.matches(&s.templates["t"]));
+        assert_eq!((s.chosen_displays(&one), s.missing_displays(&one)), (vec![1], 1));
+        // None is left.
+        assert_eq!((s.chosen_displays(&displays(&["a"])), s.missing_displays(&displays(&["a"]))), (vec![0], 2));
+        assert_eq!((s.chosen_displays(&both), s.chosen_displays(&[])), (vec![1, 2], vec![]));
+
+        // Another choice counts from now on. The template still knows all of its displays.
+        s.toggle_display(&one, 0);
+        assert_eq!((s.chosen_displays(&both), s.missing_displays(&one)), (vec![0, 2], 0));
+        let t = s.templates["t"].clone();
+        assert!(!s.matches(&t) && t.displays.iter().eq(["b", "c"]));
+        s.apply_template(&t);
+        assert!(s.matches(&t));
+        // The same displays in another order.
+        s.monitor = 0;
+        assert!(s.matches(&t));
+    }
+
     #[test]
     fn settings_from_older_versions_have_full_volume() {
         let old = r#"{"mic":true,"system_audio":true,"choices":{"x":{"icon":false,"window":"Launchable"}}}"#;
@@ -1056,7 +1202,7 @@ mod tests {
     }
 
     fn second_display() -> MonitorInfo {
-        MonitorInfo { handle: 0, name: String::new(), x: -2560, y: 100, w: 2560, h: 1440, scale: 1.0 }
+        MonitorInfo { x: -2560, y: 100, w: 2560, h: 1440, scale: 1.0, ..Default::default() }
     }
 
     #[test]

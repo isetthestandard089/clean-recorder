@@ -55,10 +55,15 @@ impl Camera {
 }
 
 pub fn monitors() -> Vec<MonitorInfo> {
-    vec![
-        MonitorInfo { handle: 1, name: "Display 1".into(), x: 0, y: 0, w: 2560, h: 1440, scale: 1.25 },
-        MonitorInfo { handle: 2, name: "Display 2".into(), x: 2560, y: 0, w: 1920, h: 1080, scale: 1.0 },
-    ]
+    // Different sizes and scales, one upright, and some left of and above the main display.
+    [(0, 0, 2560, 1440, 1.25), (-1080, -300, 1080, 1920, 1.0), (320, -1080, 1920, 1080, 1.0), (2560, 0, 3840, 2160, 1.5)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (x, y, w, h, scale))| {
+            let n = i + 1;
+            MonitorInfo { handle: n as isize, id: format!("sample.{n}"), name: format!("Display {n}"), x, y, w, h, scale }
+        })
+        .collect()
 }
 
 pub fn load_apps(_extra: Vec<std::path::PathBuf>, _ctx: eframe::egui::Context) -> Receiver<AppEvent> {
