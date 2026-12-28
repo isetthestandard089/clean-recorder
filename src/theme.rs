@@ -776,16 +776,31 @@ pub fn select(ui: &mut Ui, name: &str, width: f32, menu_width: f32, text: &str, 
     r
 }
 
-/// Menu below a button.
+/// Menu below a button. Scrolls only if it does not fit into the window.
 pub fn menu(button: &Response, width: f32, content: impl FnOnce(&mut Ui)) -> bool {
+    menu_with_room(button, width, |ui, room| scroll(ui, room, content))
+}
+
+/// Menu that does not scroll by itself. `content` gets the height there is for it.
+pub fn menu_with_room(button: &Response, width: f32, content: impl FnOnce(&mut Ui, f32)) -> bool {
+    let window = button.ctx.viewport_rect();
+    // Above or below the button, wherever more fits; less gap, frame and a little distance to the edge.
+    let room = (window.bottom() - button.rect.bottom()).max(button.rect.top() - window.top()) - 34.0;
     let shown = egui::Popup::menu(button).gap(6.0).show(|ui| {
-        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing.y = 2.0;
-            content(ui);
-        });
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        content(ui, room.clamp(100.0, 640.0));
     });
     shown.is_some()
+}
+
+/// List that is as high as its content, up to `height`.
+pub fn scroll(ui: &mut Ui, height: f32, content: impl FnOnce(&mut Ui)) {
+    // Without the smallest height a menu would keep the height it had when it was opened first.
+    egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        content(ui);
+    });
 }
 
 /// Line in a menu; a chosen one has a red dot and bold text.
@@ -972,6 +987,32 @@ mod tests {
         // Stops at the end.
         (0..5).for_each(|_| press(Key::ArrowRight, &mut percent, &mut muted));
         assert_eq!(percent, 150);
+    }
+
+    #[test]
+    fn menus_grow_with_their_content() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let height = |count: usize| {
+            let mut found = 0.0;
+            for _ in 0..3 {
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    let area = egui::Area::new("menu".into()).show(ctx, |ui| {
+                        ui.set_width(200.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        scroll(ui, 400.0, |ui| (0..count).for_each(|i| drop(option(ui, false, &format!("Option {i}")))));
+                    });
+                    found = area.response.rect.height();
+                });
+            }
+            found
+        };
+        let few = height(2);
+        assert!((60.0..80.0).contains(&few), "{few}");
+        let more = height(10);
+        assert!((330.0..350.0).contains(&more), "{more}");
+        let many = height(50);
+        assert!((390.0..=410.0).contains(&many), "{many}");
     }
 
     #[test]

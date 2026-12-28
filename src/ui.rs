@@ -334,16 +334,19 @@ impl App {
             None => "Templates".to_string(),
         };
         let button = ui.add(pill(&title).menu().limit(ui.available_width() - 420.0));
-        let open = theme::menu(&button, 250.0, |ui| {
+        let open = theme::menu_with_room(&button, 250.0, |ui, room| {
             if self.settings.templates.is_empty() {
                 ui.label(muted(ui, "No templates saved yet"));
             }
-            let names: Vec<String> = self.settings.templates.keys().cloned().collect();
-            for n in names {
-                if theme::option(ui, current.as_deref() == Some(&n), &n).clicked() {
-                    self.load_template(&n);
+            // Only the names scroll, everything below stays in reach.
+            theme::scroll(ui, room - 120.0, |ui| {
+                let names: Vec<String> = self.settings.templates.keys().cloned().collect();
+                for n in names {
+                    if theme::option(ui, current.as_deref() == Some(&n), &n).clicked() {
+                        self.load_template(&n);
+                    }
                 }
-            }
+            });
             ui.separator();
             if let Some(n) = &current
                 && changed
