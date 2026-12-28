@@ -18,6 +18,7 @@ fn main() -> eframe::Result {
             .with_inner_size([1360.0, 880.0])
             .with_min_inner_size([1060.0, 700.0]),
         centered: true,
+        event_loop_builder: platform::event_loop(),
         ..Default::default()
     };
     eframe::run_native(model::APP_NAME, options, Box::new(|cc| Ok(Box::new(ui::App::new(cc)))))

@@ -30,6 +30,9 @@ pub fn key_name(key: u16) -> String {
 pub fn types_character(s: &Shortcut) -> Option<String> {
     (s.ctrl && s.alt && s.key == 0x51).then(|| "@".into())
 }
+pub fn event_loop() -> Option<eframe::EventLoopBuilderHook> {
+    None
+}
 /// Never reads a key.
 pub struct KeyReader;
 impl KeyReader {

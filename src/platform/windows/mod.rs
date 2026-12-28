@@ -22,7 +22,7 @@ pub use audio::audio_devices;
 pub use capture::{graphics_cards, try_writing};
 pub use display::monitors;
 pub use session::Session;
-pub use shortcuts::{KeyReader, key_name, shortcut_free, types_character};
+pub use shortcuts::{KeyReader, event_loop, key_name, shortcut_free, types_character};
 pub use soundcheck::SoundCheck;
 pub use thumbs::Thumbnails;
 pub use webcam::{Camera, webcams};

@@ -1,16 +1,12 @@
 //! Choosing shortcuts: reads the next keys, names them like the keyboard does, and finds out whether another
 //! program uses them already.
 
-use super::main_window;
 use crate::model::{Pressed, Shortcut};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub fn modifiers(s: &Shortcut) -> HOT_KEY_MODIFIERS {
@@ -75,6 +71,8 @@ struct Keys {
     swallowed: HashSet<u16>,
     /// Were down before. The first of them is the key that has opened this.
     old: HashSet<u16>,
+    /// Released since the last key was pressed.
+    released: HashSet<u16>,
     /// Something was chosen: only waits until all keys are up.
     done: bool,
 }
@@ -83,103 +81,99 @@ impl Keys {
     /// Whether to hold the key back, and what it means.
     fn event(&mut self, key: u16, down: bool) -> (bool, Option<Pressed>) {
         if !down {
-            self.old.remove(&key);
-            return (self.swallowed.remove(&key), None);
+            if self.old.remove(&key) {
+                return (false, None);
+            }
+            if self.swallowed.remove(&key) {
+                self.released.insert(key);
+                return (true, None);
+            }
+            // Released, but never pressed: a shortcut of another program, Windows takes only the pressing away.
+            return (false, if self.done { None } else { self.meaning(key) });
         }
         if self.old.contains(&key) {
             return (false, None);
         }
+        self.released.clear();
         let again = !self.swallowed.insert(key);
         if again || self.done {
             return (true, None);
         }
-        let held = |keys: &[u16]| keys.iter().any(|k| self.swallowed.contains(k) || self.old.contains(k));
+        (true, self.meaning(key))
+    }
+
+    /// With the keys that are down, or were until just now.
+    fn meaning(&self, key: u16) -> Option<Pressed> {
+        let held = |keys: &[u16]| keys.iter().any(|k| [&self.swallowed, &self.released, &self.old].iter().any(|s| s.contains(k)));
         let s = Shortcut { key, ctrl: held(&[0x11, 0xA2, 0xA3]), alt: held(&[0x12, 0xA4, 0xA5]), shift: held(&[0x10, 0xA0, 0xA1]) };
-        let pressed = match key {
+        match key {
             0x5B | 0x5C => Some(Pressed::WindowsKey),
             _ if held(&[0x5B, 0x5C]) => Some(Pressed::WindowsKey),
             0x1B if !(s.ctrl || s.alt || s.shift) => Some(Pressed::Cancel),
             _ if Shortcut::is_modifier(key) => None,
             _ => Some(Pressed::Keys(s)),
-        };
-        (true, pressed)
+        }
     }
 }
 
-struct Hook {
+struct Reader {
     keys: Keys,
     tell: Sender<Pressed>,
     ctx: eframe::egui::Context,
+    /// When the shortcut was chosen. Afterwards only the keys that are still down are held back.
+    ended: Option<Instant>,
 }
 
 thread_local! {
-    static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    static READER: RefCell<Option<Reader>> = const { RefCell::new(None) };
 }
 
-unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
-        let k = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
-        let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        // In another program the keys belong to that one.
-        let ours = unsafe { GetForegroundWindow() } == main_window();
-        let hold = HOOK.with(|h| {
-            let mut h = h.borrow_mut();
-            let Some(h) = h.as_mut().filter(|_| ours || !down) else { return false };
-            let (hold, pressed) = h.keys.event(k.vkCode as u16, down);
-            if let Some(p) = pressed {
-                let _ = h.tell.send(p);
-                h.ctx.request_repaint();
-            }
-            hold
-        });
-        if hold {
-            return LRESULT(1);
-        }
+/// Lets the dialog see the keys before the window gets them, Alt+F4 would close it otherwise. These are only the
+/// messages of our own window: nothing here reads the keyboard of other programs.
+pub fn event_loop() -> Option<eframe::EventLoopBuilderHook> {
+    Some(Box::new(|builder| {
+        winit::platform::windows::EventLoopBuilderExtWindows::with_msg_hook(builder, |msg| hold_back(unsafe { &*(msg as *const MSG) }));
+    }))
+}
+
+/// Whether the window must not get this message.
+fn hold_back(msg: &MSG) -> bool {
+    let down = match msg.message {
+        WM_KEYDOWN | WM_SYSKEYDOWN => true,
+        WM_KEYUP | WM_SYSKEYUP => false,
+        _ => return false,
+    };
+    let key = msg.wParam.0 as u16;
+    // Belongs to an input method or is text without a key.
+    if key == VK_PROCESSKEY.0 || key == VK_PACKET.0 {
+        return false;
     }
-    unsafe { CallNextHookEx(None, code, wp, lp) }
+    READER.with_borrow_mut(|reader| {
+        // A key that is still down would repeat and press something in the window.
+        if reader.as_ref().is_some_and(|r| r.ended.is_some_and(|t| r.keys.swallowed.is_empty() || t.elapsed() > Duration::from_secs(3))) {
+            *reader = None;
+        }
+        let Some(r) = reader else { return false };
+        let (hold, pressed) = r.keys.event(key, down);
+        if let Some(p) = pressed {
+            let _ = r.tell.send(p);
+            r.ctx.request_repaint();
+        }
+        hold
+    })
 }
 
-/// Reads keys only as long as it exists. A hook is needed, because a shortcut of another program never
-/// arrives as a key, and Alt+F4 would close the window.
+/// Reads keys only as long as it exists, and only while our window has the focus. Needs `event_loop`.
 pub struct KeyReader {
     pressed: Receiver<Pressed>,
-    /// Closing it ends the thread.
-    _open: Sender<()>,
 }
 
 impl KeyReader {
     pub fn new(ctx: eframe::egui::Context) -> Self {
         let (tell, pressed) = channel();
-        let (open, closed) = channel::<()>();
-        std::thread::spawn(move || unsafe {
-            let old = (1..=0xFEu16).filter(|k| GetAsyncKeyState(*k as i32) < 0).collect();
-            HOOK.with(|h| *h.borrow_mut() = Some(Hook { keys: Keys { old, ..Default::default() }, tell, ctx }));
-            // The window library asks for raw keys, and then Windows leaves out our own hook while our window has the
-            // focus. Nobody here needs the raw keys, so they stay off.
-            let keyboard = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_REMOVE, hwndTarget: HWND::default() };
-            let _ = RegisterRawInputDevices(&[keyboard], size_of::<RAWINPUTDEVICE>() as u32);
-            let Ok(module) = GetModuleHandleW(None) else { return };
-            let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), Some(module.into()), 0) else { return };
-            let mut ending: Option<Instant> = None;
-            loop {
-                let mut msg = MSG::default();
-                MsgWaitForMultipleObjects(None, false, 20, QS_ALLINPUT);
-                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    DispatchMessageW(&msg);
-                }
-                if ending.is_none() && closed.try_recv() == Err(std::sync::mpsc::TryRecvError::Disconnected) {
-                    ending = Some(Instant::now());
-                    HOOK.with(|h| h.borrow_mut().iter_mut().for_each(|h| h.keys.done = true));
-                }
-                // A key that is still down would repeat and press something in the window.
-                let up = HOOK.with(|h| h.borrow().as_ref().is_none_or(|h| h.keys.swallowed.is_empty()));
-                if ending.is_some_and(|t| up || t.elapsed() > Duration::from_secs(3)) {
-                    break;
-                }
-            }
-            let _ = UnhookWindowsHookEx(hook);
-        });
-        Self { pressed, _open: open }
+        let old = (1..=0xFEu16).filter(|k| unsafe { GetKeyState(*k as i32) } < 0).collect();
+        READER.set(Some(Reader { keys: Keys { old, ..Default::default() }, tell, ctx, ended: None }));
+        Self { pressed }
     }
 
     pub fn next(&self) -> Option<Pressed> {
@@ -187,9 +181,20 @@ impl KeyReader {
     }
 }
 
+impl Drop for KeyReader {
+    fn drop(&mut self) {
+        READER.with_borrow_mut(|reader| {
+            if let Some(r) = reader {
+                (r.keys.done, r.ended) = (true, Some(Instant::now()));
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::WPARAM;
 
     const CTRL: u16 = 0xA2;
     const SHIFT: u16 = 0xA0;
@@ -234,6 +239,40 @@ mod tests {
         let mut k = Keys::default();
         assert_eq!((k.event(CTRL, true).1, k.event(0xA5, true).1), (None, None));
         assert_eq!(k.event(0x51, true).1, Some(Pressed::Keys(Shortcut { ctrl: true, alt: true, ..plain(0x51) })));
+    }
+
+    #[test]
+    fn a_key_another_program_takes_away_is_noticed_when_released() {
+        let taken = Some(Pressed::Keys(Shortcut { ctrl: true, shift: true, ..plain(0x7B) }));
+        let mut k = Keys::default();
+        k.event(0x11, true);
+        k.event(0x10, true);
+        assert_eq!(k.event(0x7B, false), (false, taken));
+        // Ctrl and Shift are released first.
+        for key in [0x11, 0x10] {
+            assert_eq!(k.event(key, false), (true, None));
+        }
+        assert_eq!(k.event(0x7B, false), (false, taken));
+        // They do not count for the next key any more.
+        assert_eq!(k.event(0x74, true), (true, Some(Pressed::Keys(plain(0x74)))));
+        k.done = true;
+        assert_eq!(k.event(0x7B, false), (false, None));
+    }
+
+    #[test]
+    fn only_key_messages_are_held_back_and_only_while_reading() {
+        let msg = |message: u32, key: u16| MSG { message, wParam: WPARAM(key as usize), ..Default::default() };
+        assert!(!hold_back(&msg(WM_KEYDOWN, 0x74)));
+        let reader = KeyReader::new(Default::default());
+        assert!(!hold_back(&msg(WM_MOUSEMOVE, 0x74)) && !hold_back(&msg(WM_KEYDOWN, VK_PROCESSKEY.0)));
+        assert_eq!(reader.next(), None);
+        // Alt+F4 must not close the window.
+        assert!(hold_back(&msg(WM_SYSKEYDOWN, 0x12)) && hold_back(&msg(WM_SYSKEYDOWN, 0x73)));
+        assert_eq!(reader.next(), Some(Pressed::Keys(Shortcut { alt: true, ..plain(0x73) })));
+        drop(reader);
+        // Still down: held back until released, then everything is as before.
+        assert!(hold_back(&msg(WM_SYSKEYDOWN, 0x73)) && hold_back(&msg(WM_SYSKEYUP, 0x73)) && hold_back(&msg(WM_KEYUP, 0x12)));
+        assert!(!hold_back(&msg(WM_SYSKEYDOWN, 0x12)) && !hold_back(&msg(WM_SYSKEYDOWN, 0x73)));
     }
 
     #[test]
