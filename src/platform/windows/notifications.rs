@@ -57,13 +57,18 @@ pub fn profile() -> Option<String> {
     with_quiet_hours(read)
 }
 
-/// Whether Windows has really taken it over: a policy can forbid it.
+/// Whether Windows has really taken it over: a policy can forbid it. If two changes follow within a few
+/// milliseconds, Windows writes the older one again right after the second (measured). So the change counts only
+/// if it is still there after a moment.
 fn set_profile(id: &str) -> bool {
     let wide: Vec<u16> = id.encode_utf16().chain([0]).collect();
     let id = id.to_string();
     with_quiet_hours(move |q| unsafe {
-        q.set_profile(PCWSTR(wide.as_ptr())).ok().ok()?;
-        read(q).filter(|now| *now == id)
+        (0..4).find_map(|_| {
+            q.set_profile(PCWSTR(wide.as_ptr())).ok().ok()?;
+            std::thread::sleep(Duration::from_millis(40));
+            read(q).filter(|now| *now == id)
+        })
     })
     .is_some()
 }
@@ -93,9 +98,12 @@ impl Quiet {
     }
 
     /// Only if it is still as we have set it. Otherwise the user has changed it meanwhile.
-    pub fn restore(&self) {
-        if profile().is_some_and(|now| now == SILENT) {
-            set_profile(&self.old);
+    /// `false`: Windows did not do it, so it has to be tried again later.
+    #[must_use]
+    pub fn restore(&self) -> bool {
+        match profile() {
+            Some(now) if now == SILENT => set_profile(&self.old),
+            now => now.is_some(),
         }
     }
 
@@ -235,14 +243,21 @@ mod tests {
         let Some(q) = Quiet::needed() else { panic!("turn off “Do not disturb” first") };
         assert!(q.turn_on());
         assert_eq!(profile().as_deref(), Some(SILENT));
-        q.restore();
+        assert!(q.restore());
         assert_eq!(profile().as_ref(), Some(&before));
 
         // Changed by the user meanwhile: stays.
         assert!(q.turn_on() && set_profile("Microsoft.QuietHoursProfile.PriorityOnly"));
-        q.restore();
+        assert!(q.restore());
         let kept = profile();
         assert!(set_profile(&before));
         assert_eq!(kept.as_deref(), Some("Microsoft.QuietHoursProfile.PriorityOnly"));
+
+        // On and off again as quickly as possible: Windows writes an older value then, which must not stay.
+        for i in 0..10 {
+            assert!(q.turn_on() && q.restore(), "{i}");
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(profile().as_ref(), Some(&before));
     }
 }

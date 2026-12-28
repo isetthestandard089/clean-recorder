@@ -237,14 +237,18 @@ pub fn recover() {
         if let Some(state) = lines.next().and_then(|l| l.trim().parse().ok()) {
             appbar_state(Some(state));
         }
+        let mut done = true;
         for line in lines {
             if let Some(w) = WorkArea::from_text(line) {
                 w.apply();
             } else if let Some(q) = Quiet::from_text(line) {
-                q.restore();
+                done = q.restore();
             }
         }
-        let _ = std::fs::remove_file(marker());
+        // Otherwise the next start tries again.
+        if done {
+            let _ = std::fs::remove_file(marker());
+        }
     }
 }
 
@@ -322,8 +326,8 @@ impl Desktop {
     /// Turns on "Do not disturb", or puts it back.
     fn set_quiet(&mut self, on: bool) {
         if !on {
-            if let Some(q) = self.quiet.take() {
-                q.restore();
+            if self.quiet.as_ref().is_some_and(Quiet::restore) {
+                self.quiet = None;
                 self.write_marker();
             }
         } else if self.quiet.is_none() {
@@ -425,10 +429,10 @@ impl Drop for Desktop {
             }
         }
         self.restore_order();
-        if let Some(q) = self.quiet.take() {
-            q.restore();
+        // If Windows did not put it back, the note stays, and the next start tries again.
+        if self.quiet.as_ref().is_none_or(Quiet::restore) {
+            let _ = std::fs::remove_file(marker());
         }
-        let _ = std::fs::remove_file(marker());
     }
 }
 
