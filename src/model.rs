@@ -195,6 +195,39 @@ pub fn side_files(video: &std::path::Path) -> [PathBuf; 2] {
     ["microphone.m4a", "apps.m4a"].map(|end| video.with_extension(end))
 }
 
+/// Folder for one audio file per app, next to the video. All videos of a recording share one:
+/// "Name.display-1.mp4" and "Name.display-2.mp4" have "Name.audio".
+pub fn audio_folder(videos: &[PathBuf]) -> PathBuf {
+    match videos {
+        [] => PathBuf::new(),
+        [one] => one.with_extension("audio"),
+        [first, ..] => first.with_extension("").with_extension("audio"),
+    }
+}
+
+/// What is saved besides everything together, for editing. Settings keep it as two switches, see
+/// `Settings::tracks`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tracks {
+    Off,
+    /// As tracks in the video.
+    MicAndApps,
+    /// As files next to the video.
+    EveryApp,
+}
+
+impl Tracks {
+    pub const ALL: [Tracks; 3] = [Tracks::Off, Tracks::MicAndApps, Tracks::EveryApp];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tracks::Off => "Off",
+            Tracks::MicAndApps => "Mic and apps",
+            Tracks::EveryApp => "Every app",
+        }
+    }
+}
+
 /// Shown while recording if separate tracks have to be files of their own, or fail altogether.
 pub const SIDE_FILES_HINT: &str = "This PC cannot put separate tracks into the video. Microphone and apps are saved as .m4a files next to it.";
 pub const LOST_TRACKS_HINT: &str = "Microphone and apps cannot be saved separately. The video itself has all the sound.";
@@ -1193,6 +1226,8 @@ pub struct Template {
     #[serde(default)]
     pub separate_tracks: bool,
     #[serde(default)]
+    pub app_files: bool,
+    #[serde(default)]
     pub webcam: Webcam,
     #[serde(default)]
     pub format: Format,
@@ -1271,8 +1306,12 @@ pub struct Settings {
     pub mic_volume: Volume,
     /// The volume of each app is in `choices`.
     pub pc_volume: Volume,
-    /// Microphone and apps also as audio tracks of their own.
+    /// Microphone and apps also as audio tracks of their own. Read and change it only with `tracks` and
+    /// `set_tracks`. It stays a switch, because version 1.5.0 would lose all settings otherwise.
     pub separate_tracks: bool,
+    /// Together with `separate_tracks`: one file for each app instead. Older versions do not know it and
+    /// make the separate tracks.
+    pub app_files: bool,
     pub webcam: Webcam,
     pub format: Format,
     pub fit: Fit,
@@ -1318,6 +1357,7 @@ impl Default for Settings {
             mic_volume: Volume::default(),
             pc_volume: Volume::default(),
             separate_tracks: false,
+            app_files: false,
             webcam: Webcam::default(),
             format: Format::Display,
             fit: Fit::Whole,
@@ -1359,6 +1399,7 @@ impl Settings {
             mic_volume: self.mic_volume,
             pc_volume: self.pc_volume,
             separate_tracks: self.separate_tracks,
+            app_files: self.app_files,
             webcam: self.webcam.clone(),
             format: self.format,
             fit: self.fit,
@@ -1386,6 +1427,7 @@ impl Settings {
         self.mic_volume = t.mic_volume;
         self.pc_volume = t.pc_volume;
         self.separate_tracks = t.separate_tracks;
+        self.app_files = t.app_files;
         self.webcam = t.webcam.clone();
         self.format = t.format;
         self.fit = t.fit;
@@ -1394,6 +1436,18 @@ impl Settings {
         self.files = t.files;
         self.sections = t.sections.clone();
         self.choices = t.choices.clone();
+    }
+
+    pub fn tracks(&self) -> Tracks {
+        match (self.separate_tracks, self.app_files) {
+            (false, _) => Tracks::Off,
+            (true, false) => Tracks::MicAndApps,
+            (true, true) => Tracks::EveryApp,
+        }
+    }
+
+    pub fn set_tracks(&mut self, t: Tracks) {
+        (self.separate_tracks, self.app_files) = (t != Tracks::Off, t == Tracks::EveryApp);
     }
 
     /// Whether a template would change nothing.
@@ -1579,12 +1633,27 @@ impl Settings {
         self.format.size().unwrap_or_else(|| self.resolution.output_size(w, h))
     }
 
-    /// Estimated megabytes per minute with a lot of motion, all files together; still pictures need far less.
+    /// Estimated megabytes per minute with a lot of motion, all videos together; still pictures need far less.
     pub fn megabytes_per_minute(&self, sizes: &[(u32, u32)]) -> f64 {
         // The audio tracks are always there and need the same space even when they are silent.
-        let tracks = if self.separate_tracks { AUDIO_TRACKS as u32 } else { 1 };
+        let tracks = if self.tracks() == Tracks::MicAndApps { AUDIO_TRACKS as u32 } else { 1 };
         let bits = |&(w, h): &(u32, u32)| (self.quality.bitrate(w, h, self.fps) + tracks * AUDIO_BITRATE) as f64;
         sizes.iter().map(bits).sum::<f64>() * 60.0 / 8.0 / 1e6
+    }
+
+    /// The same for the audio files next to the videos, if every app in the video can be heard. There is
+    /// one set of them, however many videos there are.
+    pub fn audio_megabytes_per_minute(&self, apps: &[AppEntry]) -> f64 {
+        if self.tracks() != Tracks::EveryApp {
+            return 0.0;
+        }
+        let pc = match self.sound_from {
+            _ if !self.system_audio => 0,
+            SoundFrom::All => 1,
+            SoundFrom::Apps => apps.iter().filter(|a| a.audible()).count(),
+        };
+        let files = pc + self.microphone().is_some() as usize;
+        files as f64 * AUDIO_BITRATE as f64 * 60.0 / 8.0 / 1e6
     }
 
     pub fn output_dir(&self) -> PathBuf {
@@ -1614,7 +1683,7 @@ impl Settings {
         let mut list = paths(&name);
         let mut n = 2;
         // All files of a recording have the same number.
-        while list.iter().any(taken) {
+        while list.iter().any(taken) || audio_folder(&list).exists() {
             list = paths(&format!("{name} ({n})"));
             n += 1;
         }
@@ -1899,6 +1968,50 @@ mod tests {
     }
 
     #[test]
+    fn audio_folders_are_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("sr-test-audio-{}", std::process::id()));
+        // A dot in the name is part of it.
+        let s = Settings { folder: Some(dir.clone()), file_name: "Demo v1.2".into(), ..Default::default() };
+        let one = s.next_output(&[]).unwrap();
+        assert_eq!(audio_folder(&one), dir.join("Demo v1.2.audio"));
+        let displays = ["Display 1", "Display 3"];
+        // One folder for all videos.
+        assert_eq!(audio_folder(&s.next_output(&displays).unwrap()), dir.join("Demo v1.2.audio"));
+        std::fs::create_dir_all(dir.join("Demo v1.2.audio")).unwrap();
+        assert_eq!(s.next_output(&[]).unwrap(), [dir.join("Demo v1.2 (2).mp4")]);
+        assert_eq!(s.next_output(&displays).unwrap()[1], dir.join("Demo v1.2 (2).display-3.mp4"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn separate_tracks_from_older_versions_still_load() {
+        // Version 1.5.0 has only the switch.
+        for (old, now) in [(true, Tracks::MicAndApps), (false, Tracks::Off)] {
+            let s: Settings = serde_json::from_str(&format!(r#"{{"separate_tracks":{old}}}"#)).unwrap();
+            assert_eq!(s.tracks(), now);
+            let mut template = serde_json::to_value(Settings::default().to_template()).unwrap();
+            template["separate_tracks"] = old.into();
+            template.as_object_mut().unwrap().remove("app_files").unwrap();
+            let mut s = Settings::default();
+            s.set_tracks(Tracks::EveryApp);
+            s.apply_template(&serde_json::from_value(template).unwrap());
+            assert_eq!(s.tracks(), now);
+        }
+        for t in Tracks::ALL {
+            let mut s = Settings::default();
+            s.set_tracks(t);
+            let json = serde_json::to_value(&s).unwrap();
+            // Still a switch, otherwise older versions could not read any of the settings.
+            assert!(json["separate_tracks"].is_boolean());
+            assert_eq!(serde_json::from_value::<Settings>(json).unwrap().tracks(), t);
+            let mut other = Settings::default();
+            assert_eq!(other.matches(&s.to_template()), t == Tracks::Off);
+            other.apply_template(&s.to_template());
+            assert_eq!(other.tracks(), t);
+        }
+    }
+
+    #[test]
     fn template_restores_everything() {
         let mut s = Settings {
             taskbar: true,
@@ -2088,6 +2201,30 @@ mod tests {
         assert!((more - 2.88).abs() < 0.01, "{more}");
         (s.fps, s.quality) = (30, Quality::Small);
         assert!(s.megabytes_per_minute(&[(1920, 1080)]) < high / 5.0);
+    }
+
+    #[test]
+    fn file_size_counts_every_app() {
+        let app = |id: &str, window| AppEntry { id: id.into(), choice: Choice { window, ..Default::default() }, ..Default::default() };
+        let apps = [app("a", WindowMode::Open), app("b", WindowMode::Launchable), app("c", WindowMode::Off)];
+        let mic = Some(Device { id: "m".into(), name: "Mic".into() });
+        let mut s = Settings { audio: mic, system_audio: true, ..Default::default() };
+        let video = s.megabytes_per_minute(&[(1920, 1080)]);
+        // In files of 192 kbit/s.
+        let files = |s: &Settings| (s.audio_megabytes_per_minute(&apps) / 1.44 * 1000.0).round() / 1000.0;
+        for t in [Tracks::Off, Tracks::MicAndApps] {
+            s.set_tracks(t);
+            assert_eq!(files(&s), 0.0);
+        }
+        s.set_tracks(Tracks::EveryApp);
+        assert_eq!(s.megabytes_per_minute(&[(1920, 1080)]), video, "the video has only one track");
+        assert_eq!(files(&s), 3.0);
+        s.sound_from = SoundFrom::All;
+        assert_eq!(files(&s), 2.0);
+        s.mic = false;
+        assert_eq!(files(&s), 1.0);
+        s.system_audio = false;
+        assert_eq!(files(&s), 0.0);
     }
 
     #[test]
