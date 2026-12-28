@@ -308,21 +308,25 @@ pub fn inside(ui: &mut Ui, rect: Rect, margin: Vec2, name: &str) -> Ui {
     ui.new_child(UiBuilder::new().max_rect(rect.shrink2(margin)).id_salt(name).layout(Layout::top_down(Align::Min)))
 }
 
-/// Chosen things lie on a raised tile, the others on a sunken one. Several can be chosen.
+/// A tile that stays pressed in while it is chosen, with a red dot. Several can be chosen.
 pub fn tile(ui: &mut Ui, size: Vec2, on: bool, name: &str) -> Response {
-    let c = palette(ui);
     let (rect, r) = ui.allocate_exact_size(size, Sense::click());
     r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), on, name));
-    if on {
-        raised(ui.painter(), rect, TILE, Height::Button, c.raised);
-        ui.painter().circle_filled(pos2(rect.right() - 16.0, rect.top() + 17.0f32.min(size.y / 2.0)), 3.5, c.mark);
-    } else {
-        inset(ui.painter(), rect, TILE);
-    }
-    if r.has_focus() {
-        focus(ui.painter(), rect, TILE);
-    }
+    let dot = pos2(rect.right() - 16.0, rect.top() + 17.0f32.min(size.y / 2.0));
+    toggle(ui, &r, rect, TILE, Height::Button, on, dot);
     r
+}
+
+/// Body of a button that stays pressed in while it is on, with a red dot.
+fn toggle(ui: &Ui, r: &Response, rect: Rect, radius: f32, height: Height, on: bool, dot: Pos2) {
+    if !on {
+        return body(ui, r, rect, radius, height);
+    }
+    inset(ui.painter(), rect, radius);
+    ui.painter().circle_filled(dot, 3.5, palette(ui).mark);
+    if r.has_focus() {
+        focus(ui.painter(), rect, radius);
+    }
 }
 
 /// Small picture to choose; the chosen one has a red frame.
@@ -495,13 +499,14 @@ pub struct Pill<'a> {
     text: &'a str,
     small: bool,
     chosen: bool,
+    on: Option<bool>,
     menu: bool,
     width: Option<f32>,
     limit: f32,
 }
 
 pub fn pill(text: &str) -> Pill<'_> {
-    Pill { text, small: false, chosen: false, menu: false, width: None, limit: f32::INFINITY }
+    Pill { text, small: false, chosen: false, on: None, menu: false, width: None, limit: f32::INFINITY }
 }
 
 impl Pill<'_> {
@@ -512,6 +517,11 @@ impl Pill<'_> {
     /// Marked with a red dash like a chosen option.
     pub fn chosen(mut self, on: bool) -> Self {
         self.chosen = on;
+        self
+    }
+    /// Stays pressed in while it is on, with a red dot like a tile.
+    pub fn toggle(mut self, on: bool) -> Self {
+        self.on = Some(on);
         self
     }
     /// With an arrow, because it opens something.
@@ -535,16 +545,24 @@ impl Widget for Pill<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let c = palette(ui);
         let (height, pad, font) = if self.small { (30.0, 13.0, bold(13.0)) } else { (38.0, 18.0, bold(14.5)) };
-        let arrow = if self.menu { 18.0 } else { 0.0 };
+        // Room for the dot also while there is none, so that the button keeps its size.
+        let arrow = if self.menu || self.on.is_some() { 18.0 } else { 0.0 };
         let room = self.width.unwrap_or(self.limit) - 2.0 * pad - arrow;
         let mut job = egui::text::LayoutJob::simple_singleline(self.text.into(), font, c.ink);
         job.wrap = egui::text::TextWrapping::truncate_at_width(room);
         let text = ui.painter().layout_job(job);
         let size = vec2(self.width.unwrap_or(text.size().x + 2.0 * pad + arrow), height);
         let (rect, r) = ui.allocate_exact_size(size, Sense::click());
-        r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), self.text));
-        body(ui, &r, rect, PILL, if self.small { Height::Small } else { Height::Button });
-        let x = if self.menu || self.width.is_some_and(|_| text.elided) { rect.left() + pad } else { rect.center().x - text.size().x / 2.0 };
+        r.widget_info(|| match self.on {
+            Some(on) => WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), on, self.text),
+            None => WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), self.text),
+        });
+        let height = if self.small { Height::Small } else { Height::Button };
+        match self.on {
+            Some(on) => toggle(ui, &r, rect, PILL, height, on, pos2(rect.right() - pad - 2.0, rect.center().y)),
+            None => body(ui, &r, rect, PILL, height),
+        }
+        let x = if self.menu || self.on.is_some() || self.width.is_some_and(|_| text.elided) { rect.left() + pad } else { rect.center().x - text.size().x / 2.0 };
         ui.painter().galley(pos2(x, rect.center().y - text.size().y / 2.0), text, c.ink);
         if self.menu {
             icon(ui.painter(), Icon::Down, pos2(rect.right() - pad - 3.0, rect.center().y), 13.0, c.muted);

@@ -503,11 +503,6 @@ impl FrameLayout {
         }
         Self { src, dst }
     }
-
-    /// Does the display fill the whole video?
-    pub fn covers(&self, out: (u32, u32)) -> bool {
-        self.dst == [0, 0, out.0, out.1]
-    }
 }
 
 /// Largest width and height of a video.
@@ -1445,7 +1440,6 @@ mod tests {
         let (display, out) = ((1920, 1080), (1080, 1920));
         let whole = FrameLayout::new(display, out, Fit::Whole, 0.5);
         assert_eq!(whole, FrameLayout { src: [0, 0, 1920, 1080], dst: [0, 656, 1080, 608] });
-        assert!(!whole.covers(out));
         for (section, x) in [(0.0, 0), (0.5, 656), (1.0, 1312)] {
             let fill = FrameLayout::new(display, out, Fit::Fill, section);
             assert_eq!(fill, FrameLayout { src: [x, 0, 608, 1080], dst: [0, 0, 1080, 1920] });
@@ -1453,7 +1447,7 @@ mod tests {
         // Same shape: nothing is cut off and there is no border, even after rounding.
         for out in [(1920, 1080), (1366, 768)] {
             assert_eq!(FrameLayout::new(display, out, Fit::Fill, 0.0).src, [0, 0, 1920, 1080]);
-            assert!(FrameLayout::new(display, out, Fit::Whole, 0.0).covers(out));
+            assert_eq!(FrameLayout::new(display, out, Fit::Whole, 0.0).dst, [0, 0, out.0, out.1]);
         }
     }
 

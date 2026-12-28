@@ -3,6 +3,9 @@
 
 #[cfg(all(windows, not(feature = "sample")))]
 mod windows;
+// Not needed by the sample data, but always part of the build on Windows.
+#[cfg(all(windows, feature = "sample"))]
+use ::windows as _;
 #[cfg(all(windows, not(feature = "sample")))]
 pub use windows::*;
 

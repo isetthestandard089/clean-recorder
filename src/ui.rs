@@ -1252,7 +1252,7 @@ impl App {
                 caption(ui, "Display");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let all = chosen.len() == count;
-                    if ui.add(pill("All displays").small().chosen(all)).clicked() {
+                    if ui.add(pill("All displays").small().toggle(all)).clicked() {
                         // Once more goes back to the main display.
                         let list: Vec<usize> = (0..if all { 1 } else { count }).collect();
                         self.settings.choose_displays(&self.monitors, &list);
