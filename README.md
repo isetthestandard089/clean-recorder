@@ -16,8 +16,11 @@
 - Separate audio tracks for editing, if you like, or an audio file for every app
 - Ready-made formats for TikTok, Instagram, YouTube and other platforms
 - Control window while recording: duration, pause, stop, add and remove apps, change settings
+- Webcam as a rectangle, with rounded corners or as a circle, mirrored if you like
 - Move, resize, hide and show the webcam while recording, on any display you record
+- No Windows notifications in the video
 - Pause and continue
+- Shortcuts of your choice
 - Light and dark look
 - Choice of the graphics card, if your PC has more than one
 - Templates for setups you use often
@@ -45,7 +48,7 @@ The program is not signed, so Windows may show a warning the first time.
    - **Hidden**: never visible, neither its window nor its icon
 2. Use **Test run** to check everything without recording.
 3. Click **Start recording**. Recording begins after three seconds.
-4. Press **Ctrl+Shift+F8** to pause and to continue, **Ctrl+Shift+F9** to finish.
+4. Press **Ctrl+Shift+F8** to pause and to continue, **Ctrl+Shift+F9** to finish. You can [change the shortcuts](#shortcuts).
 
 ## While recording
 
@@ -54,15 +57,44 @@ The main window turns into a small control window. It is not visible in the vide
 - **Top**: duration, **Pause** and **Stop**
 - **Apps**: add or remove apps. **On launch** starts the app right away or brings its window to the front, **Open** lets you open it yourself, **Hidden** removes it from the video.
 - **Sound**: microphone and PC sound with volume, mute and live level, also for every app in the video. An app you add gets its row by itself.
-- **Settings**: webcam, wallpaper, taskbar and mouse pointer
+- **Settings**: webcam with its shape, wallpaper, taskbar, mouse pointer and notifications
 
 Press **Ctrl+Shift+F6** to hide the control window and to show it again. The recording continues.
 
-Changes apply to the current recording only. Afterwards your setup is as it was before, except for the place and size of the webcam. Displays and their arrangement, format, resolution, frames per second, quality, graphics card and separate audio tracks cannot change during a recording.
+Changes apply to the current recording only. Afterwards your setup is as it was before, except for the place and size of the webcam. Displays and their arrangement, format, resolution, frames per second, quality, graphics card, separate audio tracks and shortcuts cannot change during a recording.
 
 With **Every app**, an app you add gets its own audio file once it is heard, filled up with silence from the start of the video. The file of an app you remove or close goes on silently, and continues if the app comes back.
 
 Save a setup as a **template** to load it again later.
+
+## Shortcuts
+
+| Shortcut | While recording |
+| --- | --- |
+| **Ctrl+Shift+F6** | Hide or show the control window |
+| **Ctrl+Shift+F7** | Hide or show the webcam |
+| **Ctrl+Shift+F8** | Pause and resume |
+| **Ctrl+Shift+F9** | Stop |
+
+Click **Shortcuts** at the top to change them: click one, press the new keys, done. **Esc** cancels, **Remove** leaves one without keys, and **Reset** brings all four back.
+
+![Window with the four shortcuts, each with a button to remove it](docs/shortcuts.png)
+
+- A shortcut is a key together with **Ctrl** or **Alt**, with **Shift** as well if you like, or one of **F1** to **F24** alone. Keys that Windows needs itself, such as **Alt+F4**, and the Windows key are not possible.
+- If another program already uses the keys, you see that right away.
+- **Stop** or the control window always keeps a shortcut. Otherwise you could not get back to a hidden control window.
+- While recording, the keys do only this. A shortcut such as **Ctrl+C** would no longer copy.
+
+The shortcuts belong to your PC and are not part of templates.
+
+## Notifications
+
+With **Hide notifications**, which is on at first, no banner of a Windows notification gets into the video:
+
+- While you record and during a test run, **Do not disturb** of Windows is on. Notifications wait in the notification center, and nothing is lost. Afterwards it is as it was before: if you had it on, it stays on.
+- If a banner appears nevertheless, for example because your organization does not allow the change, the video keeps its last clean picture until the banner is gone. The control window tells you so. The sound of the notification can then be in the video with **All sound**.
+
+Notifications that programs draw themselves are ordinary windows and are kept out like any other window that is not allowed.
 
 ## Several displays
 
@@ -115,10 +147,12 @@ Choose the platform under **Format**, and the video gets the right size:
   - **Only apps in the video**: apps set to **On launch** or **Open**, even while their window is closed. Apps set to **Hidden**, File Explorer and the sounds of Windows itself stay silent. Apps you add or remove while recording are heard or silent from then on.
   - **All sound**: everything Windows plays.
 - **Webcam** adds your camera to the video. Drag it in the preview to move it, drag its round handle to resize it. With several displays it belongs to the one it lies on and moves with it; drag it to any other chosen display. With **One video per display** it is only in the video of its display.
+- The menu of the webcam also has its shape: **Rectangle**, **Rounded** or **Circle**, which shows the middle of the camera picture. **Mirror** flips the picture as in a mirror, in the preview, on the screen and in the video; writing in it is then the wrong way round.
 
 While recording, you see the webcam on your screen and can change it at any time; the video follows immediately:
 
-- Drag it to move it, also to another recorded display, and drag a corner to resize it.
+- Drag it to move it, also to another recorded display, and drag a corner, or the edge of a circle, to resize it.
+- Change its shape and mirror it in the control window. Its middle stays where it is.
 - Press **Ctrl+Shift+F7** or use the switch in the control window to hide it and to show it again. The camera stays on while hidden.
 
 The webcam stays where you put it for the next recording. If the video has a background around the display, the edges of your screen stand for the edges of the video.
@@ -194,7 +228,7 @@ The sound takes about 1.4 MB per minute, with **Mic and apps** about 4.3 MB. Tra
 - Allowed windows stay on their display if it is recorded. Otherwise they are moved to a recorded one.
 - Windows that are not allowed are minimized. Until they are gone, the displays they are on keep their last clean picture in the video.
 - At the end, also of a test run, the apps opened by Clean Recorder or from its desktop and taskbar are closed, like with the X. What was open before stays open, and so does an app that asks whether to save. Apps that keep running in the notification area do so here as well.
-- Everything else comes back at the end. After a crash, start the program once to restore the taskbar.
+- Everything else comes back at the end. After a crash, start the program once to restore the taskbar and the notifications.
 
 ## Known limits
 
@@ -202,7 +236,6 @@ The sound takes about 1.4 MB per minute, with **Mic and apps** about 4.3 MB. Tra
 - With **Every app**, an app that was started by another one, for example a game by its launcher, gets its own file. The launcher itself cannot be separated from it: while the game runs, its sound is only in the video. When an app starts or ends inside of another one, up to about half a second is missing in the file of the outer one.
 - The audio files end early if less than 1 GB is free, so that the video has the rest. The control window tells you so.
 - If an app is heard for the first time right before the end of a long recording, saving takes a few seconds longer.
-- Windows notifications are not hidden. Turn on Do not disturb first.
 - Programs running as administrator cannot be minimized. The video then freezes and the control window shows a message.
 - Videos are at most 4096 pixels wide and high, and very large pictures with several displays may have to be smaller still, because graphics cards refuse them. Everything is then scaled down evenly.
 - Very large recordings, for example several displays in 4K at 60 frames per second, need a fast graphics card.
@@ -211,9 +244,6 @@ The sound takes about 1.4 MB per minute, with **Mic and apps** about 4.3 MB. Tra
 
 Everything described above is already there. These are ideas for later, without dates:
 
-- [ ] Suppress Windows notifications while recording
-- [ ] Round webcam picture, mirrored if you like
-- [ ] Choose your own shortcuts
 - [ ] Remember the position of the control window after closing the program
 - [ ] Signed program and installation with winget
 - [ ] User interface in more languages
@@ -245,6 +275,8 @@ The program is then in `target\release\clean-recorder.exe`.
 | `src/platform/windows/filter.rs` | Decides which windows are visible and which apps are heard |
 | `src/platform/windows/stage.rs` | The clean desktop |
 | `src/platform/windows/session.rs` | Course of a recording |
+| `src/platform/windows/notifications.rs` | Do not disturb while recording, finds banners |
+| `src/platform/windows/shortcuts.rs` | Reads new shortcuts, names of keys |
 | `src/platform/windows/opened.rs` | Closes the apps a recording has opened |
 | `src/platform/windows/capture.rs` | Captures the displays, writes the MP4 files |
 | `src/platform/windows/audio.rs` | Microphone, PC sound, volumes, mixing |
@@ -256,7 +288,7 @@ The program is then in `target\release\clean-recorder.exe`.
 | `src/platform/windows/thumbs.rs` | Live thumbnails in the preview |
 | `src/platform/stub.rs` | Sample data to view the user interface without Windows, or on Windows with `cargo run --features sample` |
 
-To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.6.0`. GitHub then builds the program and prepares a draft release, which you check and publish.
+To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.7.0`. GitHub then builds the program and prepares a draft release, which you check and publish.
 
 Settings and templates are stored in `%APPDATA%\Clean Recorder\settings.json`.
 
