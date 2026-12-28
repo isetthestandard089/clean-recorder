@@ -1140,6 +1140,11 @@ pub struct Template {
     /// How several displays are arranged; shapes without an entry are arranged automatically.
     #[serde(default)]
     pub arrangements: BTreeMap<CanvasShape, SavedArrangement>,
+    #[serde(default)]
+    pub files: Files,
+    /// Like `section`, for each display with `Files::PerDisplay`, by id.
+    #[serde(default)]
+    pub sections: BTreeMap<String, f32>,
     pub choices: BTreeMap<String, Choice>,
 }
 
@@ -1149,6 +1154,25 @@ fn on() -> bool {
 
 fn middle() -> f32 {
     0.5
+}
+
+/// How several displays are saved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Files {
+    #[default]
+    OneVideo,
+    PerDisplay,
+}
+
+impl Files {
+    pub const ALL: [Files; 2] = [Files::OneVideo, Files::PerDisplay];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Files::OneVideo => "One video",
+            Files::PerDisplay => "One video per display",
+        }
+    }
 }
 
 /// Light or dark user interface.
@@ -1193,6 +1217,10 @@ pub struct Settings {
     pub section: f32,
     /// As in `Template`.
     pub arrangements: BTreeMap<CanvasShape, SavedArrangement>,
+    /// Matters only if several displays are chosen.
+    pub files: Files,
+    /// As in `Template`.
+    pub sections: BTreeMap<String, f32>,
     pub choices: BTreeMap<String, Choice>,
     pub templates: BTreeMap<String, Template>,
     /// Most recently loaded or saved template.
@@ -1229,6 +1257,8 @@ impl Default for Settings {
             fit: Fit::Whole,
             section: middle(),
             arrangements: BTreeMap::new(),
+            files: Files::default(),
+            sections: BTreeMap::new(),
             choices: BTreeMap::new(),
             templates: BTreeMap::new(),
             template: None,
@@ -1267,6 +1297,8 @@ impl Settings {
             fit: self.fit,
             section: self.section,
             arrangements: self.arrangements.clone(),
+            files: self.files,
+            sections: self.sections.clone(),
             choices: self.choices.clone(),
         }
     }
@@ -1292,6 +1324,8 @@ impl Settings {
         self.fit = t.fit;
         self.section = t.section;
         self.arrangements = t.arrangements.clone();
+        self.files = t.files;
+        self.sections = t.sections.clone();
         self.choices = t.choices.clone();
     }
 
@@ -1356,7 +1390,27 @@ impl Settings {
         self.audio.as_ref().filter(|_| self.mic)
     }
 
-    /// How these displays get into the video. The webcam belongs to the first one.
+    /// The files of a recording of these displays, still without background. Preview, estimate and recording
+    /// use the same.
+    pub fn videos(&self, displays: &[MonitorInfo]) -> Vec<Video> {
+        let video = |displays: Vec<usize>, layout: VideoLayout| {
+            let size = layout.out;
+            let spec = VideoSpec { size, fps: self.fps, bitrate: self.quality.bitrate(size.0, size.1, self.fps) };
+            Video { displays, layout, background: None, spec }
+        };
+        if self.files == Files::OneVideo || displays.len() < 2 {
+            return vec![video((0..displays.len()).collect(), self.video_layout(displays))];
+        }
+        let each = displays.iter().enumerate().map(|(i, m)| {
+            let display = (m.w as u32, m.h as u32);
+            let out = within_level(self.output_size(display.0, display.1), self.fps);
+            let section = self.sections.get(&m.id).copied().unwrap_or(self.section);
+            video(vec![i], VideoLayout::single(FrameLayout::new(display, out, self.fit, section), out))
+        });
+        each.collect()
+    }
+
+    /// How these displays get into one video. The webcam belongs to the first one.
     pub fn video_layout(&self, displays: &[MonitorInfo]) -> VideoLayout {
         if let [m] = displays {
             let display = (m.w as u32, m.h as u32);
@@ -1439,11 +1493,12 @@ impl Settings {
         self.format.size().unwrap_or_else(|| self.resolution.output_size(w, h))
     }
 
-    /// Estimated megabytes per minute with a lot of motion; still pictures need far less.
-    pub fn megabytes_per_minute(&self, out: (u32, u32)) -> f64 {
+    /// Estimated megabytes per minute with a lot of motion, all files together; still pictures need far less.
+    pub fn megabytes_per_minute(&self, sizes: &[(u32, u32)]) -> f64 {
         // The audio tracks are always there and need the same space even when they are silent.
         let tracks = if self.separate_tracks { AUDIO_TRACKS as u32 } else { 1 };
-        (self.quality.bitrate(out.0, out.1, self.fps) + tracks * AUDIO_BITRATE) as f64 * 60.0 / 8.0 / 1e6
+        let bits = |&(w, h): &(u32, u32)| (self.quality.bitrate(w, h, self.fps) + tracks * AUDIO_BITRATE) as f64;
+        sizes.iter().map(bits).sum::<f64>() * 60.0 / 8.0 / 1e6
     }
 
     pub fn output_dir(&self) -> PathBuf {
@@ -1452,8 +1507,9 @@ impl Settings {
         })
     }
 
-    /// Creates the folder and returns a path that does not overwrite an existing file.
-    pub fn next_output(&self) -> Result<PathBuf, String> {
+    /// Creates the folder and returns paths that do not overwrite an existing file. `displays`: names of the
+    /// displays that get a file each; none for a single file.
+    pub fn next_output(&self, displays: &[&str]) -> Result<Vec<PathBuf>, String> {
         let dir = self.output_dir();
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("The save location {} is not available: {e}", dir.display()))?;
@@ -1461,13 +1517,22 @@ impl Settings {
         if name.is_empty() {
             name = chrono::Local::now().format("Recording %Y-%m-%d %H-%M-%S").to_string();
         }
-        let mut path = dir.join(format!("{name}.mp4"));
+        let paths = |name: &str| -> Vec<PathBuf> {
+            match displays {
+                [] => vec![dir.join(format!("{name}.mp4"))],
+                // "Display 1" becomes "Name.display-1.mp4".
+                _ => displays.iter().map(|d| dir.join(format!("{name}.{}.mp4", d.to_lowercase().replace(' ', "-")))).collect(),
+            }
+        };
+        let taken = |p: &PathBuf| p.exists() || side_files(p).iter().any(|p| p.exists());
+        let mut list = paths(&name);
         let mut n = 2;
-        while path.exists() || side_files(&path).iter().any(|p| p.exists()) {
-            path = dir.join(format!("{name} ({n}).mp4"));
+        // All files of a recording have the same number.
+        while list.iter().any(taken) {
+            list = paths(&format!("{name} ({n})"));
             n += 1;
         }
-        Ok(path)
+        Ok(list)
     }
 
     pub fn load() -> Self {
@@ -1519,6 +1584,32 @@ pub struct StageDisplay {
     pub gone: bool,
 }
 
+/// Size and quality of one file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct VideoSpec {
+    pub size: (u32, u32),
+    pub fps: u32,
+    pub bitrate: u32,
+}
+
+/// One file of a recording: which displays are in it and how.
+#[derive(Clone)]
+pub struct Video {
+    /// Places in the list of the chosen displays, in the order of `layout.places`.
+    pub displays: Vec<usize>,
+    pub layout: VideoLayout,
+    /// Visible wherever no display is; `None` if there is no such place.
+    pub background: Option<std::sync::Arc<image::RgbaImage>>,
+    pub spec: VideoSpec,
+}
+
+impl Video {
+    /// The webcam belongs to the first display.
+    pub fn has_webcam(&self) -> bool {
+        self.displays.contains(&0)
+    }
+}
+
 /// Everything a recording or test run needs. Wallpaper, background, apps, taskbar, mouse pointer and
 /// sound can be changed while it is running.
 #[derive(Clone)]
@@ -1535,16 +1626,20 @@ pub struct SessionConfig {
     /// Cannot change while recording.
     pub separate_tracks: bool,
     pub webcam: Webcam,
-    pub layout: VideoLayout,
-    /// Visible wherever no display is; `None` if there is no such place.
-    pub background: Option<std::sync::Arc<image::RgbaImage>>,
+    /// Never empty. All of them have the same pictures per second, length and sound.
+    pub videos: Vec<Video>,
     pub fps: u32,
-    pub bitrate: u32,
-    /// `None` = test run without recording.
-    pub output: Option<PathBuf>,
+    /// One file for each video; empty for a test run without recording.
+    pub output: Vec<PathBuf>,
 }
 
 impl SessionConfig {
+    /// Where the webcam is on the screen.
+    pub fn webcam_place(&self) -> WebcamPlace {
+        let video = self.videos.iter().find(|v| v.has_webcam()).unwrap_or(&self.videos[0]);
+        video.layout.webcam_place(&self.displays[0].monitor)
+    }
+
     /// The displays that are connected, with their place in the list.
     pub fn connected(&self) -> impl Iterator<Item = (usize, &StageDisplay)> {
         self.displays.iter().enumerate().filter(|(_, d)| !d.gone)
@@ -1574,7 +1669,8 @@ pub enum SessionState {
     Countdown(u32),
     Running { seconds: u64, paused: bool, note: Option<String> },
     Finishing,
-    Done(Result<Option<PathBuf>, String>),
+    /// With the saved files; none after a test run.
+    Done(Result<Vec<PathBuf>, String>),
 }
 
 /// A running window for the preview, coordinates relative to its display (0..1).
@@ -1645,15 +1741,26 @@ mod tests {
     fn never_overwrites() {
         let dir = std::env::temp_dir().join(format!("sr-test-{}", std::process::id()));
         let s = Settings { folder: Some(dir.clone()), file_name: "Demo".into(), ..Default::default() };
-        let a = s.next_output().unwrap();
+        let next = || s.next_output(&[]).unwrap().remove(0);
+        let a = next();
         std::fs::write(&a, b"x").unwrap();
-        let b = s.next_output().unwrap();
+        let b = next();
         assert_eq!(b.file_name().unwrap(), "Demo (2).mp4");
         // Files with separate tracks count as well, even without their video.
         let side = side_files(&b);
         assert_eq!(side[0].file_name().unwrap(), "Demo (2).microphone.m4a");
         std::fs::write(&side[1], b"x").unwrap();
-        assert_eq!(s.next_output().unwrap().file_name().unwrap(), "Demo (3).mp4");
+        assert_eq!(next().file_name().unwrap(), "Demo (3).mp4");
+        // One file for each display. They get a number together, also if only one of them exists.
+        let each = || -> Vec<String> {
+            let list = s.next_output(&["Display 1", "Display 3"]).unwrap();
+            list.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect()
+        };
+        assert_eq!(each(), ["Demo.display-1.mp4", "Demo.display-3.mp4"]);
+        std::fs::write(dir.join("Demo.display-3.mp4"), b"x").unwrap();
+        assert_eq!(each(), ["Demo (2).display-1.mp4", "Demo (2).display-3.mp4"]);
+        std::fs::write(dir.join("Demo (2).display-1.apps.m4a"), b"x").unwrap();
+        assert_eq!(each(), ["Demo (3).display-1.mp4", "Demo (3).display-3.mp4"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1791,11 +1898,9 @@ mod tests {
             sound: SoundConfig::new(&Settings::default(), &[]),
             separate_tracks: false,
             webcam: Webcam::default(),
-            layout: Settings::default().video_layout(&all),
-            background: None,
+            videos: Settings::default().videos(&all),
             fps: 60,
-            bitrate: 1,
-            output: None,
+            output: Vec::new(),
         };
         // The order and displays that were not chosen do not matter.
         assert!(!cfg.follow(&displays(&["other", "c", "b", "a"])));
@@ -1841,13 +1946,13 @@ mod tests {
     #[test]
     fn file_size_follows_the_settings() {
         let mut s = Settings { fps: 60, quality: Quality::High, ..Default::default() };
-        let high = s.megabytes_per_minute((1920, 1080));
+        let high = s.megabytes_per_minute(&[(1920, 1080)]);
         assert!((high - 150.7).abs() < 0.1, "{high}");
         s.separate_tracks = true;
-        let more = s.megabytes_per_minute((1920, 1080)) - high;
+        let more = s.megabytes_per_minute(&[(1920, 1080)]) - high;
         assert!((more - 2.88).abs() < 0.01, "{more}");
         (s.fps, s.quality) = (30, Quality::Small);
-        assert!(s.megabytes_per_minute((1920, 1080)) < high / 5.0);
+        assert!(s.megabytes_per_minute(&[(1920, 1080)]) < high / 5.0);
     }
 
     #[test]
@@ -1919,6 +2024,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_display_can_get_a_file_of_its_own() {
+        for displays in setups() {
+            for format in SHAPES {
+                let mut s = Settings { format, files: Files::PerDisplay, fit: Fit::Fill, ..Default::default() };
+                let videos = s.videos(&displays);
+                assert_eq!(videos.len(), displays.len());
+                assert_eq!(videos.iter().filter(|v| v.has_webcam()).count(), 1);
+                for (i, (v, m)) in videos.iter().zip(&displays).enumerate() {
+                    assert_eq!((&v.displays[..], v.spec.size, v.layout.places.len()), (&[i][..], v.layout.out, 1));
+                    assert_eq!(v.layout.out, format.size().unwrap_or(v.layout.out));
+                    // As if it was the only one, apart from the limits of a video.
+                    let alone = Settings { files: Files::OneVideo, ..s.clone() }.videos(std::slice::from_ref(m)).remove(0);
+                    assert!(alone.layout.out.0.div_ceil(16) * alone.layout.out.1.div_ceil(16) > 34_560 || alone.layout == v.layout);
+                    assert!(v.layout.covers());
+                }
+                // The estimate is for all files together.
+                let sizes: Vec<_> = videos.iter().map(|v| v.layout.out).collect();
+                let sum: f64 = sizes.iter().map(|size| s.megabytes_per_minute(&[*size])).sum();
+                assert!((s.megabytes_per_minute(&sizes) - sum).abs() < 1e-6);
+                s.files = Files::OneVideo;
+                let one = s.videos(&displays);
+                assert_eq!((one.len(), one[0].displays.len()), (1, displays.len()));
+                assert_eq!(one[0].layout, s.video_layout(&displays));
+            }
+        }
+        // Each one has its own visible part.
+        let displays = &setups()[1];
+        let mut s = Settings { format: Format::TikTok, files: Files::PerDisplay, fit: Fit::Fill, ..Default::default() };
+        s.sections.insert(displays[1].id.clone(), 0.0);
+        let left: Vec<u32> = s.videos(displays).iter().map(|v| v.layout.places[0].src[0]).collect();
+        assert_eq!(left, [656, 0]);
+        assert!(Settings::default().matches(&Settings::default().to_template()) && !Settings::default().matches(&s.to_template()));
     }
 
     #[test]

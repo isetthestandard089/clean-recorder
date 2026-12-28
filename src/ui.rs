@@ -49,21 +49,24 @@ struct Scenery {
     /// One for each display.
     images: Vec<Arc<image::RgbaImage>>,
     dark: bool,
-    background: Option<Arc<image::RgbaImage>>,
+    /// One for each video.
+    backgrounds: Vec<Option<Arc<image::RgbaImage>>>,
 }
 
 struct Message {
     text: String,
     error: bool,
     file: Option<PathBuf>,
+    /// The graphics card cannot write a video for each display: offers one video.
+    one_video: bool,
 }
 
 impl Message {
     fn info(t: impl Into<String>) -> Self {
-        Self { text: t.into(), error: false, file: None }
+        Self { text: t.into(), error: false, file: None, one_video: false }
     }
     fn error(t: impl Into<String>) -> Self {
-        Self { text: t.into(), error: true, file: None }
+        Self { text: t.into(), error: true, file: None, one_video: false }
     }
 }
 
@@ -72,10 +75,9 @@ struct Preview {
     /// One for each chosen display.
     textures: Vec<TextureHandle>,
     dark: bool,
-    /// The one of the first display.
-    image: image::RgbaImage,
-    /// Background around the displays and the shape it was made for.
-    backdrop: Option<(TextureHandle, (u32, u32))>,
+    images: Vec<image::RgbaImage>,
+    /// Background around the displays, and the shape and the display it was made for.
+    backdrop: Option<(TextureHandle, ((u32, u32), usize))>,
 }
 
 /// Webcam in the preview; it runs only while no recording needs it.
@@ -132,6 +134,12 @@ pub struct App {
     grab: Option<Grab>,
     /// Earlier arrangements, the latest one last.
     undo: Vec<(CanvasShape, Option<SavedArrangement>)>,
+    /// Id of the display whose file is in the preview, with a video for each display.
+    shown: Option<String>,
+    /// Before the first recording with several files: running test whether the graphics card can write them.
+    trial: Option<(Vec<VideoSpec>, Receiver<bool>)>,
+    /// It can write these.
+    writable: Vec<VideoSpec>,
     /// Display last changed with the keyboard. Several quick steps are undone together.
     nudged: Option<(String, Instant)>,
     session: Option<Session>,
@@ -290,6 +298,9 @@ impl App {
             grab: None,
             undo: Vec::new(),
             nudged: None,
+            shown: None,
+            trial: None,
+            writable: Vec::new(),
             session: None,
             recording: false,
             devices: platform::audio_devices(),
@@ -548,7 +559,7 @@ impl App {
             caption(ui, "Format");
             let before = self.settings.format;
             ui.horizontal(|ui| {
-                let several = self.settings.chosen_displays(&self.monitors).len() > 1;
+                let several = self.arranged();
                 let label = |f: Format| if several && f == Format::Display { "Same as displays" } else { f.label() };
                 theme::select(ui, "Video format", 170.0, 230.0, label(before), |ui| {
                     if theme::option(ui, before == Format::Display, label(Format::Display)).clicked() {
@@ -573,9 +584,9 @@ impl App {
         });
     }
 
-    /// Resolution, or how the display fits into the chosen format. Several displays are always whole.
+    /// Resolution, or how the display fits into the chosen format. Several displays in one video are always whole.
     fn size_picker(&mut self, ui: &mut Ui) {
-        if self.settings.format != Format::Display && self.settings.chosen_displays(&self.monitors).len() > 1 {
+        if self.settings.format != Format::Display && self.arranged() {
             return;
         }
         ui.vertical(|ui| {
@@ -741,6 +752,11 @@ impl App {
         self.events = platform::load_apps(self.settings.extra.clone(), ctx.clone());
     }
 
+    /// Several displays are in one video, so they are arranged instead of filling it.
+    fn arranged(&self) -> bool {
+        self.settings.files == Files::OneVideo && self.settings.chosen_displays(&self.monitors).len() > 1
+    }
+
     /// The chosen displays; the main one is the first if it is among them.
     fn chosen(&self) -> Vec<MonitorInfo> {
         self.settings.chosen_displays(&self.monitors).into_iter().map(|i| self.monitors[i].clone()).collect()
@@ -760,6 +776,9 @@ impl App {
     }
 
     fn displays_changed(&mut self) {
+        if self.msg.one_video {
+            self.msg = Message::info("");
+        }
         self.preview = None;
         self.live_at = None;
         self.dirty = true;
@@ -774,27 +793,34 @@ impl App {
     }
 
     /// Everything a recording needs, from the current settings.
-    fn config(&mut self, output: Option<PathBuf>) -> Result<SessionConfig, String> {
+    fn config(&mut self, output: Vec<PathBuf>) -> Result<SessionConfig, String> {
         let s = &self.settings;
         if self.staged.is_empty() {
             return Err("No display found.".into());
         }
-        let layout = s.video_layout(&self.staged);
-        let out = layout.out;
+        let mut videos = s.videos(&self.staged);
         if self.scenery.as_ref().is_none_or(|x| x.of != s.wallpaper) {
             let sizes: Vec<(u32, u32)> = self.staged.iter().map(|m| (m.w as u32, m.h as u32)).collect();
             let images = wallpaper::render_all(&s.wallpaper, &sizes)?;
             self.scenery = Some(Scenery {
                 of: s.wallpaper.clone(),
                 dark: wallpaper::wants_dark_labels(&images[0]),
-                background: (!layout.covers()).then(|| Arc::new(wallpaper::backdrop(&images[0], out.0, out.1))),
+                backgrounds: videos
+                    .iter()
+                    .map(|v| {
+                        let (w, h) = v.layout.out;
+                        (!v.layout.covers()).then(|| Arc::new(wallpaper::backdrop(&images[v.displays[0]], w, h)))
+                    })
+                    .collect(),
                 images: images.into_iter().map(Arc::new).collect(),
             });
         }
         let scenery = self.scenery.as_ref().expect("was just made");
+        for (v, background) in videos.iter_mut().zip(&scenery.backgrounds) {
+            v.background = background.clone();
+        }
         Ok(SessionConfig {
-            background: scenery.background.clone(),
-            layout,
+            videos,
             sound: SoundConfig::new(s, &self.apps),
             separate_tracks: s.separate_tracks,
             webcam: s.webcam.clone(),
@@ -804,7 +830,6 @@ impl App {
             taskbar: s.taskbar,
             cursor: s.cursor,
             fps: s.fps,
-            bitrate: s.quality.bitrate(out.0, out.1, s.fps),
             output,
             displays: self
                 .staged
@@ -813,6 +838,52 @@ impl App {
                 .map(|(m, image)| StageDisplay { monitor: m.clone(), wallpaper: image.clone(), gone: false })
                 .collect(),
         })
+    }
+
+    fn specs(&self) -> Vec<VideoSpec> {
+        self.settings.videos(&self.chosen()).iter().map(|v| v.spec).collect()
+    }
+
+    /// Whether the graphics card can write all files at the same time. If this is not known yet, it is tried
+    /// out in the background and `follow_trial` starts the recording.
+    fn can_write(&mut self, ctx: &egui::Context) -> bool {
+        let specs = self.specs();
+        if specs.len() < 2 || self.writable == specs {
+            return true;
+        }
+        if self.trial.is_none() {
+            self.msg = Message::info(format!("Checking whether your graphics card can write {} videos at once…", specs.len()));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (list, ctx) = (specs.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(platform::can_write(&list));
+                ctx.request_repaint();
+            });
+            self.trial = Some((specs, rx));
+        }
+        false
+    }
+
+    fn follow_trial(&mut self, ctx: &egui::Context) {
+        let Some((specs, rx)) = &self.trial else { return };
+        let works = match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            answer => answer.unwrap_or(false),
+        };
+        let specs = specs.clone();
+        self.trial = None;
+        self.msg = Message::info("");
+        // Something was changed or opened meanwhile, so nobody waits for the start any more.
+        let waiting = specs == self.specs() && !self.overlay;
+        if works {
+            self.writable = specs;
+            if waiting {
+                self.start(ctx, true);
+            }
+        } else if waiting {
+            let text = format!("Your graphics card cannot write {} videos at once. Use fewer displays or", specs.len());
+            self.msg = Message { one_video: true, ..Message::error(text) };
+        }
     }
 
     fn start(&mut self, ctx: &egui::Context, record: bool) {
@@ -826,8 +897,15 @@ impl App {
             self.msg = Message::error("Choose a webcam or switch it off.");
             return;
         }
+        if record && !self.can_write(ctx) {
+            return;
+        }
         self.scenery = None;
-        let output = if record { self.settings.next_output().map(Some) } else { Ok(None) };
+        let names: Vec<&str> = match self.settings.files {
+            Files::PerDisplay if self.staged.len() > 1 => self.staged.iter().map(|m| m.name.as_str()).collect(),
+            _ => Vec::new(),
+        };
+        let output = if record { self.settings.next_output(&names) } else { Ok(Vec::new()) };
         let cfg = match output.and_then(|o| self.config(o)) {
             Ok(c) => c,
             Err(e) => {
@@ -860,7 +938,7 @@ impl App {
         self.restore = Some((size, pos, max));
         platform::exclude_from_capture(true);
         let webcam = cfg.webcam.on.then(|| {
-            let [x, y, w, h] = cfg.layout.webcam_place(&m).rect(&cfg.webcam, self.camera_aspect).map(|v| v as f32);
+            let [x, y, w, h] = cfg.webcam_place().rect(&cfg.webcam, self.camera_aspect).map(|v| v as f32);
             Rect::from_min_size(pos2(x, y), vec2(w, h))
         });
         let other = self.monitors.iter().find(|x| self.staged.iter().all(|s| s.id != x.id));
@@ -884,7 +962,7 @@ impl App {
         self.session = Some(Session::start(cfg, ctx.clone()));
     }
 
-    fn finish(&mut self, ctx: &egui::Context, result: Result<Option<PathBuf>, String>) {
+    fn finish(&mut self, ctx: &egui::Context, result: Result<Vec<PathBuf>, String>) {
         let webcam = self.session.take().map(|s| s.webcam());
         if let Some((settings, choices)) = self.before.take() {
             if settings.wallpaper != self.settings.wallpaper {
@@ -904,16 +982,17 @@ impl App {
         self.scenery = None;
         self.search.clear();
         self.msg = match result {
-            Ok(Some(p)) => Message {
-                text: format!(
-                    "Saved: {}{}",
-                    p.file_name().unwrap_or_default().to_string_lossy(),
-                    if side_files(&p).iter().all(|f| f.exists()) { ", microphone and apps as .m4a files next to it" } else { "" }
-                ),
-                error: false,
-                file: Some(p),
-            },
-            Ok(None) => Message::info("Test run finished. Nothing was recorded."),
+            Ok(files) if files.is_empty() => Message::info("Test run finished. Nothing was recorded."),
+            Ok(mut files) => {
+                let names: Vec<_> = files.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy()).collect();
+                let side = if side_files(&files[0]).iter().all(|f| f.exists()) { ", microphone and apps as .m4a files next to it" } else { "" };
+                let text = match &names[..] {
+                    [one] => format!("Saved: {one}{side}"),
+                    [first, rest @ ..] => format!("Saved {} videos: {first} and {} more{side}", names.len(), rest.len()),
+                    [] => String::new(),
+                };
+                Message { file: Some(files.swap_remove(0)), ..Message::info(text) }
+            }
             Err(e) => Message::error(e),
         };
         self.saved = self.msg.file.is_some().then(Instant::now);
@@ -959,7 +1038,7 @@ impl App {
         if !std::mem::take(&mut self.dirty) {
             return;
         }
-        match self.config(None) {
+        match self.config(Vec::new()) {
             Ok(cfg) => {
                 if let Some(s) = &mut self.session {
                     s.update(cfg);
@@ -1573,30 +1652,39 @@ impl App {
             return;
         }
         let avail = ui.available_size() - vec2(0.0, 84.0);
-        let layout = self.settings.video_layout(&displays);
-        let (ow, oh) = layout.out;
+        let videos = self.settings.videos(&displays);
+        // With a file for each display, one of them is shown.
+        let at = displays.iter().position(|m| Some(&m.id) == self.shown.as_ref()).unwrap_or(0).min(videos.len() - 1);
+        let video = &videos[at];
+        let (ow, oh) = video.layout.out;
         let aspect = ow as f32 / oh as f32;
         let w = avail.x.min(avail.y * aspect);
         let size = vec2(w, w / aspect);
         let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), size.y), Sense::hover());
         let rect = Rect::from_center_size(outer.center(), size);
-        self.paint_preview(ui, rect, &displays, &layout);
+        self.paint_preview(ui, rect, &displays, video);
         self.paint_saved(ui, rect.center());
 
         // Set in a little, the corners of the card are round.
         let below = Rect::from_min_max(pos2(ui.max_rect().left() + 10.0, outer.bottom() + 10.0), ui.max_rect().max);
         let mut text = below;
         if displays.len() > 1 {
-            // At the right of the two lines at the bottom.
-            let place = Rect::from_min_max(pos2(below.right() - 116.0, below.top() + 32.0), below.right_bottom());
-            let ui = &mut ui.new_child(UiBuilder::new().max_rect(place).id_salt("layout").layout(Layout::right_to_left(Align::Min)));
-            self.layout_menu(ui, &displays);
+            let place = Rect::from_min_max(pos2(below.right() - 194.0, below.top()), below.right_bottom());
+            let ui = &mut ui.new_child(UiBuilder::new().max_rect(place).id_salt("layout").layout(Layout::top_down(Align::Max)));
+            ui.spacing_mut().item_spacing.y = 8.0;
+            self.files_menu(ui);
+            if videos.len() > 1 {
+                self.shown_menu(ui, &displays, at);
+            } else {
+                self.layout_menu(ui, &displays);
+            }
             text.max.x = place.left() - 8.0;
         }
         let ui = &mut ui.new_child(UiBuilder::new().max_rect(text).id_salt("details").layout(Layout::top_down(Align::Min)));
         ui.spacing_mut().item_spacing.y = 3.0;
         // As high as the button, so that the text next to it is centered.
         ui.spacing_mut().interact_size.y = if self.msg.file.is_some() { 30.0 } else { 18.0 };
+        let mut one_video = false;
         ui.horizontal_wrapped(|ui| {
             let missing: Vec<&str> = self
                 .apps
@@ -1617,10 +1705,18 @@ impl App {
             {
                 platform::show_file(&p);
             }
+            one_video = self.msg.one_video && ui.add(pill("One video").small()).clicked();
+            let tiny = |(p, m): (&FrameLayout, &MonitorInfo)| p.dst[2] * 3 < m.w as u32;
+            if video.displays.len() > 1 && video.layout.places.iter().zip(&displays).any(tiny) {
+                ui.label(muted(ui, "Very small displays: try “One video per display”."));
+            }
             if !missing.is_empty() {
                 ui.label(muted(ui, format!("Opens when you start: {}", missing.join(", "))));
             }
         });
+        if one_video {
+            self.choose_files(Files::OneVideo);
+        }
         let format = match self.settings.format {
             Format::Display => String::new(),
             f => format!("{}, ", f.label()),
@@ -1633,15 +1729,55 @@ impl App {
         };
         ui.spacing_mut().interact_size.y = 18.0;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(size_text(self.settings.megabytes_per_minute((ow, oh)))).font(bold(13.0)))
-                .on_hover_text("Estimated for a lot of motion");
+            let sizes: Vec<(u32, u32)> = videos.iter().map(|v| v.layout.out).collect();
+            let files = if sizes.len() > 1 { format!(" in {} files", sizes.len()) } else { String::new() };
+            let text = size_text(self.settings.megabytes_per_minute(&sizes)) + &files;
+            ui.label(RichText::new(text).font(bold(13.0))).on_hover_text("Estimated for a lot of motion");
             ui.label(muted(ui, "Less with little motion"));
         });
         let tracks = if self.settings.separate_tracks { ", separate audio tracks" } else { "" };
-        let what = if let [m] = &displays[..] { m.name.clone() } else { format!("{} displays", displays.len()) };
+        let what = if let [i] = video.displays[..] { displays[i].name.clone() } else { format!("{} displays", displays.len()) };
         let details = format!("{what}, {format}{ow} × {oh}, {} fps, MP4 {sound}{tracks}", self.settings.fps);
         let details = muted(ui, details);
-        ui.add(egui::Label::new(details).truncate());
+        // The offer above needs the room.
+        if !self.msg.one_video {
+            ui.add(egui::Label::new(details).truncate());
+        }
+    }
+
+    fn choose_files(&mut self, files: Files) {
+        self.settings.files = files;
+        self.picked = None;
+        self.live_at = None;
+        self.dirty = true;
+        if self.msg.one_video {
+            self.msg = Message::info("");
+        }
+    }
+
+    /// One video with all displays, or one for each.
+    fn files_menu(&mut self, ui: &mut Ui) {
+        let now = self.settings.files;
+        let button = ui.add(pill(now.label()).small().menu());
+        theme::menu(&button, 210.0, |ui| {
+            for files in Files::ALL {
+                if theme::option(ui, files == now, files.label()).clicked() {
+                    self.choose_files(files);
+                }
+            }
+        });
+    }
+
+    /// Which file is in the preview, with a video for each display.
+    fn shown_menu(&mut self, ui: &mut Ui, displays: &[MonitorInfo], at: usize) {
+        let button = ui.add(pill(&displays[at].name).small().menu()).on_hover_text("The video in the preview");
+        theme::menu(&button, 150.0, |ui| {
+            for (i, m) in displays.iter().enumerate() {
+                if theme::option(ui, i == at, &m.name).clicked() {
+                    self.shown = Some(m.id.clone());
+                }
+            }
+        });
     }
 
     /// Ready-made layouts, and what can be done with the display that was clicked.
@@ -1897,20 +2033,22 @@ impl App {
         theme::icon(&p, Icon::Check, middle.center(), 42.0, c.accent);
     }
 
-    /// Shows the finished video; `canvas` has its shape.
-    fn paint_preview(&mut self, ui: &mut Ui, canvas: Rect, displays: &[MonitorInfo], layout: &VideoLayout) {
+    /// Shows a finished video; `canvas` has its shape. `all`: the chosen displays.
+    fn paint_preview(&mut self, ui: &mut Ui, canvas: Rect, all: &[MonitorInfo], video: &Video) {
+        let layout = &video.layout;
+        let displays: Vec<MonitorInfo> = video.displays.iter().map(|&i| all[i].clone()).collect();
+        let displays = &displays[..];
         if self.preview.is_none() {
             // Longer side 1280, and less for many displays.
-            let longest = if displays.len() > 2 { 800.0 } else { 1280.0 };
+            let longest = if all.len() > 2 { 800.0 } else { 1280.0 };
             let size = |m: &MonitorInfo| {
                 let k = longest / m.w.max(m.h) as f32;
                 ((m.w as f32 * k) as u32, (m.h as f32 * k) as u32)
             };
-            match wallpaper::render_all(&self.settings.wallpaper, &displays.iter().map(size).collect::<Vec<_>>()) {
-                Ok(mut images) => {
+            match wallpaper::render_all(&self.settings.wallpaper, &all.iter().map(size).collect::<Vec<_>>()) {
+                Ok(images) => {
                     let textures = images.iter().enumerate().map(|(i, img)| texture(ui.ctx(), &format!("preview{i}"), img)).collect();
-                    let image = images.remove(0);
-                    self.preview = Some(Preview { textures, dark: wallpaper::wants_dark_labels(&image), image, backdrop: None });
+                    self.preview = Some(Preview { textures, dark: wallpaper::wants_dark_labels(&images[0]), images, backdrop: None });
                 }
                 Err(e) => {
                     self.msg = Message::error(e);
@@ -1923,10 +2061,10 @@ impl App {
         let Some(preview) = &mut self.preview else { return };
         let out = layout.out;
         if !layout.covers() || self.grab.is_some() {
-            let shape = (out.0 / 8, out.1 / 8);
-            if preview.backdrop.as_ref().is_none_or(|b| b.1 != shape) {
-                let img = wallpaper::backdrop(&preview.image, shape.0, shape.1);
-                preview.backdrop = Some((texture(ui.ctx(), "backdrop", &img), shape));
+            let (shape, of) = ((out.0 / 8, out.1 / 8), video.displays[0]);
+            if preview.backdrop.as_ref().is_none_or(|b| b.1 != (shape, of)) {
+                let img = wallpaper::backdrop(&preview.images[of], shape.0, shape.1);
+                preview.backdrop = Some((texture(ui.ctx(), "backdrop", &img), (shape, of)));
             }
             if let Some((t, _)) = &preview.backdrop {
                 egui::Image::new(t).paint_at(ui, canvas);
@@ -1948,9 +2086,12 @@ impl App {
             })
             .collect();
         if let ([m], [place]) = (displays, &layout.places[..]) {
-            self.drag_section(ui, canvas, place, m, places[0].0.width() / m.w as f32);
+            self.drag_section(ui, canvas, place, m, places[0].0.width() / m.w as f32, all.len() > 1);
         }
         let several = displays.len() > 1;
+        if !several {
+            self.grab = None;
+        }
         let per_point = self.settings.arrangement(displays).size.0 / canvas.width() as f64;
         if several {
             let visible: Vec<Rect> = places.iter().map(|p| p.1).collect();
@@ -1966,13 +2107,20 @@ impl App {
         let webcam_area = if several { places[0].1 } else { Rect::from_min_size(canvas.min + vec2(x, y), vec2(w, h)) };
         let webcam_out = (layout.webcam[2], layout.webcam[3]);
         // Windows draws live thumbnails on top of everything, so they must not touch any of this.
-        let mut above: Vec<Rect> = self.webcam_rect(webcam_area, webcam_out).into_iter().collect();
+        let webcam = video.has_webcam();
+        let mut above: Vec<Rect> = self.webcam_rect(webcam_area, webcam_out).filter(|_| webcam).into_iter().collect();
         if let Some(i) = displays.iter().position(|m| several && Some(&m.id) == self.picked.as_ref()) {
             let handle = |(left, top)| Rect::from_center_size(corner(places[i].1, left, top), Vec2::splat(2.0 * HANDLE));
             above.extend([(true, true), (false, true), (true, false), (false, false)].map(handle));
             above.push(name_tag(places[i].1));
         }
-        let live = self.update_live(ui, &places, &layout.order, &above, displays);
+        // By their place in the list of all displays. Of those in other videos nothing is visible.
+        let mut everywhere = vec![(Rect::from_min_size(egui::Pos2::ZERO, Vec2::splat(1.0)), Rect::from_min_size(egui::Pos2::ZERO, Vec2::ZERO)); all.len()];
+        for (&i, place) in video.displays.iter().zip(&places) {
+            everywhere[i] = *place;
+        }
+        let order: Vec<usize> = layout.order.iter().map(|&k| video.displays[k]).collect();
+        let live = self.update_live(ui, &everywhere, &order, &above, all);
         // If the video adapts, a display can be dragged out of it and is then above everything else.
         let outside = self.grab.as_ref().map(|g| g.display).filter(|&i| !canvas.expand(1.0).contains_rect(places[i].1));
         let id = ui.id();
@@ -1987,10 +2135,12 @@ impl App {
             let on = above.as_mut().filter(|_| outside == Some(i)).unwrap_or(&mut *ui);
             let mut child = on.new_child(UiBuilder::new().max_rect(canvas).id_salt(("display", i)));
             child.set_clip_rect(on.clip_rect().intersect(visible));
-            self.paint_display(&mut child, i, whole, &displays[i], live);
+            self.paint_display(&mut child, video.displays[i], whole, &displays[i], live);
         }
         let on = above.as_mut().unwrap_or(&mut *ui);
-        self.paint_webcam(on, webcam_area, webcam_out);
+        if webcam {
+            self.paint_webcam(on, webcam_area, webcam_out);
+        }
         if several {
             let visible: Vec<Rect> = places.iter().map(|p| p.1).collect();
             self.paint_handles(on, id, canvas, displays, &visible, per_point);
@@ -1998,8 +2148,9 @@ impl App {
         ui.painter().rect_stroke(canvas, CornerRadius::ZERO, line(1.0, palette(ui).muted.gamma_multiply(0.5)), StrokeKind::Outside);
     }
 
-    /// With "Fill", dragging the preview chooses which part of the display is visible.
-    fn drag_section(&mut self, ui: &mut Ui, canvas: Rect, layout: &FrameLayout, m: &MonitorInfo, scale: f32) {
+    /// With "Fill", dragging the preview chooses which part of the display is visible. `own`: only for this
+    /// display, the others have files of their own.
+    fn drag_section(&mut self, ui: &mut Ui, canvas: Rect, layout: &FrameLayout, m: &MonitorInfo, scale: f32, own: bool) {
         let free = vec2(m.w as f32 - layout.src[2] as f32, m.h as f32 - layout.src[3] as f32) * scale;
         if free.max_elem() < 1.0 {
             return;
@@ -2007,7 +2158,11 @@ impl App {
         let r = ui.interact(canvas, ui.id().with("section"), Sense::DRAG).on_hover_cursor(egui::CursorIcon::Grab);
         let r = r.on_hover_text("Drag to choose the visible part");
         let moved = if free.x >= free.y { r.drag_delta().x / free.x } else { r.drag_delta().y / free.y };
-        self.settings.section = (self.settings.section - moved).clamp(0.0, 1.0);
+        if moved != 0.0 {
+            let all = self.settings.section;
+            let section = if own { self.settings.sections.entry(m.id.clone()).or_insert(all) } else { &mut self.settings.section };
+            *section = (*section - moved).clamp(0.0, 1.0);
+        }
         self.dirty |= r.drag_stopped();
     }
 
@@ -2229,6 +2384,11 @@ impl eframe::App for App {
 
         if self.monitors_at.elapsed() > Duration::from_secs(1) {
             self.update_monitors();
+        }
+        self.follow_trial(ctx);
+        if self.session.is_some() {
+            ctx.request_repaint();
+            return;
         }
         self.update_camera(ctx);
         let frame = Frame::new().fill(palette_of(ctx).ground);

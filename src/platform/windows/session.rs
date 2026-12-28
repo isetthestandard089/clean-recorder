@@ -514,7 +514,7 @@ fn raise(w: HWND) {
     }
 }
 
-fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Result<Option<PathBuf>, String> {
+fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Result<Vec<PathBuf>, String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -533,8 +533,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
     // Starting a webcam takes a moment, so use the countdown for it.
     shared.webcam.sync();
     let open_overlay = |cfg: &SessionConfig| {
-        let m = &cfg.displays[0].monitor;
-        Overlay::open(cfg.layout.webcam_place(m), shared.webcam.clone(), m.scale)
+        Overlay::open(cfg.webcam_place(), shared.webcam.clone(), cfg.displays[0].monitor.scale)
     };
     let mut overlay = open_overlay(&cfg);
 
@@ -575,7 +574,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_HOTKEY {
                     match msg.wParam.0 as i32 {
-                        HotKeys::PAUSE if cfg.output.is_some() && begin.elapsed() >= countdown => {
+                        HotKeys::PAUSE if !cfg.output.is_empty() && begin.elapsed() >= countdown => {
                             shared.pause.fetch_xor(true, Ordering::Relaxed);
                         }
                         HotKeys::WEBCAM if shared.webcam.get().device.is_none() => {
@@ -606,7 +605,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
                 match &overlay {
                     _ if cfg.displays[0].gone => overlay = None,
                     Some(o) => {
-                        o.set_place(cfg.layout.webcam_place(&cfg.displays[0].monitor));
+                        o.set_place(cfg.webcam_place());
                         o.raise();
                     }
                     None => overlay = open_overlay(&cfg),
@@ -722,27 +721,27 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
         let t = begin.elapsed();
         if t < countdown {
             if stop {
-                break Ok(None);
+                break Ok(Vec::new());
             }
             let left = 3 - t.as_secs() as u32;
             set_state(shared, ctx, SessionState::Countdown(left));
             continue;
         }
-        let Some(output) = &cfg.output else {
+        if cfg.output.is_empty() {
             if stop {
-                break Ok(None);
+                break Ok(Vec::new());
             }
             let seconds = (t - countdown).as_secs();
             let note = note.as_ref().map(|n| n.0.clone()).or_else(|| shared.webcam.error().filter(|_| shared.webcam.get().on));
             set_state(shared, ctx, SessionState::Running { seconds, paused: false, note });
             continue;
-        };
+        }
         let rec = recorder.get_or_insert_with(|| {
             let control = Arc::new(capture::Control { levels: shared.levels.clone(), ..Default::default() });
             let progress = Arc::new(Mutex::new(capture::Progress::default()));
-            let (c, f, s, p, path) = (cfg.clone(), filter.clone(), control.clone(), progress.clone(), output.clone());
+            let (c, f, s, p) = (cfg.clone(), filter.clone(), control.clone(), progress.clone());
             let webcam = shared.webcam.clone();
-            let thread = std::thread::spawn(move || capture::record(&c, &path, &f, &webcam, &s, &p));
+            let thread = std::thread::spawn(move || capture::record(&c, &f, &webcam, &s, &p));
             Recorder { control, progress, thread }
         });
         rec.control.pause.store(shared.pause.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -756,7 +755,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
                 wait();
             }
             break match rec.thread.join() {
-                Ok(Ok(())) => Ok(Some(output.clone())),
+                Ok(Ok(())) => Ok(cfg.output.clone()),
                 Ok(Err(e)) => Err(e),
                 Err(_) => Err("The recording stopped because of an internal error.".into()),
             };
@@ -835,11 +834,9 @@ mod tests {
             sound: SoundConfig::new(&Settings::default(), &[]),
             separate_tracks: false,
             webcam: Webcam::default(),
-            layout: Settings::default().video_layout(&display::monitors()),
-            background: None,
+            videos: Settings::default().videos(&display::monitors()),
             fps: 60,
-            bitrate: 1,
-            output: None,
+            output: Vec::new(),
         };
         let state = || {
             let areas: Vec<_> = display::monitors().iter().map(|m| WorkArea::of(handle(m)).unwrap()).collect();

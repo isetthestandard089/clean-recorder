@@ -7,11 +7,11 @@ use super::audio::{self, Block, Channel, Input, Mixer, Packet, Recorder};
 use super::clock::Clock;
 use super::filter::{Filter, Program};
 use super::webcam::{CameraFrame, LiveWebcam};
-use crate::model::{ALL_SOUND_HINT, AUDIO_BITRATE, AUDIO_TRACKS, AppSound, FrameLayout, LOST_TRACKS_HINT, Levels, MonitorInfo, SIDE_FILES_HINT, SessionConfig, SoundConfig, SoundFrom, VideoLayout, Volumes, Webcam, side_files};
+use crate::model::{ALL_SOUND_HINT, AUDIO_BITRATE, AUDIO_TRACKS, AppSound, FrameLayout, LOST_TRACKS_HINT, Levels, MonitorInfo, SIDE_FILES_HINT, SessionConfig, SoundConfig, SoundFrom, Video, VideoLayout, VideoSpec, Volumes, Webcam, side_files};
 use image::RgbaImage;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::cell::Cell;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
-use windows::Win32::System::Com::STREAM_SEEK_SET;
+use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
@@ -467,9 +467,9 @@ struct Composer {
 
 impl Composer {
     /// `displays`: picture and size of each display, in the order of the layout.
-    fn new(gpu: &Gpu, displays: &[(&ID3D11Texture2D, (u32, u32))], cfg: &SessionConfig) -> Res<Self> {
-        let out = cfg.layout.out;
-        let background = match &cfg.background {
+    fn new(gpu: &Gpu, displays: &[(&ID3D11Texture2D, (u32, u32))], video: &Video) -> Res<Self> {
+        let (out, fps) = (video.layout.out, video.spec.fps);
+        let background = match &video.background {
             Some(img) if img.dimensions() == out => {
                 let t = gpu.texture(out.0, out.1)?;
                 upload_image(gpu, &t, img);
@@ -482,12 +482,12 @@ impl Composer {
             background,
             displays: displays
                 .iter()
-                .zip(&cfg.layout.places)
-                .map(|((picture, size), place)| DisplayLayer::new(gpu, picture, *size, place, cfg.fps))
+                .zip(&video.layout.places)
+                .map(|((picture, size), place)| DisplayLayer::new(gpu, picture, *size, place, fps))
                 .collect::<Res<_>>()?,
             webcam: None,
-            layout: cfg.layout.clone(),
-            fps: cfg.fps,
+            layout: video.layout.clone(),
+            fps,
         })
     }
 
@@ -567,17 +567,26 @@ struct Writer {
     hint: Cell<Option<&'static str>>,
 }
 
+/// A file in memory, for trying something out.
+fn file_in_memory() -> windows::core::Result<(IStream, IMFByteStream)> {
+    unsafe {
+        let memory = SHCreateMemStream(None).ok_or(E_OUTOFMEMORY)?;
+        let bytes = MFCreateMFByteStreamOnStream(&memory)?;
+        Ok((memory, bytes))
+    }
+}
+
 /// Whether Windows can put several audio tracks into one file. Microsoft documents only one, so this is
 /// tried out in memory: a problem at the end of a recording would cost the whole video.
 fn can_separate_tracks() -> bool {
     static CAN: OnceLock<bool> = OnceLock::new();
     let attempt = || unsafe {
-        let memory = SHCreateMemStream(None).ok_or(E_OUTOFMEMORY)?;
+        let (memory, bytes) = file_in_memory()?;
         let mut attrs = None;
         MFCreateAttributes(&mut attrs, 1)?;
         let attrs = attrs.ok_or(E_FAIL)?;
         attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
-        let sink = MFCreateSinkWriterFromURL(None, &MFCreateMFByteStreamOnStream(&memory)?, &attrs)?;
+        let sink = MFCreateSinkWriterFromURL(None, &bytes, &attrs)?;
         let tracks = (0..AUDIO_TRACKS).map(|_| add_audio(&sink)).collect::<windows::core::Result<Vec<u32>>>()?;
         sink.BeginWriting()?;
         for t in tracks {
@@ -676,11 +685,11 @@ fn pcm_type() -> windows::core::Result<IMFMediaType> {
 }
 
 impl Writer {
-    /// `inside`: the file can hold several audio tracks.
-    fn start(gpu: &Gpu, path: &Path, cfg: &SessionConfig, inside: bool) -> windows::core::Result<Self> {
-        let tracks = if cfg.separate_tracks && inside { AUDIO_TRACKS } else { 1 };
-        let mut w = first_that_works(tracks, |hardware, tracks| Self::new(gpu, path, cfg, hardware, tracks))?;
-        if cfg.separate_tracks && w.audio.len() < AUDIO_TRACKS {
+    /// `separate`: with tracks of their own for microphone and apps; `inside`: the file can hold them.
+    fn start(gpu: &Gpu, path: &Path, spec: VideoSpec, separate: bool, inside: bool) -> windows::core::Result<Self> {
+        let tracks = if separate && inside { AUDIO_TRACKS } else { 1 };
+        let mut w = first_that_works(tracks, |hardware, tracks| Self::new(gpu, Some(path), spec, hardware, tracks))?;
+        if separate && w.audio.len() < AUDIO_TRACKS {
             let files = side_files(path);
             match files.iter().map(|p| audio_file(p)).collect() {
                 Ok(list) => {
@@ -696,10 +705,10 @@ impl Writer {
         Ok(w)
     }
 
-    /// `tracks`: number of audio tracks.
-    fn new(gpu: &Gpu, path: &Path, cfg: &SessionConfig, hardware: bool, tracks: usize) -> windows::core::Result<Self> {
+    /// `path`: `None` for a file in memory; `tracks`: number of audio tracks.
+    fn new(gpu: &Gpu, path: Option<&Path>, spec: VideoSpec, hardware: bool, tracks: usize) -> windows::core::Result<Self> {
         unsafe {
-            let (w, h) = cfg.layout.out;
+            let (w, h) = spec.size;
             let mut token = 0;
             let mut manager = None;
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
@@ -713,14 +722,20 @@ impl Writer {
             // Video and audio come from one thread; throttling would make them block each other.
             attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
             attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &manager)?;
-            let sink = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &attrs)?;
+            let sink = match path {
+                Some(p) => MFCreateSinkWriterFromURL(&HSTRING::from(p.as_os_str()), None, &attrs)?,
+                None => {
+                    attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
+                    MFCreateSinkWriterFromURL(None, &file_in_memory()?.1, &attrs)?
+                }
+            };
 
             let video_type = |sub: &GUID| -> windows::core::Result<IMFMediaType> {
                 let t = MFCreateMediaType()?;
                 t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
                 t.SetGUID(&MF_MT_SUBTYPE, sub)?;
                 t.SetUINT64(&MF_MT_FRAME_SIZE, pair(w, h))?;
-                t.SetUINT64(&MF_MT_FRAME_RATE, pair(cfg.fps, 1))?;
+                t.SetUINT64(&MF_MT_FRAME_RATE, pair(spec.fps, 1))?;
                 t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pair(1, 1))?;
                 t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
                 t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
@@ -730,7 +745,7 @@ impl Writer {
                 Ok(t)
             };
             let out = video_type(&MFVideoFormat_H264)?;
-            out.SetUINT32(&MF_MT_AVG_BITRATE, cfg.bitrate)?;
+            out.SetUINT32(&MF_MT_AVG_BITRATE, spec.bitrate)?;
             out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
             let video = sink.AddStream(&out)?;
             let nv12 = video_type(&MFVideoFormat_NV12)?;
@@ -759,14 +774,18 @@ impl Writer {
         }
     }
 
-    fn write_frame(&self, conv: &Converter, n: u64, fps: u32) -> Res<bool> {
+    /// Room for the next picture; `None` if the encoder cannot keep up.
+    fn room(&self) -> Res<Option<IMFSample>> {
+        match unsafe { self.frames.AllocateSample() } {
+            Ok(s) => Ok(Some(s)),
+            Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => Ok(None),
+            Err(e) => Err(e).ctx("Cannot write the video"),
+        }
+    }
+
+    fn write_frame_into(&self, sample: IMFSample, conv: &Converter, n: u64, fps: u32) -> Res<()> {
         let what = "Cannot write the video";
         unsafe {
-            let sample = match self.frames.AllocateSample() {
-                Ok(s) => s,
-                Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => return Ok(false),
-                Err(e) => return Err(e).ctx(what),
-            };
             let buf = sample.GetBufferByIndex(0).ctx(what)?;
             let dx: IMFDXGIBuffer = buf.cast().ctx(what)?;
             let mut raw = std::ptr::null_mut();
@@ -779,8 +798,7 @@ impl Writer {
             let t = |k: u64| (k * 10_000_000 / fps as u64) as i64;
             sample.SetSampleTime(t(n)).ctx(what)?;
             sample.SetSampleDuration(t(n + 1) - t(n)).ctx(what)?;
-            self.sink.WriteSample(self.video, &sample).ctx(what)?;
-            Ok(true)
+            self.sink.WriteSample(self.video, &sample).ctx(what)
         }
     }
 
@@ -815,6 +833,76 @@ impl Writer {
         }
         Ok(())
     }
+}
+
+/// Writes picture `n` into all files, or into none if one of them has no room: they must stay equally long
+/// and show the same moment at the same time. Returns whether it was written.
+fn write_frames<'a>(files: impl Iterator<Item = (&'a Writer, &'a Converter)>, n: u64, fps: u32) -> Res<bool> {
+    let mut list = Vec::new();
+    for (writer, conv) in files {
+        let Some(sample) = writer.room()? else { return Ok(false) };
+        list.push((writer, conv, sample));
+    }
+    for (writer, conv, sample) in list {
+        writer.write_frame_into(sample, conv, n, fps)?;
+    }
+    Ok(true)
+}
+
+/// Tries out in memory whether the graphics card can write all these videos at the same time and fast enough.
+/// Takes about a second. Many cards limit the number of videos.
+pub fn can_write(specs: &[VideoSpec]) -> bool {
+    const WARM_UP: u64 = 30;
+    const FRAMES: u64 = 90;
+    const PATIENCE: Duration = Duration::from_secs(8);
+    let attempt = || -> Res<bool> {
+        let _rt = Runtime::new()?;
+        let gpu = Gpu::new()?;
+        let begin = Instant::now();
+        let mut files = Vec::new();
+        for spec in specs {
+            if begin.elapsed() > PATIENCE {
+                return Ok(false);
+            }
+            let (w, h) = spec.size;
+            let picture = gpu.texture(w, h)?;
+            // Stripes with some detail, so that the encoder has something to do.
+            let line: Vec<u8> = (0..w + h).flat_map(|i| [(i * 37 % 251) as u8, (i / 7 * 29 % 251) as u8, (i / 31 * 83 % 251) as u8, 255]).collect();
+            let pixels: Vec<u8> = (0..h as usize).flat_map(|y| line[y * 4..][..w as usize * 4].iter().copied()).collect();
+            gpu.upload(&picture, w as usize, h as usize, &pixels);
+            let conv = Converter::new(&gpu, &picture, (w, h), [0, 0, w, h], (w, h), spec.fps, Colors::Video)?;
+            files.push((Writer::new(&gpu, None, *spec, true, 1).ctx("Cannot start the video encoder")?, conv));
+        }
+        let fps = specs.first().map_or(60, |s| s.fps);
+        let per_frame = (audio::RATE / fps) as u64;
+        let silence = vec![0; per_frame as usize * audio::BLOCK];
+        // A little faster than needed, a recording has more to do than this.
+        let enough = Duration::from_secs_f64(FRAMES as f64 / (fps as f64 * 1.2));
+        let mut warm = None;
+        let mut n = 0;
+        while n < WARM_UP + FRAMES {
+            if n == WARM_UP {
+                warm.get_or_insert_with(Instant::now);
+            }
+            if begin.elapsed() > PATIENCE || warm.is_some_and(|t| t.elapsed() > enough) {
+                return Ok(false);
+            }
+            if write_frames(files.iter().map(|(w, c)| (w, c)), n, fps)? {
+                for (w, _) in &files {
+                    write_pcm(&w.sink, w.audio[0], n * per_frame, &silence).ctx("Cannot write the audio")?;
+                }
+                n += 1;
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        // Some cards report only at the end that there were too many.
+        for (w, _) in files {
+            unsafe { w.sink.Finalize() }.ctx("Cannot finish the video file")?;
+        }
+        Ok(true)
+    };
+    attempt().unwrap_or(false)
 }
 
 /// The boxes in a part of an MP4: name and content. Nothing if the file is damaged.
@@ -1182,8 +1270,9 @@ impl Sound {
         }
     }
 
-    fn write(&mut self, writer: &Writer, rest: bool) -> Res<()> {
-        self.next(rest).map_or(Ok(()), |p| writer.write_audio(&p))
+    /// The same sound for every file.
+    fn write<'a>(&mut self, mut writers: impl Iterator<Item = &'a Writer>, rest: bool) -> Res<()> {
+        self.next(rest).map_or(Ok(()), |p| writers.try_for_each(|w| w.write_audio(&p)))
     }
 
     fn finish(&mut self) {
@@ -1231,9 +1320,46 @@ impl Track {
     }
 }
 
+/// One file while it is being recorded.
+struct Film {
+    /// Without it, the only display goes straight to the encoder: no webcam and no border.
+    composer: Option<Composer>,
+    conv: Converter,
+    writer: Writer,
+}
+
+impl Film {
+    fn compose(gpu: &Gpu, screens: &[Screen], video: &Video) -> Res<(Converter, Composer)> {
+        let pictures: Vec<_> = video.displays.iter().map(|&i| (&screens[i].clean, screens[i].source.size)).collect();
+        let composer = Composer::new(gpu, &pictures, video)?;
+        Ok((composer.converter(gpu)?, composer))
+    }
+
+    /// `webcam`: it is switched on. `separate`: only one file needs the .m4a files next to it.
+    fn open(gpu: &Gpu, path: &Path, screens: &[Screen], video: &Video, webcam: bool, separate: bool, inside: bool) -> Res<Self> {
+        let (conv, composer) = if video.displays.len() > 1 || webcam && video.has_webcam() || !video.layout.covers() {
+            let (conv, composer) = Self::compose(gpu, screens, video)?;
+            (conv, Some(composer))
+        } else {
+            let s = &screens[video.displays[0]];
+            (Converter::new(gpu, &s.clean, s.source.size, video.layout.places[0].src, video.layout.out, video.spec.fps, Colors::Video)?, None)
+        };
+        let writer = Writer::start(gpu, path, video.spec, separate, inside).ctx("Cannot start the video encoder")?;
+        Ok(Self { composer, conv, writer })
+    }
+}
+
+/// "Name.mp4", or all names if there are several.
+fn names(paths: &[PathBuf]) -> String {
+    match paths {
+        [one] => one.display().to_string(),
+        _ => paths.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy()).collect::<Vec<_>>().join(", "),
+    }
+}
+
+/// Records all videos of `cfg` into the files of `cfg.output`.
 pub fn record(
     cfg: &SessionConfig,
-    path: &Path,
     filter: &Arc<Filter>,
     webcam: &LiveWebcam,
     control: &Control,
@@ -1243,21 +1369,32 @@ pub fn record(
     let gpu = Gpu::new()?;
     let mut screens = cfg.displays.iter().map(|d| Screen::open(&gpu, &d.monitor, cfg.cursor)).collect::<Res<Vec<_>>>()?;
     let several = screens.len() > 1;
-    let mut cfg = cfg.clone();
-    let compose = |screens: &[Screen], cfg: &SessionConfig| {
-        let pictures: Vec<_> = screens.iter().map(|s| (&s.clean, s.source.size)).collect();
-        Composer::new(&gpu, &pictures, cfg)
-    };
-    // One display without webcam and border goes straight to the encoder.
-    let mut composer = if several || webcam.get().on || !cfg.layout.covers() { Some(compose(&screens, &cfg)?) } else { None };
-    let mut conv = match &composer {
-        Some(c) => c.converter(&gpu)?,
-        None => Converter::new(&gpu, &screens[0].clean, screens[0].source.size, cfg.layout.places[0].src, cfg.layout.out, cfg.fps, Colors::Video)?,
-    };
+    let mut videos = cfg.videos.clone();
     let clock = Arc::new(Clock::default());
     let mut sound = Sound::open(&cfg.sound, &clock, filter)?;
     sound.mixer.separate = cfg.separate_tracks;
-    let writer = Writer::start(&gpu, path, &cfg, cfg.separate_tracks && can_separate_tracks()).ctx("Cannot start the video encoder")?;
+    let remove = || {
+        for p in &cfg.output {
+            let _ = std::fs::remove_file(p);
+            if cfg.separate_tracks {
+                side_files(p).iter().for_each(|p| drop(std::fs::remove_file(p)));
+            }
+        }
+    };
+    let inside = cfg.separate_tracks && can_separate_tracks();
+    let on = webcam.get().on;
+    let mut films = Vec::new();
+    for (i, (video, path)) in cfg.videos.iter().zip(&cfg.output).enumerate() {
+        // The sound is the same in every file. If it needs files next to it, once is enough.
+        match Film::open(&gpu, path, &screens, video, on, cfg.separate_tracks && (inside || i == 0), inside) {
+            Ok(f) => films.push(f),
+            Err(e) => {
+                drop(films);
+                remove();
+                return Err(e);
+            }
+        }
+    }
 
     let opened = Instant::now();
     let mut started = false;
@@ -1269,12 +1406,14 @@ pub fn record(
         if let Some(new) = control.update.lock().unwrap().take() {
             screens.iter().for_each(|s| s.source.show_cursor(new.cursor));
             sound.change(&new.sound);
-            if let (Some(c), Some(img)) = (&composer, &new.background)
-                && !cfg.background.as_ref().is_some_and(|old| Arc::ptr_eq(old, img))
-            {
-                c.set_background(&gpu, img);
+            for ((film, old), new) in films.iter().zip(&videos).zip(&new.videos) {
+                if let (Some(c), Some(img)) = (&film.composer, &new.background)
+                    && !old.background.as_ref().is_some_and(|old| Arc::ptr_eq(old, img))
+                {
+                    c.set_background(&gpu, img);
+                }
             }
-            cfg = new;
+            videos = new.videos;
         }
         if let Some(v) = control.volumes.lock().unwrap().take() {
             sound.set_volumes(v);
@@ -1343,23 +1482,22 @@ pub fn record(
         } else {
             clock.run(now);
             started = true;
-            if picture.is_some() && composer.is_none() {
-                match compose(&screens, &cfg).and_then(|c| Ok((c.converter(&gpu)?, c))) {
-                    Ok((v, c)) => (conv, composer) = (v, Some(c)),
-                    Err(e) => {
-                        result = Err(e);
-                        break;
-                    }
-                }
-            }
             let changed: Vec<bool> = screens.iter_mut().map(|s| std::mem::take(&mut s.changed)).collect();
-            let drawn = composer.as_mut().map_or(Ok(()), |c| c.run(&gpu, &changed, picture.as_ref().map(|(w, f)| (w, f))));
-            if let Err(e) = drawn.and_then(|_| writer.write_frame(&conv, n, cfg.fps)) {
+            let drawn = films.iter_mut().zip(&videos).try_for_each(|(film, video)| {
+                let picture = picture.as_ref().filter(|_| video.has_webcam()).map(|(w, f)| (w, f));
+                if picture.is_some() && film.composer.is_none() {
+                    let (conv, composer) = Film::compose(&gpu, &screens, video)?;
+                    (film.conv, film.composer) = (conv, Some(composer));
+                }
+                let changed: Vec<bool> = video.displays.iter().map(|&i| changed[i]).collect();
+                film.composer.as_mut().map_or(Ok(()), |c| c.run(&gpu, &changed, picture))
+            });
+            if let Err(e) = drawn.and_then(|_| write_frames(films.iter().map(|f| (&f.writer, &f.conv)), n, cfg.fps)) {
                 result = Err(e);
                 break;
             }
         }
-        if let Err(e) = sound.write(&writer, false) {
+        if let Err(e) = sound.write(films.iter().map(|f| &f.writer), false) {
             result = Err(e);
             break;
         }
@@ -1369,7 +1507,8 @@ pub fn record(
             *control.levels.lock().unwrap() = Some(sound.levels());
         }
         let position = clock.position(Instant::now()).unwrap_or(0.0);
-        let hints: Vec<&str> = [sound.hint(), writer.hint.get()].into_iter().flatten().collect();
+        let writing = films.iter().find_map(|f| f.writer.hint.get());
+        let hints: Vec<&str> = [sound.hint(), writing].into_iter().flatten().collect();
         let hint = (!hints.is_empty()).then(|| hints.join(" "));
         *progress.lock().unwrap() = Progress { seconds: position as u64, paused, note: note.or_else(|| sound.error()), hint };
         if paused {
@@ -1387,21 +1526,19 @@ pub fn record(
     clock.pause(Instant::now());
     sound.finish();
     if started {
-        let _ = sound.write(&writer, true);
+        let _ = sound.write(films.iter().map(|f| &f.writer), true);
     }
     drop(screens);
     if !started {
         // Without a single frame there is no usable file.
-        drop(writer);
-        let _ = std::fs::remove_file(path);
-        if cfg.separate_tracks {
-            side_files(path).iter().for_each(|p| drop(std::fs::remove_file(p)));
-        }
+        drop(films);
+        remove();
         return result.and(Err("The recording was stopped before the first frame arrived.".into()));
     }
-    let done = writer.finish(path);
+    // Each file is finished, even if there is a problem with another one.
+    let done = films.into_iter().zip(&cfg.output).map(|(f, path)| f.writer.finish(path)).fold(Ok(()), |all: Res<()>, one| all.and(one));
     match (result, done) {
-        (Err(e), Ok(())) => Err(format!("{e}. What was recorded until then is in {}.", path.display())),
+        (Err(e), Ok(())) => Err(format!("{e}. What was recorded until then is in {}.", names(&cfg.output))),
         (Err(e), Err(_)) | (Ok(()), Err(e)) => Err(e),
         (Ok(()), Ok(())) => Ok(()),
     }
@@ -1427,11 +1564,20 @@ mod tests {
             sound: SoundConfig { microphone: None, system_audio: true, sound_from: SoundFrom::All, volumes: Volumes::default() },
             separate_tracks: false,
             webcam: Webcam::default(),
-            layout: VideoLayout::single(FrameLayout::new(display, out, fit, 0.0), out),
-            background: Some(Arc::new(image::RgbaImage::from_pixel(out.0, out.1, image::Rgba([0, 0, 200, 255])))),
+            videos: vec![Video {
+                displays: vec![0],
+                layout: VideoLayout::single(FrameLayout::new(display, out, fit, 0.0), out),
+                background: Some(Arc::new(image::RgbaImage::from_pixel(out.0, out.1, image::Rgba([0, 0, 200, 255])))),
+                spec: VideoSpec { size: out, fps: 60, bitrate: 8_000_000 },
+            }],
             fps: 60,
-            bitrate: 8_000_000,
-            output: None,
+            output: Vec::new(),
+        }
+    }
+
+    impl Writer {
+        fn write_frame(&self, conv: &Converter, n: u64, fps: u32) -> Res<bool> {
+            write_frames([(self, conv)].into_iter(), n, fps)
         }
     }
 
@@ -1480,7 +1626,7 @@ mod tests {
         let webcam = Webcam { on: true, x: 1.0, y: 1.0, size: 0.5, ..Default::default() };
 
         let cfg = config(Format::TikTok, Fit::Whole);
-        let mut c = Composer::new(&gpu, &[(&d, (1920, 1080))], &cfg).unwrap();
+        let mut c = Composer::new(&gpu, &[(&d, (1920, 1080))], &cfg.videos[0]).unwrap();
         c.run(&gpu, &[true], Some((&webcam, &frame(1)))).unwrap();
         for (x, y, want) in [
             (540, 100, blue),
@@ -1514,7 +1660,7 @@ mod tests {
         assert!(near(pixel(&gpu, &c.canvas, 100, 662), green));
 
         // The left part fills the video, so nothing of the red half is visible.
-        let mut c = Composer::new(&gpu, &[(&d, (1920, 1080))], &config(Format::TikTok, Fit::Fill)).unwrap();
+        let mut c = Composer::new(&gpu, &[(&d, (1920, 1080))], &config(Format::TikTok, Fit::Fill).videos[0]).unwrap();
         c.run(&gpu, &[true], None).unwrap();
         for (x, y) in [(2, 2), (1077, 2), (2, 1917), (1077, 1917)] {
             assert!(near(pixel(&gpu, &c.canvas, x, y), green));
@@ -1543,31 +1689,31 @@ mod tests {
         let pictures: Vec<_> = displays.iter().zip(colors).map(|(m, c)| plain(&gpu, m.w as u32, m.h as u32, c)).collect();
         for format in [Format::Display, Format::TikTok, Format::InstagramFeed, Format::Square, Format::YouTube] {
             let mut cfg = config(format, Fit::Whole);
-            cfg.layout = Settings { format, ..Default::default() }.video_layout(&displays);
-            let out = cfg.layout.out;
-            cfg.background = Some(Arc::new(image::RgbaImage::from_pixel(out.0, out.1, image::Rgba([0, 0, 200, 255]))));
+            cfg.videos[0].layout = Settings { format, ..Default::default() }.video_layout(&displays);
+            let out = cfg.videos[0].layout.out;
+            cfg.videos[0].background = Some(Arc::new(image::RgbaImage::from_pixel(out.0, out.1, image::Rgba([0, 0, 200, 255]))));
             let list: Vec<_> = pictures.iter().zip(&displays).map(|(t, m)| (t, (m.w as u32, m.h as u32))).collect();
-            let mut c = Composer::new(&gpu, &list, &cfg).unwrap();
+            let mut c = Composer::new(&gpu, &list, &cfg.videos[0]).unwrap();
             let webcam = Webcam { on: true, x: 1.0, y: 1.0, size: 0.3, ..Default::default() };
             c.run(&gpu, &[true; 3], Some((&webcam, &frame(1)))).unwrap();
-            let camera = cfg.layout.webcam_rect(&webcam, 16.0 / 9.0);
+            let camera = cfg.videos[0].layout.webcam_rect(&webcam, 16.0 / 9.0);
             let inside = |r: [u32; 4], x: u32, y: u32| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3];
             let expected = |x: u32, y: u32| {
-                let shown = cfg.layout.places.iter().position(|p| inside(p.dst, x, y));
+                let shown = cfg.videos[0].layout.places.iter().position(|p| inside(p.dst, x, y));
                 if inside(camera, x, y) { pink } else { shown.map_or(blue, |i| colors[i]) }
             };
             // Both sides of every edge.
-            for [x, y, w, h] in cfg.layout.places.iter().map(|p| p.dst).chain([camera]) {
+            for [x, y, w, h] in cfg.videos[0].layout.places.iter().map(|p| p.dst).chain([camera]) {
                 let (mx, my) = (x + w / 2, y + h / 2);
                 for (px, py) in [(x, my), (x.wrapping_sub(1), my), (x + w - 1, my), (x + w, my), (mx, y), (mx, y.wrapping_sub(1)), (mx, y + h - 1), (mx, y + h)] {
                     if px < out.0 && py < out.1 {
                         let (got, want) = (pixel(&gpu, &c.canvas, px, py), expected(px, py));
-                        assert!(near(got, want), "{format:?} {px},{py}: {got:?} instead of {want:?}, {:?}", cfg.layout);
+                        assert!(near(got, want), "{format:?} {px},{py}: {got:?} instead of {want:?}, {:?}", cfg.videos[0].layout);
                     }
                 }
             }
             // Only the display with a new picture is drawn again.
-            let [x, y, w, h] = cfg.layout.places[1].dst;
+            let [x, y, w, h] = cfg.videos[0].layout.places[1].dst;
             gpu.upload(&pictures[1], 2560, 1440, &[220, 220, 220, 255].repeat(2560 * 1440));
             c.run(&gpu, &[true, false, true], None).unwrap();
             assert!(near(pixel(&gpu, &c.canvas, x + w / 2, y + h / 2), colors[1]));
@@ -1605,23 +1751,23 @@ mod tests {
                 a.settle();
                 s.arrange(&displays, &a);
                 let mut cfg = config(format, Fit::Whole);
-                cfg.layout = s.video_layout(&displays);
-                assert_eq!(cfg.layout.order[2], front);
-                let out = cfg.layout.out;
-                cfg.background = Some(Arc::new(image::RgbaImage::from_pixel(out.0, out.1, image::Rgba([0, 0, 200, 255]))));
-                let mut c = Composer::new(&gpu, &list, &cfg).unwrap();
+                cfg.videos[0].layout = s.video_layout(&displays);
+                assert_eq!(cfg.videos[0].layout.order[2], front);
+                let out = cfg.videos[0].layout.out;
+                cfg.videos[0].background = Some(Arc::new(image::RgbaImage::from_pixel(out.0, out.1, image::Rgba([0, 0, 200, 255]))));
+                let mut c = Composer::new(&gpu, &list, &cfg.videos[0]).unwrap();
                 c.run(&gpu, &[true; 3], None).unwrap();
                 let inside = |r: [u32; 4], x: u32, y: u32| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3];
                 let expected = |x: u32, y: u32| {
-                    let shown = cfg.layout.order.iter().rev().find(|&&i| inside(cfg.layout.places[i].dst, x, y));
+                    let shown = cfg.videos[0].layout.order.iter().rev().find(|&&i| inside(cfg.videos[0].layout.places[i].dst, x, y));
                     shown.map_or([0, 0, 200], |&i| colors[i])
                 };
                 let mut covered = 0;
                 for x in (0..12).map(|k| (2 * k + 1) * out.0 / 24) {
                     for y in (0..12).map(|k| (2 * k + 1) * out.1 / 24) {
-                        covered += (cfg.layout.places.iter().filter(|p| inside(p.dst, x, y)).count() > 1) as u32;
+                        covered += (cfg.videos[0].layout.places.iter().filter(|p| inside(p.dst, x, y)).count() > 1) as u32;
                         let (got, want) = (pixel(&gpu, &c.canvas, x, y), expected(x, y));
-                        assert!(near(got, want), "{format:?} {x},{y}: {got:?} instead of {want:?}, {:?}", cfg.layout);
+                        assert!(near(got, want), "{format:?} {x},{y}: {got:?} instead of {want:?}, {:?}", cfg.videos[0].layout);
                     }
                 }
                 assert!(covered > 5, "{format:?}: they do not overlap");
@@ -1639,10 +1785,10 @@ mod tests {
         let gpu = Gpu::new().unwrap();
         let mut cfg = config(Format::Square, Fit::Whole);
         cfg.sound.system_audio = false;
-        let mut c = Composer::new(&gpu, &[(&display(&gpu), (1920, 1080))], &cfg).unwrap();
+        let mut c = Composer::new(&gpu, &[(&display(&gpu), (1920, 1080))], &cfg.videos[0]).unwrap();
         let conv = c.converter(&gpu).unwrap();
         let path = dir.join("Sound.mp4");
-        let writer = Writer::new(&gpu, &path, &cfg, true, 1).or_else(|_| Writer::new(&gpu, &path, &cfg, false, 1)).unwrap();
+        let writer = Writer::new(&gpu, Some(&path), cfg.videos[0].spec, true, 1).or_else(|_| Writer::new(&gpu, Some(&path), cfg.videos[0].spec, false, 1)).unwrap();
         let clock = Arc::new(Clock::default());
         let mut sound = Sound::open(&cfg.sound, &clock, &Arc::new(Filter::new(&[]))).unwrap();
         let _tone = audio::tests::Tone::play();
@@ -1655,7 +1801,7 @@ mod tests {
             clock.run(Instant::now());
             c.run(&gpu, &[true], None).unwrap();
             writer.write_frame(&conv, n, 60).unwrap();
-            sound.write(&writer, false).unwrap();
+            sound.write([&writer].into_iter(), false).unwrap();
             assert_eq!(sound.error(), None);
             seen.push(sound.tracks.iter().any(|t| matches!(t.state, Sounding::On(_))));
             let due = clock.due((n + 1) as f64 / 60.0).unwrap();
@@ -1663,7 +1809,7 @@ mod tests {
         }
         clock.pause(Instant::now());
         sound.finish();
-        sound.write(&writer, true).unwrap();
+        sound.write([&writer].into_iter(), true).unwrap();
         writer.finish(&path).unwrap();
         // Off, on from frame 40, off from 120, on from 200; opening may take a moment.
         assert!(!seen[39] && seen[110] && !seen[121] && seen[239]);
@@ -1877,12 +2023,12 @@ mod tests {
         let webcam = Webcam { on: true, ..Default::default() };
         for format in [Format::TikTok, Format::InstagramFeed, Format::Square, Format::YouTube] {
             let cfg = config(format, Fit::Whole);
-            let mut c = Composer::new(&gpu, &[(&d, (1920, 1080))], &cfg).unwrap();
+            let mut c = Composer::new(&gpu, &[(&d, (1920, 1080))], &cfg.videos[0]).unwrap();
             let conv = c.converter(&gpu).unwrap();
             let path = dir.join(format!("{format:?}.mp4"));
-            let writer = Writer::new(&gpu, &path, &cfg, true, 1).or_else(|e| {
+            let writer = Writer::new(&gpu, Some(&path), cfg.videos[0].spec, true, 1).or_else(|e| {
                 println!("{format:?}: without hardware encoder: {}", e.message());
-                Writer::new(&gpu, &path, &cfg, false, 1)
+                Writer::new(&gpu, Some(&path), cfg.videos[0].spec, false, 1)
             });
             let writer = writer.unwrap();
             let clock = Arc::new(Clock::default());
@@ -1893,22 +2039,140 @@ mod tests {
                 if n == 60 {
                     clock.pause(Instant::now());
                     std::thread::sleep(Duration::from_millis(700));
-                    sound.write(&writer, false).unwrap();
+                    sound.write([&writer].into_iter(), false).unwrap();
                 }
                 clock.run(Instant::now());
                 c.run(&gpu, &[true], Some((&webcam, &frame(n)))).unwrap();
                 written += writer.write_frame(&conv, n, 60).unwrap() as u32;
-                sound.write(&writer, false).unwrap();
+                sound.write([&writer].into_iter(), false).unwrap();
                 let due = clock.due((n + 1) as f64 / 60.0).unwrap();
                 std::thread::sleep(due.saturating_duration_since(Instant::now()));
             }
             clock.pause(Instant::now());
             sound.finish();
-            sound.write(&writer, true).unwrap();
+            sound.write([&writer].into_iter(), true).unwrap();
             writer.finish(&path).unwrap();
             println!("{format:?}: {written} of 120 frames, {:.3} s", clock.position(Instant::now()).unwrap());
             assert!(written > 110);
         }
+    }
+
+    /// Brightness of every picture in a video, with its time.
+    fn brightness(path: &Path) -> Vec<(i64, f64)> {
+        unsafe {
+            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None).unwrap();
+            let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).unwrap();
+            reader.SetStreamSelection(video, true).unwrap();
+            let t = MFCreateMediaType().unwrap();
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).unwrap();
+            t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).unwrap();
+            reader.SetCurrentMediaType(video, None, &t).unwrap();
+            let mut out = Vec::new();
+            loop {
+                let (mut flags, mut at, mut sample) = (0, 0, None);
+                reader.ReadSample(video, 0, None, Some(&mut flags), Some(&mut at), Some(&mut sample)).unwrap();
+                if let Some(s) = sample {
+                    let buf = s.ConvertToContiguousBuffer().unwrap();
+                    let (mut data, mut len) = (std::ptr::null_mut(), 0);
+                    buf.Lock(&mut data, None, Some(&mut len)).unwrap();
+                    let part = std::slice::from_raw_parts(data, len as usize / 3);
+                    out.push((at, part.iter().step_by(101).map(|v| *v as f64).sum::<f64>() / part.len().div_ceil(101) as f64));
+                    buf.Unlock().unwrap();
+                }
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    return out;
+                }
+            }
+        }
+    }
+
+    /// Two files of different size, with a pause and with one file that cannot keep up for a while: same number
+    /// of pictures, same times, same sound, and a flash is at the same time in both.
+    #[test]
+    #[ignore]
+    fn several_files_are_in_sync_and_equally_long() {
+        let dir = std::env::temp_dir().join("clean-recorder-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let _rt = Runtime::new().unwrap();
+        let gpu = Gpu::new().unwrap();
+        let specs = [(1920, 1080), (1080, 1920)].map(|size| VideoSpec { size, fps: 60, bitrate: 8_000_000 });
+        let pictures = specs.map(|s| plain(&gpu, s.size.0, s.size.1, [20, 20, 20]));
+        let paths = [1, 2].map(|i| dir.join(format!("Sync.display-{i}.mp4")));
+        let files: Vec<_> = (0..2)
+            .map(|i| {
+                let (w, h) = specs[i].size;
+                let conv = Converter::new(&gpu, &pictures[i], (w, h), [0, 0, w, h], (w, h), 60, Colors::Video).unwrap();
+                (Writer::start(&gpu, &paths[i], specs[i], false, false).unwrap(), conv)
+            })
+            .collect();
+        let clock = Arc::new(Clock::default());
+        let mut sound = Sound::open(&config(Format::Square, Fit::Whole).sound, &clock, &Arc::new(Filter::new(&[]))).unwrap();
+        let _tone = audio::tests::Tone::play();
+        let (mut written, mut held) = (0, Vec::new());
+        for n in 0..180u64 {
+            if n == 60 {
+                clock.pause(Instant::now());
+                std::thread::sleep(Duration::from_millis(400));
+                sound.write(files.iter().map(|f| &f.0), false).unwrap();
+            }
+            if n == 90 || n == 100 {
+                let v = if n == 90 { 230 } else { 20 };
+                for (t, s) in pictures.iter().zip(&specs) {
+                    gpu.upload(t, s.size.0 as usize, s.size.1 as usize, &[v, v, v, 255].repeat((s.size.0 * s.size.1) as usize));
+                }
+            }
+            // The second file has no room left for ten pictures, as with a busy encoder.
+            if n == 130 {
+                while let Some(s) = files[1].0.room().unwrap() {
+                    held.push(s);
+                }
+            }
+            if n == 140 {
+                held.clear();
+            }
+            clock.run(Instant::now());
+            let done = write_frames(files.iter().map(|(w, c)| (w, c)), n, 60).unwrap();
+            assert!(!done || held.is_empty());
+            written += done as u32;
+            sound.write(files.iter().map(|f| &f.0), false).unwrap();
+            let due = clock.due((n + 1) as f64 / 60.0).unwrap();
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
+        clock.pause(Instant::now());
+        sound.finish();
+        sound.write(files.iter().map(|f| &f.0), true).unwrap();
+        for ((w, _), path) in files.into_iter().zip(&paths) {
+            w.finish(path).unwrap();
+        }
+        let [a, b] = [0, 1].map(|i| (self::pictures(&paths[i]), brightness(&paths[i]), read_audio(&paths[i])));
+        println!("{written} pictures written, {:?} and {:?}", a.0, b.0);
+        assert_eq!((a.0, a.0.0), (b.0, written));
+        assert!(written < 175, "nothing was left out");
+        assert_eq!(a.1.iter().map(|p| p.0).collect::<Vec<_>>(), b.1.iter().map(|p| p.0).collect::<Vec<_>>());
+        assert!(a.2 == b.2 && a.2.len() == 1, "the sound is different");
+        let flash = |list: &[(i64, f64)]| {
+            let bright: Vec<i64> = list.iter().filter(|p| p.1 > 120.0).map(|p| p.0).collect();
+            (bright[0], bright[bright.len() - 1])
+        };
+        assert_eq!(flash(&a.1), flash(&b.1));
+        assert!((flash(&a.1).0 as f64 / 1e7 - 1.5).abs() < 0.04, "{:?}", flash(&a.1));
+    }
+
+    /// The trial before a recording: a few videos work, and it says so if there are too many.
+    #[test]
+    #[ignore]
+    fn too_many_videos_are_noticed_before_a_recording() {
+        let spec = |w, h| VideoSpec { size: (w, h), fps: 60, bitrate: Quality::High.bitrate(w, h, 60) };
+        let begin = Instant::now();
+        let two = can_write(&[spec(1920, 1080), spec(2560, 1440)]);
+        println!("Two videos: {two}, {:?}", begin.elapsed());
+        assert!(two);
+        let begin = Instant::now();
+        // Far more pixels per second than any card can write.
+        let many = can_write(&[spec(4096, 2160); 12]);
+        println!("Twelve large videos: {many}, {:?}", begin.elapsed());
+        assert!(!many);
     }
 
     /// Covers a display with moving bars, in front of everything, until it is dropped.
@@ -1982,20 +2246,18 @@ mod tests {
         let dir = std::env::temp_dir().join("clean-recorder-test");
         std::fs::create_dir_all(&dir).unwrap();
         let all = super::super::monitors();
-        let mut runs: Vec<Vec<MonitorInfo>> = all.iter().map(|m| vec![m.clone()]).collect();
+        let mut runs: Vec<(Files, Vec<MonitorInfo>)> = all.iter().map(|m| (Files::OneVideo, vec![m.clone()])).collect();
         if all.len() > 1 {
-            runs.push(all.clone());
+            runs.extend(Files::ALL.map(|files| (files, all.clone())));
         }
-        for chosen in runs {
+        for (files, chosen) in runs {
             let _bars: Vec<Bars> = chosen.iter().map(Bars::show).collect();
             std::thread::sleep(Duration::from_millis(500));
             let mut cfg = config(Format::Display, Fit::Whole);
             cfg.displays = chosen.iter().map(|m| StageDisplay { monitor: m.clone(), wallpaper: Default::default(), gone: false }).collect();
-            (cfg.layout, cfg.background) = (Settings::default().video_layout(&chosen), None);
-            let size = cfg.layout.out;
-            cfg.bitrate = Quality::High.bitrate(size.0, size.1, 60);
+            cfg.videos = Settings { files, ..Default::default() }.videos(&chosen);
             cfg.sound.system_audio = false;
-            let path = dir.join("Dropped.mp4");
+            cfg.output = (0..cfg.videos.len()).map(|i| dir.join(format!("Dropped {i}.mp4"))).collect();
             let control = Control::default();
             let result = std::thread::scope(|s| {
                 let t = s.spawn(|| {
@@ -2003,18 +2265,21 @@ mod tests {
                     let mut filter = Filter::new(&[]);
                     filter.allow_all = true;
                     let filter = Arc::new(filter);
-                    record(&cfg, &path, &filter, &LiveWebcam::new(Webcam::default()), &control, &Mutex::default())
+                    record(&cfg, &filter, &LiveWebcam::new(Webcam::default()), &control, &Mutex::default())
                 });
                 std::thread::sleep(Duration::from_secs(8));
                 control.stop.store(true, Ordering::Relaxed);
                 t.join().unwrap()
             });
             result.unwrap();
-            let (count, seconds) = pictures(&path);
-            std::fs::remove_file(&path).unwrap();
-            let names: Vec<&str> = chosen.iter().map(|m| m.name.as_str()).collect();
-            let expected = (seconds * 60.0).round();
-            println!("{names:?}, {} x {}: {count} of {expected} pictures in {seconds:.2} s, {:.2} % left out", size.0, size.1, 100.0 * (1.0 - count as f64 / expected));
+            for (v, path) in cfg.videos.iter().zip(&cfg.output) {
+                let (count, seconds) = pictures(path);
+                std::fs::remove_file(path).unwrap();
+                let names: Vec<&str> = v.displays.iter().map(|&i| chosen[i].name.as_str()).collect();
+                let expected = (seconds * 60.0).round();
+                let left_out = 100.0 * (1.0 - count as f64 / expected);
+                println!("{}, {names:?}, {:?}: {count} of {expected} pictures in {seconds:.2} s, {left_out:.2} % left out", files.label(), v.spec.size);
+            }
         }
     }
 
@@ -2165,12 +2430,12 @@ mod tests {
         let mut cfg = config(Format::Square, Fit::Whole);
         cfg.separate_tracks = true;
         cfg.sound.volumes.pc.percent = 50;
-        let mut c = Composer::new(&gpu, &[(&display(&gpu), (1920, 1080))], &cfg).unwrap();
+        let mut c = Composer::new(&gpu, &[(&display(&gpu), (1920, 1080))], &cfg.videos[0]).unwrap();
         let conv = c.converter(&gpu).unwrap();
         let _tone = audio::tests::Tone::new(2300.0);
         for inside in [true, false] {
             let path = dir.join(format!("Separate {inside}.mp4"));
-            let writer = Writer::start(&gpu, &path, &cfg, inside).unwrap();
+            let writer = Writer::start(&gpu, &path, cfg.videos[0].spec, true, inside).unwrap();
             assert_eq!(writer.hint.get(), (!inside).then_some(SIDE_FILES_HINT));
             let clock = Arc::new(Clock::default());
             let mut sound = Sound::open(&cfg.sound, &clock, &Arc::new(Filter::new(&[]))).unwrap();
@@ -2179,13 +2444,13 @@ mod tests {
                 clock.run(Instant::now());
                 c.run(&gpu, &[true], None).unwrap();
                 writer.write_frame(&conv, n, 60).unwrap();
-                sound.write(&writer, false).unwrap();
+                sound.write([&writer].into_iter(), false).unwrap();
                 let due = clock.due((n + 1) as f64 / 60.0).unwrap();
                 std::thread::sleep(due.saturating_duration_since(Instant::now()));
             }
             clock.pause(Instant::now());
             sound.finish();
-            sound.write(&writer, true).unwrap();
+            sound.write([&writer].into_iter(), true).unwrap();
             writer.finish(&path).unwrap();
             let mut tracks = audio_in_file_order(&path);
             let side = side_files(&path);
@@ -2261,13 +2526,13 @@ mod tests {
         let _rt = Runtime::new().unwrap();
         let gpu = Gpu::new().unwrap();
         let cfg = config(Format::Square, Fit::Whole);
-        let mut c = Composer::new(&gpu, &[(&display(&gpu), (1920, 1080))], &cfg).unwrap();
+        let mut c = Composer::new(&gpu, &[(&display(&gpu), (1920, 1080))], &cfg.videos[0]).unwrap();
         let conv = c.converter(&gpu).unwrap();
         c.run(&gpu, &[true], None).unwrap();
         for (name, hardware) in [("graphics card", true), ("processor", false)] {
             let path = dir.join(format!("Three tracks, {name}.mp4"));
             let _ = std::fs::remove_file(&path);
-            let writer = Writer::new(&gpu, &path, &cfg, hardware, TONES.len()).unwrap();
+            let writer = Writer::new(&gpu, Some(&path), cfg.videos[0].spec, hardware, TONES.len()).unwrap();
             let per_frame = (audio::RATE / 60) as u64;
             let mut written = 0;
             for n in 0..SECONDS * 60 {

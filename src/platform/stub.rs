@@ -115,6 +115,12 @@ impl Thumbnails {
     pub fn clear(&mut self) {}
 }
 
+/// As with a graphics card for at most three videos, so that the message can be seen.
+pub fn can_write(specs: &[VideoSpec]) -> bool {
+    std::thread::sleep(Duration::from_millis(600));
+    specs.len() <= 3
+}
+
 pub struct Session {
     start: Instant,
     stopped: bool,
@@ -154,7 +160,7 @@ fn sample_levels(apps: &[AppEntry], v: &Volumes, t: f32) -> Levels {
 
 impl Session {
     pub fn start(cfg: SessionConfig, _ctx: eframe::egui::Context) -> Self {
-        let record = cfg.output.is_some();
+        let record = !cfg.output.is_empty();
         Self {
             start: Instant::now(),
             stopped: false,
@@ -194,7 +200,7 @@ impl Session {
     }
     pub fn state(&self) -> SessionState {
         if self.stopped {
-            return SessionState::Done(if self.record { Err("Recording only works on Windows.".into()) } else { Ok(None) });
+            return SessionState::Done(if self.record { Err("Recording only works on Windows.".into()) } else { Ok(Vec::new()) });
         }
         let pause = self.paused + self.paused_at.map_or(Duration::ZERO, |t| t.elapsed());
         match (self.start.elapsed() - pause).as_secs() {

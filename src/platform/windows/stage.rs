@@ -386,7 +386,6 @@ mod tests {
 
     /// One app with a red icon, and displays at these places.
     fn config(displays: &[(i32, i32, i32, i32)]) -> SessionConfig {
-        let size = (400, 300);
         let icon = IconImage { w: 8, h: 8, rgba: [255, 0, 0, 255].repeat(64) };
         let displays = displays.iter().enumerate().map(|(i, &(x, y, w, h))| StageDisplay {
             monitor: MonitorInfo { id: format!("d{i}"), x, y, w, h, scale: 1.0, ..Default::default() },
@@ -403,11 +402,9 @@ mod tests {
             sound: SoundConfig { microphone: None, system_audio: false, sound_from: SoundFrom::default(), volumes: Volumes::default() },
             separate_tracks: false,
             webcam: Webcam::default(),
-            layout: VideoLayout::single(FrameLayout::new(size, size, Fit::Whole, 0.5), size),
-            background: None,
+            videos: Vec::new(),
             fps: 60,
-            bitrate: 1,
-            output: None,
+            output: Vec::new(),
         }
     }
 
