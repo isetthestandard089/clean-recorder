@@ -1,11 +1,12 @@
-//! The webcam on the screen while recording. Drag it to move it, drag a corner to resize it.
+//! The webcam on the screen while recording. Drag it to move it, also to another display of the recording,
+//! drag a corner to resize it.
 //!
 //! Windows leaves this window out of every capture. The webcam in the video comes from `Composer`
 //! in `capture.rs`, which uses the same place.
 
 use super::webcam::{CameraFrame, LiveWebcam};
 use super::{behind_main, hwnd};
-use crate::model::WebcamPlace;
+use crate::model::{WebcamGrab, WebcamSpot, spot_at};
 use std::cell::RefCell;
 use std::sync::{Arc, Once};
 use windows::Win32::Foundation::*;
@@ -18,21 +19,18 @@ use windows::core::{PCWSTR, w};
 /// A corner as (left, top).
 type Corner = (bool, bool);
 
-#[derive(Clone, Copy)]
 struct Grab {
     mouse: POINT,
-    rect: [i32; 4],
-    corner: Option<Corner>,
+    from: WebcamGrab,
 }
 
 struct View {
-    place: WebcamPlace,
+    /// The displays of the recording.
+    spots: Vec<WebcamSpot>,
     webcam: Arc<LiveWebcam>,
     frame: Option<CameraFrame>,
     grab: Option<Grab>,
     hover: bool,
-    /// Size of the corners in pixels.
-    handle: i32,
 }
 
 impl View {
@@ -40,15 +38,26 @@ impl View {
         self.frame.as_ref().map(|f| f.w as f32 / f.h as f32)
     }
 
+    /// The display it is on. `None` if that one was unplugged: the webcam stays in the video there.
+    fn spot(&self) -> Option<&WebcamSpot> {
+        let home = self.webcam.get().home(self.spots.iter().map(|s| s.id.as_str()));
+        self.spots.get(home).filter(|s| s.connected)
+    }
+
     fn rect(&self) -> Option<[i32; 4]> {
         let webcam = self.webcam.get();
-        Some(self.place.rect(&webcam, self.aspect()?)).filter(|_| webcam.on)
+        Some(self.spot()?.place.rect(&webcam, self.aspect()?)).filter(|_| webcam.on)
+    }
+
+    /// Size of the corners in pixels.
+    fn handle(&self) -> i32 {
+        (10.0 * self.spot().map_or(1.0, |s| s.scale)).round() as i32
     }
 
     /// Which corner is at this point of the window?
     fn corner(&self, p: POINT) -> Option<Corner> {
         let [_, _, w, h] = self.rect()?;
-        let reach = (self.handle * 2).min(w / 3).min(h / 3);
+        let reach = (self.handle() * 2).min(w / 3).min(h / 3);
         let (left, top) = (p.x < reach, p.y < reach);
         ((left || p.x >= w - reach) && (top || p.y >= h - reach)).then_some((left, top))
     }
@@ -75,7 +84,7 @@ impl View {
                 return;
             }
             let (white, dark) = (HBRUSH(GetStockObject(WHITE_BRUSH).0), HBRUSH(GetStockObject(BLACK_BRUSH).0));
-            let s = self.handle;
+            let s = self.handle();
             FrameRect(dc, &RECT { left: 0, top: 0, right: w, bottom: h }, white);
             for (x, y) in [(0, 0), (w - s, 0), (0, h - s), (w - s, h - s)] {
                 let r = RECT { left: x, top: y, right: x + s, bottom: y + s };
@@ -129,7 +138,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let mut p = POINT::default();
             let _ = GetCursorPos(&mut p);
             let _ = ScreenToClient(h, &mut p);
-            let corner = with_view(|v| v.grab.map_or_else(|| v.corner(p), |g| g.corner));
+            let corner = with_view(|v| v.grab.as_ref().map_or_else(|| v.corner(p), |g| g.from.corner));
             let shape = match corner {
                 None => IDC_SIZEALL,
                 Some((left, top)) if left == top => IDC_SIZENWSE,
@@ -141,7 +150,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_LBUTTONDOWN => {
             let mouse = screen(client());
             let grabbed = with_view(|v| {
-                v.grab = Some(Grab { mouse, rect: v.rect()?, corner: v.corner(client()) });
+                let from = WebcamGrab { webcam: v.webcam.get(), rect: v.rect()?, corner: v.corner(client()) };
+                v.grab = Some(Grab { mouse, from });
                 Some(())
             });
             if grabbed.is_some() {
@@ -153,9 +163,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let mouse = screen(client());
             // `Overlay::update` moves the window right afterwards.
             with_view(|v| {
-                let (g, aspect) = (v.grab?, v.aspect()?);
+                let (g, aspect) = (v.grab.as_ref()?, v.aspect()?);
                 let by = (mouse.x - g.mouse.x, mouse.y - g.mouse.y);
-                v.webcam.change(|w| v.place.drag(w, aspect, g.rect, g.corner, by));
+                v.webcam.change(|w| g.from.drag(w, &v.spots, spot_at(&v.spots, (mouse.x, mouse.y)), aspect, by));
                 Some(())
             });
             LRESULT(0)
@@ -181,7 +191,7 @@ pub struct Overlay {
 
 impl Overlay {
     /// `None` if Windows cannot keep the window out of the video. The webcam is still recorded then.
-    pub fn open(place: WebcamPlace, webcam: Arc<LiveWebcam>, scale: f32) -> Option<Self> {
+    pub fn open(spots: Vec<WebcamSpot>, webcam: Arc<LiveWebcam>) -> Option<Self> {
         static CLASS: Once = Once::new();
         unsafe {
             let instance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
@@ -199,8 +209,7 @@ impl Overlay {
             let overlay = Self { window: h.0 as isize, shown: None };
             // Must never be skipped: otherwise the webcam would be in the video twice.
             SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE).ok()?;
-            let handle = (10.0 * scale).round() as i32;
-            VIEW.with(|v| *v.borrow_mut() = Some(View { place, webcam, frame: None, grab: None, hover: false, handle }));
+            VIEW.with(|v| *v.borrow_mut() = Some(View { spots, webcam, frame: None, grab: None, hover: false }));
             Some(overlay)
         }
     }
@@ -239,10 +248,10 @@ impl Overlay {
 }
 
 impl Overlay {
-    /// After the display was moved or has another size.
-    pub fn set_place(&self, place: WebcamPlace) {
+    /// After a display was moved, unplugged or has another size.
+    pub fn set_spots(&self, spots: Vec<WebcamSpot>) {
         with_view(|v| {
-            v.place = place;
+            v.spots = spots;
             Some(())
         });
     }
@@ -266,16 +275,22 @@ impl Drop for Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Fit, FrameLayout, MonitorInfo, Webcam};
+    use crate::model::{Fit, FrameLayout, MonitorInfo, Webcam, WebcamPlace};
 
     #[test]
     #[ignore]
     fn can_be_moved_resized_and_hidden() {
         let m = MonitorInfo { x: 0, y: 0, w: 1280, h: 720, scale: 1.0, ..Default::default() };
         let out = (1280, 720);
-        let place = WebcamPlace::new(&m, &FrameLayout::new(out, out, Fit::Whole, 0.5), out);
+        // The second one does not have to exist.
+        let spot = |id: &str, x: i32| {
+            let m = MonitorInfo { x, ..m.clone() };
+            let place = WebcamPlace::new(&m, &FrameLayout::new(out, out, Fit::Whole, 0.5), out);
+            WebcamSpot { id: id.into(), place, display: [x, 0, 1280, 720], scale: 1.0, connected: true }
+        };
+        let mut spots = vec![spot("a", 0), spot("b", 1280)];
         let webcam = Arc::new(LiveWebcam::new(Webcam { on: true, x: 0.5, y: 0.5, size: 0.25, ..Default::default() }));
-        let mut o = Overlay::open(place, webcam.clone(), 1.0).unwrap();
+        let mut o = Overlay::open(spots.clone(), webcam.clone()).unwrap();
         let h = hwnd(o.window);
         let frame = |number| Some(CameraFrame { w: 640, h: 360, bgra: Arc::new([200, 0, 200, 0].repeat(640 * 360)), number });
         let visible = || unsafe { IsWindowVisible(h) }.as_bool();
@@ -326,6 +341,26 @@ mod tests {
         o.update(frame(6));
         assert!(visible());
         assert_eq!(rect(), [380, 220, 480, 270]);
+
+        // To the other display and, still held, back again.
+        send(WM_LBUTTONDOWN, 240, 135);
+        send(WM_MOUSEMOVE, 1240, 135);
+        o.update(frame(7));
+        assert_eq!((rect(), webcam.get().display.as_str()), ([1380, 220, 480, 270], "b"));
+        send(WM_MOUSEMOVE, -760, 145);
+        o.update(frame(8));
+        assert_eq!((rect(), webcam.get().display.as_str()), ([380, 230, 480, 270], "a"));
+        send(WM_LBUTTONUP, 240, 135);
+
+        // Its display is unplugged, and comes back.
+        spots[0].connected = false;
+        o.set_spots(spots.clone());
+        o.update(frame(9));
+        assert!(!visible());
+        spots[0].connected = true;
+        o.set_spots(spots);
+        o.update(frame(10));
+        assert!(visible());
         drop(o);
         assert!(!unsafe { IsWindow(Some(h)) }.as_bool());
     }

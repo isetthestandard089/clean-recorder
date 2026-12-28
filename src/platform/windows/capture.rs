@@ -532,8 +532,9 @@ impl Composer {
         Converter::new(gpu, &self.canvas, out, [0, 0, out.0, out.1], out, self.fps, Colors::Video)
     }
 
-    /// `changed`: which displays have a new picture since the last time.
-    fn run(&mut self, gpu: &Gpu, changed: &[bool], webcam: Option<(&Webcam, &CameraFrame)>) -> Res<()> {
+    /// `changed`: which displays have a new picture since the last time. `webcam`: with the place of its
+    /// display in the layout.
+    fn run(&mut self, gpu: &Gpu, changed: &[bool], webcam: Option<(usize, &Webcam, &CameraFrame)>) -> Res<()> {
         let out = self.layout.out;
         if let Some(b) = &self.background {
             unsafe { gpu.context.CopyResource(&self.canvas, b) };
@@ -547,8 +548,8 @@ impl Composer {
         for d in self.layout.order.iter().map(|&i| &self.displays[i]) {
             gpu.place(&self.canvas, d.at, &d.scaled);
         }
-        let Some((settings, frame)) = webcam else { return Ok(()) };
-        let at = self.layout.webcam_rect(settings, frame.w as f32 / frame.h as f32);
+        let Some((display, settings, frame)) = webcam else { return Ok(()) };
+        let at = self.layout.webcam_rect(display, settings, frame.w as f32 / frame.h as f32);
         if self.webcam.as_ref().is_none_or(|l| l.size != (frame.w, frame.h)) {
             let from = (frame.w as u32, frame.h as u32);
             let input = gpu.texture(from.0, from.1)?;
@@ -1373,9 +1374,9 @@ impl Film {
         Ok((composer.converter(gpu)?, composer))
     }
 
-    /// `webcam`: it is switched on. `separate`: only one file needs the .m4a files next to it.
+    /// `webcam`: it is switched on and in this video. `separate`: only one file needs the .m4a files next to it.
     fn open(gpu: &Gpu, path: &Path, screens: &[Screen], video: &Video, webcam: bool, separate: bool, inside: bool) -> Res<Self> {
-        let (conv, composer) = if video.displays.len() > 1 || webcam && video.has_webcam() || !video.layout.covers() {
+        let (conv, composer) = if video.displays.len() > 1 || webcam || !video.layout.covers() {
             let (conv, composer) = Self::compose(gpu, screens, video)?;
             (conv, Some(composer))
         } else {
@@ -1420,11 +1421,16 @@ pub fn record(
         }
     };
     let inside = cfg.separate_tracks && can_separate_tracks();
-    let on = webcam.get().on;
+    // Which display the webcam is on. It can be dragged to another one at any time.
+    let home = {
+        let ids: Vec<String> = screens.iter().map(|s| s.id.clone()).collect();
+        move |w: &Webcam| w.home(ids.iter().map(|id| id.as_str()))
+    };
+    let shown = webcam.get();
     let mut films = Vec::new();
     for (i, (video, path)) in cfg.videos.iter().zip(&cfg.output).enumerate() {
         // The sound is the same in every file. If it needs files next to it, once is enough.
-        match Film::open(&gpu, path, &screens, video, on, cfg.separate_tracks && (inside || i == 0), inside) {
+        match Film::open(&gpu, path, &screens, video, shown.on && video.place_of(home(&shown)).is_some(), cfg.separate_tracks && (inside || i == 0), inside) {
             Ok(f) => films.push(f),
             Err(e) => {
                 drop(films);
@@ -1522,7 +1528,7 @@ pub fn record(
             started = true;
             let changed: Vec<bool> = screens.iter_mut().map(|s| std::mem::take(&mut s.changed)).collect();
             let drawn = films.iter_mut().zip(&videos).try_for_each(|(film, video)| {
-                let picture = picture.as_ref().filter(|_| video.has_webcam()).map(|(w, f)| (w, f));
+                let picture = picture.as_ref().and_then(|(w, f)| Some((video.place_of(home(w))?, w, f)));
                 if picture.is_some() && film.composer.is_none() {
                     let (conv, composer) = Film::compose(&gpu, &screens, video)?;
                     (film.conv, film.composer) = (conv, Some(composer));
@@ -1666,7 +1672,7 @@ mod tests {
 
         let cfg = config(Format::TikTok, Fit::Whole);
         let mut c = Composer::new(&gpu, &[(&d, (1920, 1080))], &cfg.videos[0]).unwrap();
-        c.run(&gpu, &[true], Some((&webcam, &frame(1)))).unwrap();
+        c.run(&gpu, &[true], Some((0, &webcam, &frame(1)))).unwrap();
         for (x, y, want) in [
             (540, 100, blue),
             (540, 652, blue),
@@ -1683,7 +1689,7 @@ mod tests {
         // Moved and resized while recording, with the same webcam picture.
         for (size, inside, outside) in [(1.0, (5, 5), (5, 615)), (0.25, (265, 145), (275, 5))] {
             let moved = Webcam { x: 0.0, y: 0.0, size, ..webcam.clone() };
-            c.run(&gpu, &[true], Some((&moved, &frame(1)))).unwrap();
+            c.run(&gpu, &[true], Some((0, &moved, &frame(1)))).unwrap();
             for (at, want) in [(inside, pink), (outside, blue), ((1070, 1910), blue)] {
                 let got = pixel(&gpu, &c.canvas, at.0, at.1);
                 assert!(near(got, want), "moved, {size} {at:?}: {got:?} instead of {want:?}");
@@ -1734,8 +1740,12 @@ mod tests {
             let list: Vec<_> = pictures.iter().zip(&displays).map(|(t, m)| (t, (m.w as u32, m.h as u32))).collect();
             let mut c = Composer::new(&gpu, &list, &cfg.videos[0]).unwrap();
             let webcam = Webcam { on: true, x: 1.0, y: 1.0, size: 0.3, ..Default::default() };
-            c.run(&gpu, &[true; 3], Some((&webcam, &frame(1)))).unwrap();
-            let camera = cfg.videos[0].layout.webcam_rect(&webcam, 16.0 / 9.0);
+            // First on another display: it must not leave anything behind there.
+            c.run(&gpu, &[true; 3], Some((1, &webcam, &frame(1)))).unwrap();
+            let [x, y, w, h] = cfg.videos[0].layout.webcam_rect(1, &webcam, 16.0 / 9.0);
+            assert!(near(pixel(&gpu, &c.canvas, x + w / 2, y + h / 2), [200, 0, 200]));
+            c.run(&gpu, &[true; 3], Some((0, &webcam, &frame(1)))).unwrap();
+            let camera = cfg.videos[0].layout.webcam_rect(0, &webcam, 16.0 / 9.0);
             let inside = |r: [u32; 4], x: u32, y: u32| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3];
             let expected = |x: u32, y: u32| {
                 let shown = cfg.videos[0].layout.places.iter().position(|p| inside(p.dst, x, y));
@@ -2081,7 +2091,7 @@ mod tests {
                     sound.write([&writer].into_iter(), false).unwrap();
                 }
                 clock.run(Instant::now());
-                c.run(&gpu, &[true], Some((&webcam, &frame(n)))).unwrap();
+                c.run(&gpu, &[true], Some((0, &webcam, &frame(n)))).unwrap();
                 written += writer.write_frame(&conv, n, 60).unwrap() as u32;
                 sound.write([&writer].into_iter(), false).unwrap();
                 let due = clock.due((n + 1) as f64 / 60.0).unwrap();

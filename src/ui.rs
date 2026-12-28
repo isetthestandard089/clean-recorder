@@ -107,6 +107,12 @@ struct Grab {
     of: (Vec<MonitorInfo>, Format),
 }
 
+/// The webcam while it is being dragged in the preview.
+struct WebcamDrag {
+    start: egui::Pos2,
+    from: WebcamGrab,
+}
+
 /// Half the length of the square handles at the corners of a display.
 const HANDLE: f32 = 5.0;
 
@@ -137,6 +143,7 @@ pub struct App {
     grab: Option<Grab>,
     /// Earlier arrangements, the latest one last.
     undo: Vec<(CanvasShape, Option<SavedArrangement>)>,
+    webcam_drag: Option<WebcamDrag>,
     /// Id of the display whose file is in the preview, with a video for each display.
     shown: Option<String>,
     /// Names of the graphics cards.
@@ -303,6 +310,7 @@ impl App {
             grab: None,
             undo: Vec::new(),
             nudged: None,
+            webcam_drag: None,
             shown: None,
             trial: None,
             writable: None,
@@ -981,7 +989,7 @@ impl App {
         self.restore = Some((size, pos, max));
         platform::exclude_from_capture(true);
         let webcam = cfg.webcam.on.then(|| {
-            let [x, y, w, h] = cfg.webcam_place().rect(&cfg.webcam, self.camera_aspect).map(|v| v as f32);
+            let [x, y, w, h] = cfg.webcam_rect(self.camera_aspect).map(|v| v as f32);
             Rect::from_min_size(pos2(x, y), vec2(w, h))
         });
         let other = self.monitors.iter().find(|x| self.staged.iter().all(|s| s.id != x.id));
@@ -1019,8 +1027,8 @@ impl App {
         // Keep the place the webcam was dragged to.
         if let Some(w) = webcam {
             let old = &mut self.settings.webcam;
-            self.dirty |= (w.x, w.y, w.size) != (old.x, old.y, old.size);
-            (old.x, old.y, old.size) = (w.x, w.y, w.size);
+            self.dirty |= (&w.display, w.x, w.y, w.size) != (&old.display, old.x, old.y, old.size);
+            (old.display, old.x, old.y, old.size) = (w.display, w.x, w.y, w.size);
         }
         self.scenery = None;
         self.search.clear();
@@ -1816,10 +1824,19 @@ impl App {
     /// Which file is in the preview, with a video for each display.
     fn shown_menu(&mut self, ui: &mut Ui, displays: &[MonitorInfo], at: usize) {
         let button = ui.add(pill(&displays[at].name).small().menu()).on_hover_text("The video in the preview");
-        theme::menu(&button, 150.0, |ui| {
+        theme::menu(&button, 190.0, |ui| {
             for (i, m) in displays.iter().enumerate() {
                 if theme::option(ui, i == at, &m.name).clicked() {
                     self.shown = Some(m.id.clone());
+                }
+            }
+            if self.settings.webcam.on {
+                ui.separator();
+                let here = self.settings.webcam.home(displays.iter().map(|m| m.id.as_str())) == at;
+                let option = theme::option(ui, here, "Webcam in this video").on_hover_text("While recording you can also drag it to another display");
+                if option.clicked() {
+                    self.settings.webcam.display = displays[at].id.clone();
+                    self.dirty = true;
                 }
             }
         });
@@ -2003,7 +2020,7 @@ impl App {
         self.nudged = Some((id.clone(), Instant::now()));
     }
 
-    /// Frame, handles and name of the display that was clicked, and the lines it has snapped to.
+    /// Frame, handles and name of the display that was clicked, a thin frame around the one below the mouse, and the lines it has snapped to.
     /// `id`: the one `arrange_displays` works with.
     fn paint_handles(&self, ui: &Ui, id: egui::Id, canvas: Rect, displays: &[MonitorInfo], places: &[Rect], per_point: f64) {
         let p = ui.painter();
@@ -2017,7 +2034,12 @@ impl App {
                 line_at(line(1.0, video::PAPER));
             }
         }
-        let Some(i) = displays.iter().position(|m| Some(&m.id) == self.picked.as_ref()) else { return };
+        let picked = displays.iter().position(|m| Some(&m.id) == self.picked.as_ref());
+        let hovered = |m: &MonitorInfo| ui.ctx().read_response(id.with(("place", &m.id))).is_some_and(|r| r.hovered());
+        if let Some(i) = displays.iter().position(hovered).filter(|i| Some(*i) != picked) {
+            p.rect_stroke(places[i], CornerRadius::ZERO, line(2.0, video::PAPER), StrokeKind::Inside);
+        }
+        let Some(i) = picked else { return };
         let rect = places[i];
         p.rect_stroke(rect, CornerRadius::ZERO, line(2.0, video::PAPER), StrokeKind::Inside);
         if ui.ctx().memory(|m| m.has_focus(id.with(("place", &displays[i].id)))) {
@@ -2147,13 +2169,13 @@ impl App {
             let place = Rect::from_min_size(canvas.min + vec2(x, y), vec2(w, h));
             places[g.display] = (place, place);
         }
-        // The webcam moves on the first display, or in the whole video if there is only one.
-        let [x, y, w, h] = layout.webcam.map(|v| v as f32 * to_canvas);
-        let webcam_area = if several { places[0].1 } else { Rect::from_min_size(canvas.min + vec2(x, y), vec2(w, h)) };
-        let webcam_out = (layout.webcam[2], layout.webcam[3]);
+        // The webcam moves on its display, or in the whole video if there is only one.
+        let webcam = video.place_of(self.settings.webcam.home(all.iter().map(|m| m.id.as_str()))).map(|at| {
+            let [_, _, w, h] = layout.webcam_area(at);
+            (if several { places[at].1 } else { canvas }, (w, h))
+        });
         // Windows draws live thumbnails on top of everything, so they must not touch any of this.
-        let webcam = video.has_webcam();
-        let mut above: Vec<Rect> = self.webcam_rect(webcam_area, webcam_out).filter(|_| webcam).into_iter().collect();
+        let mut above: Vec<Rect> = webcam.and_then(|(area, out)| self.webcam_rect(area, out)).into_iter().collect();
         if let Some(i) = displays.iter().position(|m| several && Some(&m.id) == self.picked.as_ref()) {
             let handle = |(left, top)| Rect::from_center_size(corner(places[i].1, left, top), Vec2::splat(2.0 * HANDLE));
             above.extend([(true, true), (false, true), (true, false), (false, false)].map(handle));
@@ -2183,12 +2205,13 @@ impl App {
             self.paint_display(&mut child, video.displays[i], whole, &displays[i], live);
         }
         let on = above.as_mut().unwrap_or(&mut *ui);
-        if webcam {
-            self.paint_webcam(on, webcam_area, webcam_out);
-        }
         if several {
             let visible: Vec<Rect> = places.iter().map(|p| p.1).collect();
             self.paint_handles(on, id, canvas, displays, &visible, per_point);
+        }
+        // Above everything, also for the mouse.
+        if let Some((area, out)) = webcam {
+            self.paint_webcam(on, area, out, canvas, displays, layout);
         }
         ui.painter().rect_stroke(canvas, CornerRadius::ZERO, line(1.0, palette(ui).muted.gamma_multiply(0.5)), StrokeKind::Outside);
     }
@@ -2221,28 +2244,52 @@ impl App {
         })
     }
 
-    /// Only for the mouse, so nothing here takes the keyboard focus.
-    fn paint_webcam(&mut self, ui: &mut Ui, canvas: Rect, out: (u32, u32)) {
-        let Some(rect) = self.webcam_rect(canvas, out) else { return };
+    /// The webcam can be dragged to every display of the preview; `area` is where it is now. Only for the
+    /// mouse, so nothing here takes the keyboard focus.
+    fn paint_webcam(&mut self, ui: &mut Ui, area: Rect, out: (u32, u32), canvas: Rect, displays: &[MonitorInfo], layout: &VideoLayout) {
+        let Some(rect) = self.webcam_rect(area, out) else { return };
         let body = ui.interact(rect, ui.id().with("webcam"), Sense::DRAG).on_hover_cursor(egui::CursorIcon::Move);
-        let w = &mut self.settings.webcam;
         // The handle sits at the corner facing the middle, the opposite corner stays in place.
-        let (left, top) = (w.x > 0.5, w.y > 0.5);
-        let corner = pos2(if left { rect.left() } else { rect.right() }, if top { rect.top() } else { rect.bottom() });
+        let facing = |w: &Webcam| (w.x > 0.5, w.y > 0.5);
+        let (left, top) = match &self.webcam_drag {
+            Some(WebcamDrag { from: WebcamGrab { corner: Some(c), .. }, .. }) => *c,
+            _ => facing(&self.settings.webcam),
+        };
         let cursor = if left == top { egui::CursorIcon::ResizeNwSe } else { egui::CursorIcon::ResizeNeSw };
-        let handle = ui.interact(Rect::from_center_size(corner, Vec2::splat(24.0)), ui.id().with("webcam-size"), Sense::DRAG).on_hover_cursor(cursor);
+        let handle = ui.interact(Rect::from_center_size(corner(rect, left, top), Vec2::splat(24.0)), ui.id().with("webcam-size"), Sense::DRAG);
+        let handle = handle.on_hover_cursor(cursor);
 
-        let free = canvas.size() - rect.size();
-        let moved = |pos: f32, delta: f32, free: f32| if free > 0.5 { (pos + delta / free).clamp(0.0, 1.0) } else { pos };
-        w.x = moved(w.x, body.drag_delta().x, free.x);
-        w.y = moved(w.y, body.drag_delta().y, free.y);
-        let d = handle.drag_delta();
-        let (dx, dy) = (if left { -d.x } else { d.x }, if top { -d.y } else { d.y } * self.camera_aspect);
-        let grown = if dx.abs() > dy.abs() { dx } else { dy };
-        if grown != 0.0 {
-            w.size = ((rect.width() + grown) / canvas.width()).clamp(Webcam::MIN, 1.0);
+        // In pixels of the video.
+        let k = out.0 as f32 / area.width();
+        for (r, corner) in [(&body, None), (&handle, Some((left, top)))] {
+            if r.drag_started()
+                && let Some(start) = ui.input(|i| i.pointer.press_origin())
+            {
+                let at = ((rect.min - canvas.min) * k).round();
+                let size = (rect.size() * k).round();
+                let from = WebcamGrab { webcam: self.settings.webcam.clone(), rect: [at.x as i32, at.y as i32, size.x as i32, size.y as i32], corner };
+                self.webcam_drag = Some(WebcamDrag { start, from });
+            }
         }
-        self.dirty |= body.drag_stopped() || handle.drag_stopped();
+        if let (Some(d), Some(to)) = (&self.webcam_drag, ui.input(|i| i.pointer.latest_pos())) {
+            let spots: Vec<WebcamSpot> = displays
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    let place = layout.webcam_area(i);
+                    WebcamSpot { id: m.id.clone(), place: WebcamPlace::in_video(place), display: place.map(|v| v as i32), scale: 1.0, connected: true }
+                })
+                .collect();
+            let (at, by) = ((to - canvas.min) * k, (to - d.start) * k);
+            // The one in front, where displays overlap.
+            let over = layout.order.iter().rev().copied().find(|&i| spot_at(&spots[i..=i], (at.x as i32, at.y as i32)).is_some());
+            d.from.drag(&mut self.settings.webcam, &spots, over, self.camera_aspect, (by.x.round() as i32, by.y.round() as i32));
+        }
+        if self.webcam_drag.is_some() && !ui.input(|i| i.pointer.any_down()) {
+            self.webcam_drag = None;
+            self.dirty = true;
+        }
+        let corner = corner(rect, left, top);
 
         match self.camera.as_ref().and_then(|c| c.tex.as_ref()) {
             Some(t) => egui::Image::new(t).paint_at(ui, rect),

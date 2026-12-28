@@ -454,21 +454,30 @@ pub enum Fit {
 pub struct Webcam {
     pub on: bool,
     pub device: Option<Device>,
-    /// Position within the free space: 0 = left or top, 1 = right or bottom.
+    /// Id of the display it lies on. If that one is not chosen, or for settings from before there were
+    /// several, it is on the first one.
+    pub display: String,
+    /// Position within the free space of that display: 0 = left or top, 1 = right or bottom. If the display
+    /// is alone in its video, the whole video counts instead.
     pub x: f32,
     pub y: f32,
-    /// Width relative to the video.
+    /// Width, relative to the same.
     pub size: f32,
 }
 
 impl Default for Webcam {
     fn default() -> Self {
-        Self { on: false, device: None, x: 0.98, y: 0.96, size: 0.25 }
+        Self { on: false, device: None, display: String::new(), x: 0.98, y: 0.96, size: 0.25 }
     }
 }
 
 impl Webcam {
     pub const MIN: f32 = 0.08;
+
+    /// Which of these displays it lies on.
+    pub fn home<'a>(&self, mut ids: impl Iterator<Item = &'a str>) -> usize {
+        ids.position(|id| id == self.display).unwrap_or(0)
+    }
 
     /// Place in the video as x, y, width, height. Never sticks out.
     pub fn rect(&self, aspect: f32, out: (u32, u32)) -> [u32; 4] {
@@ -1004,13 +1013,11 @@ pub struct VideoLayout {
     pub places: Vec<FrameLayout>,
     /// The same from back to front.
     pub order: Vec<usize>,
-    /// The part of the video in which the webcam moves: x, y, width, height.
-    pub webcam: [u32; 4],
 }
 
 impl VideoLayout {
     pub fn single(place: FrameLayout, out: (u32, u32)) -> Self {
-        Self { out, places: vec![place], order: vec![0], webcam: [0, 0, out.0, out.1] }
+        Self { out, places: vec![place], order: vec![0] }
     }
 
     /// Is there no room left for the background?
@@ -1028,14 +1035,17 @@ impl VideoLayout {
         xs[..xs.len() - 1].iter().all(|&x| ys[..ys.len() - 1].iter().all(|&y| covered(x, y)))
     }
 
-    /// Where the webcam is on the screen; `m` is the first display.
-    pub fn webcam_place(&self, m: &MonitorInfo) -> WebcamPlace {
-        WebcamPlace::new(m, &self.places[0], (self.webcam[2], self.webcam[3]))
+    /// The part of the video in which the webcam moves if it is on the display at this place.
+    pub fn webcam_area(&self, at: usize) -> [u32; 4] {
+        match &self.places[..] {
+            [_] => [0, 0, self.out.0, self.out.1],
+            list => list[at].dst,
+        }
     }
 
     /// Place of the webcam in the video.
-    pub fn webcam_rect(&self, webcam: &Webcam, aspect: f32) -> [u32; 4] {
-        let [x, y, w, h] = self.webcam;
+    pub fn webcam_rect(&self, at: usize, webcam: &Webcam, aspect: f32) -> [u32; 4] {
+        let [x, y, w, h] = self.webcam_area(at);
         let [wx, wy, ww, wh] = webcam.rect(aspect, (w, h));
         [x + wx, y + wy, ww, wh]
     }
@@ -1056,6 +1066,16 @@ impl WebcamPlace {
     pub fn new(m: &MonitorInfo, layout: &FrameLayout, out: (u32, u32)) -> Self {
         let [x, y, w, h] = layout.src.map(|v| v as i32);
         Self { area: [m.x + x, m.y + y, w, h], out }
+    }
+
+    /// The same in the video itself instead of on the screen, for the preview.
+    pub fn in_video(area: [u32; 4]) -> Self {
+        Self { area: area.map(|v| v as i32), out: (area[2], area[3]) }
+    }
+
+    /// Size of a webcam that is this wide here.
+    fn size_of(&self, width: i32) -> f32 {
+        (width as f32 / (self.out.0 as f32 * self.scale())).clamp(Webcam::MIN, 1.0)
     }
 
     /// Pixels on the display per pixel in the video.
@@ -1097,6 +1117,48 @@ impl WebcamPlace {
         webcam.x = at(x - ax, aw - w, webcam.x);
         webcam.y = at(y - ay, ah - h, webcam.y);
     }
+}
+
+/// A display the webcam can be dragged to.
+#[derive(Clone, PartialEq, Debug)]
+pub struct WebcamSpot {
+    /// Of the display.
+    pub id: String,
+    pub place: WebcamPlace,
+    /// The whole display, in the same coordinates as `place`.
+    pub display: [i32; 4],
+    pub scale: f32,
+    pub connected: bool,
+}
+
+/// The webcam when a drag began.
+#[derive(Clone, PartialEq, Debug)]
+pub struct WebcamGrab {
+    pub webcam: Webcam,
+    pub rect: [i32; 4],
+    /// Left, top; `None` moves the webcam.
+    pub corner: Option<(bool, bool)>,
+}
+
+impl WebcamGrab {
+    /// `over`: the display below the mouse. The webcam belongs to it from now on and stays as large as it was.
+    /// `by`: mouse movement since the drag began.
+    pub fn drag(&self, webcam: &mut Webcam, spots: &[WebcamSpot], over: Option<usize>, aspect: f32, by: (i32, i32)) {
+        let home = self.webcam.home(spots.iter().map(|s| s.id.as_str()));
+        let now = webcam.home(spots.iter().map(|s| s.id.as_str()));
+        // Between two displays it stays where it was last.
+        let to = if self.corner.is_some() { home } else { over.unwrap_or(now) };
+        let Some(spot) = spots.get(to) else { return };
+        webcam.display = spot.id.clone();
+        webcam.size = if to == home { self.webcam.size } else { spot.place.size_of(self.rect[2]) };
+        spot.place.drag(webcam, aspect, self.rect, self.corner, by);
+    }
+}
+
+/// Which connected display is at this point of the screen.
+pub fn spot_at(spots: &[WebcamSpot], (px, py): (i32, i32)) -> Option<usize> {
+    let inside = |[x, y, w, h]: [i32; 4]| (x..x + w).contains(&px) && (y..y + h).contains(&py);
+    spots.iter().position(|s| s.connected && inside(s.display))
 }
 
 /// A named setup: everything except file name and save location.
@@ -1414,7 +1476,7 @@ impl Settings {
         each.collect()
     }
 
-    /// How these displays get into one video. The webcam belongs to the first one.
+    /// How these displays get into one video.
     pub fn video_layout(&self, displays: &[MonitorInfo]) -> VideoLayout {
         if let [m] = displays {
             let display = (m.w as u32, m.h as u32);
@@ -1427,7 +1489,7 @@ impl Settings {
             within_level(self.resolution.output_size(w.round() as u32, h.round() as u32), self.fps)
         });
         let places = arrangement.layouts(displays, out);
-        VideoLayout { out, webcam: places.first().map_or([0, 0, out.0, out.1], |p| p.dst), places, order: arrangement.order() }
+        VideoLayout { out, places, order: arrangement.order() }
     }
 
     /// How several displays are arranged in the video: as saved for this shape, otherwise automatically.
@@ -1616,9 +1678,9 @@ pub struct Video {
 }
 
 impl Video {
-    /// The webcam belongs to the first display.
-    pub fn has_webcam(&self) -> bool {
-        self.displays.contains(&0)
+    /// Where in `layout.places` a display is.
+    pub fn place_of(&self, display: usize) -> Option<usize> {
+        self.displays.iter().position(|&d| d == display)
     }
 }
 
@@ -1648,10 +1710,26 @@ pub struct SessionConfig {
 }
 
 impl SessionConfig {
+    /// Where the webcam can be on the screen: on every display, in the same order.
+    pub fn webcam_spots(&self) -> Vec<WebcamSpot> {
+        let spot = |(i, d): (usize, &StageDisplay)| {
+            let (layout, at) = self.videos.iter().find_map(|v| Some((&v.layout, v.place_of(i)?)))?;
+            let ([_, _, w, h], m) = (layout.webcam_area(at), &d.monitor);
+            Some(WebcamSpot {
+                id: m.id.clone(),
+                place: WebcamPlace::new(m, &layout.places[at], (w, h)),
+                display: [m.x, m.y, m.w, m.h],
+                scale: m.scale,
+                connected: !d.gone,
+            })
+        };
+        self.displays.iter().enumerate().filter_map(spot).collect()
+    }
+
     /// Where the webcam is on the screen.
-    pub fn webcam_place(&self) -> WebcamPlace {
-        let video = self.videos.iter().find(|v| v.has_webcam()).unwrap_or(&self.videos[0]);
-        video.layout.webcam_place(&self.displays[0].monitor)
+    pub fn webcam_rect(&self, aspect: f32) -> [i32; 4] {
+        let spots = self.webcam_spots();
+        spots[self.webcam.home(spots.iter().map(|s| s.id.as_str()))].place.rect(&self.webcam, aspect)
     }
 
     /// The displays that are connected, with their place in the list.
@@ -2048,7 +2126,7 @@ mod tests {
                 let mut s = Settings { format, files: Files::PerDisplay, fit: Fit::Fill, ..Default::default() };
                 let videos = s.videos(&displays);
                 assert_eq!(videos.len(), displays.len());
-                assert_eq!(videos.iter().filter(|v| v.has_webcam()).count(), 1);
+                assert!((0..displays.len()).all(|d| videos.iter().filter(|v| v.place_of(d).is_some()).count() == 1));
                 for (i, (v, m)) in videos.iter().zip(&displays).enumerate() {
                     assert_eq!((&v.displays[..], v.spec.size, v.layout.places.len()), (&[i][..], v.layout.out, 1));
                     assert_eq!(v.layout.out, format.size().unwrap_or(v.layout.out));
@@ -2399,15 +2477,80 @@ mod tests {
     }
 
     #[test]
-    fn webcam_belongs_to_the_first_display() {
+    fn webcam_belongs_to_its_display() {
         let displays = placed(&[(0, 0, 1920, 1080), (-2560, 0, 2560, 1440)]);
         let v = Settings::default().video_layout(&displays);
         let webcam = Webcam { x: 1.0, y: 1.0, size: 0.25, ..Default::default() };
-        assert_eq!(v.webcam_rect(&webcam, 16.0 / 9.0), [1920, 2520, 640, 360]);
-        assert_eq!(v.webcam_place(&displays[0]).rect(&webcam, 16.0 / 9.0), [1440, 810, 480, 270]);
+        assert_eq!(v.webcam_rect(0, &webcam, 16.0 / 9.0), [1920, 2520, 640, 360]);
+        assert_eq!(v.webcam_rect(1, &webcam, 16.0 / 9.0), [1920, 1080, 640, 360]);
+        let ids = || displays.iter().map(|m| m.id.as_str());
+        let on = |id: &str| Webcam { display: id.into(), ..webcam.clone() };
+        assert_eq!([on(""), on(&displays[1].id), on("not chosen")].map(|w| w.home(ids())), [0, 1, 0]);
+        for files in Files::ALL {
+            let mut cfg = config_of(&displays, files);
+            cfg.webcam = on(&displays[0].id);
+            assert_eq!(cfg.webcam_rect(16.0 / 9.0), [1440, 810, 480, 270]);
+            cfg.webcam = on(&displays[1].id);
+            assert_eq!(cfg.webcam_rect(16.0 / 9.0), [-640, 1080, 640, 360]);
+        }
         // With one display it moves in the whole video, as before.
         let one = Settings { format: Format::TikTok, ..Default::default() }.video_layout(&displays[..1]);
-        assert_eq!((one.webcam, one.covers()), ([0, 0, 1080, 1920], false));
+        assert_eq!((one.webcam_area(0), one.covers()), ([0, 0, 1080, 1920], false));
+    }
+
+    #[test]
+    fn webcam_can_be_dragged_to_another_display() {
+        let aspect = 16.0 / 9.0;
+        let displays = placed(&[(0, 0, 1920, 1080), (-2560, 0, 2560, 1440), (1920, 0, 1080, 1920)]);
+        for files in Files::ALL {
+            let mut cfg = config_of(&displays, files);
+            cfg.webcam = Webcam { x: 0.0, y: 0.5, size: 0.25, ..Default::default() };
+            let spots = cfg.webcam_spots();
+            let grab = WebcamGrab { webcam: cfg.webcam.clone(), rect: cfg.webcam_rect(aspect), corner: None };
+            // Both sizes are even in the video, so the screen may differ by a pixel or two.
+            let near = |a: [i32; 4], b: [i32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 3);
+            assert!(near(grab.rect, [0, 405, 480, 270]), "{:?}", grab.rect);
+            let mut drag = |x: i32, y: i32| {
+                // Held in the middle.
+                let over = spot_at(&spots, (240 + x, 540 + y));
+                grab.drag(&mut cfg.webcam, &spots, over, aspect, (x, y));
+                (cfg.webcam.display.clone(), cfg.webcam_rect(aspect))
+            };
+            // Not over the other display yet: stops at the edge.
+            assert_eq!(drag(-200, 0), (displays[0].id.clone(), grab.rect));
+            // Same size on every display, and exactly below the mouse.
+            for (x, y, to) in [(-900, 100, 1), (2100, 600, 2), (700, -50, 0)] {
+                let (id, rect) = drag(x, y);
+                assert!(id == displays[to].id && near(rect, [x, 405 + y, 480, 270]), "{files:?} {id} {rect:?}");
+            }
+            assert_eq!(drag(0, 0).1, grab.rect);
+            // Outside of all displays it stays on the last one.
+            drag(-900, 0);
+            assert_eq!(drag(-900, 5000).0, displays[1].id);
+            // An unplugged one is no target.
+            let mut gone = spots.clone();
+            gone[1].connected = false;
+            assert_eq!(spot_at(&gone, (-100, 100)), None);
+        }
+    }
+
+    fn config_of(displays: &[MonitorInfo], files: Files) -> SessionConfig {
+        let s = Settings { files, ..Default::default() };
+        SessionConfig {
+            displays: displays.iter().map(|m| StageDisplay { monitor: m.clone(), wallpaper: Default::default(), gone: false }).collect(),
+            label_dark: false,
+            label_shadow: false,
+            apps: Vec::new(),
+            taskbar: false,
+            cursor: false,
+            sound: SoundConfig::new(&s, &[]),
+            separate_tracks: false,
+            webcam: Webcam::default(),
+            videos: s.videos(displays),
+            fps: 60,
+            graphics: None,
+            output: Vec::new(),
+        }
     }
 
     #[test]

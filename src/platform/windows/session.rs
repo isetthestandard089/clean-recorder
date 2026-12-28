@@ -532,10 +532,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
     let hotkeys = HotKeys::new();
     // Starting a webcam takes a moment, so use the countdown for it.
     shared.webcam.sync();
-    let open_overlay = |cfg: &SessionConfig| {
-        Overlay::open(cfg.webcam_place(), shared.webcam.clone(), cfg.displays[0].monitor.scale)
-    };
-    let mut overlay = open_overlay(&cfg);
+    let mut overlay = Overlay::open(cfg.webcam_spots(), shared.webcam.clone());
 
     // Initial state: only `WindowMode::Open` stays, everything else on these displays disappears.
     let mut present = HashSet::new();
@@ -601,14 +598,9 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
                 if let Err(e) = stage.update(&cfg, &bar_heights) {
                     note = Some((e, Instant::now()));
                 }
-                // The webcam window goes away with its display.
-                match &overlay {
-                    _ if cfg.displays[0].gone => overlay = None,
-                    Some(o) => {
-                        o.set_place(cfg.webcam_place());
-                        o.raise();
-                    }
-                    None => overlay = open_overlay(&cfg),
+                if let Some(o) = &overlay {
+                    o.set_spots(cfg.webcam_spots());
+                    o.raise();
                 }
                 if let Some(d) = cfg.displays.iter().find(|d| d.gone) {
                     note = Some((format!("{} is not connected any more", d.monitor.name), Instant::now()));
