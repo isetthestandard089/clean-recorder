@@ -2681,4 +2681,103 @@ mod tests {
             assert!(starts.iter().all(|s| (s - 1.0).abs() < 0.03 && (s - starts[0]).abs() < 0.002), "{starts:?}");
         }
     }
+
+    /// What the file itself says about the times of its first audio track, without the help of Windows:
+    /// number of AAC packets, their length in seconds, and the edits (length and first position, in seconds).
+    fn audio_times(path: &Path) -> (u32, f64, Vec<(f64, f64)>) {
+        let file = std::fs::read(path).unwrap();
+        let index = child(&file, b"moov");
+        let u32_at = |data: &[u8], i: usize| u32::from_be_bytes(data[i..i + 4].try_into().unwrap());
+        let scale = |head: &[u8]| u32_at(head, if head[0] == 1 { 20 } else { 12 }) as f64;
+        let track = boxes(index).into_iter().find(|b| b.0 == b"trak" && kind(b.1) == b"soun").unwrap().1;
+        let media = child(track, b"mdia");
+        let (whole, own) = (scale(child(index, b"mvhd")), scale(child(media, b"mdhd")));
+        let table = child(child(media, b"minf"), b"stbl");
+        let (times, sizes) = (child(table, b"stts"), child(table, b"stsz"));
+        let ticks: u64 = (0..u32_at(times, 4) as usize).map(|i| u32_at(times, 8 + i * 8) as u64 * u32_at(times, 12 + i * 8) as u64).sum();
+        let edits = boxes(track).into_iter().find(|b| b.0 == b"edts").map_or(Vec::new(), |(_, edits)| {
+            let list = child(edits, b"elst");
+            let u64_at = |i: usize| (u32_at(list, i) as u64) << 32 | u32_at(list, i + 4) as u64;
+            (0..u32_at(list, 4) as usize)
+                .map(|i| match list[0] {
+                    1 => (u64_at(8 + i * 20) as f64 / whole, u64_at(16 + i * 20) as i64 as f64 / own),
+                    _ => (u32_at(list, 8 + i * 12) as f64 / whole, u32_at(list, 12 + i * 12) as i32 as f64 / own),
+                })
+                .collect()
+        });
+        (u32_at(sizes, 8), ticks as f64 / own, edits)
+    }
+
+    /// AAC can start a few milliseconds late. The same short sound at one second and after ten minutes, in a
+    /// video and in an audio file: it must be in the same place in both. The files stay, to compare them in an
+    /// editing program; the picture is white while the sound can be heard.
+    #[test]
+    #[ignore]
+    fn audio_files_are_in_sync_with_the_video() {
+        const FPS: u32 = 30;
+        const RATE: u64 = audio::RATE as u64;
+        const LENGTH: u64 = RATE / 10;
+        const AT: [u64; 2] = [RATE, 600 * RATE];
+        const SECONDS: u64 = 605;
+        let dir = std::env::temp_dir().join("clean-recorder-test").join("Sync");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (video, beside) = (dir.join("Sync.mp4"), dir.join("Sync.m4a"));
+        let _rt = Runtime::new().unwrap();
+        let gpu = Gpu::new(None).unwrap();
+        let size = (1280, 720);
+        let pictures = [[40; 3], [255; 3]].map(|color| {
+            Converter::new(&gpu, &plain(&gpu, size.0, size.1, color), size, [0, 0, size.0, size.1], size, FPS, Colors::Video).unwrap()
+        });
+        // Rises from 500 to 4000 Hz, so it fits in one place only.
+        let sound: Vec<i16> = (0..LENGTH)
+            .map(|i| {
+                let t = i as f64 / RATE as f64;
+                ((500.0 * t + 17_500.0 * t * t) * std::f64::consts::TAU).sin() * 12_000.0
+            })
+            .map(|v| v as i16)
+            .collect();
+        let writer = Writer::new(&gpu, Some(&video), VideoSpec { size, fps: FPS, bitrate: 2_000_000 }, true, 1).unwrap();
+        let (sink, track) = audio_file(&beside).unwrap();
+        let per_frame = RATE / FPS as u64;
+        for n in 0..SECONDS * FPS as u64 {
+            let start = n * per_frame;
+            let loud = |i: u64| AT.iter().find_map(|at| sound.get(i.checked_sub(*at)? as usize)).copied();
+            while !writer.write_frame(&pictures[loud(start).is_some() as usize], n, FPS).unwrap() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let pcm: Vec<u8> = (start..start + per_frame).flat_map(|i| [loud(i).unwrap_or(0); 2]).flat_map(i16::to_le_bytes).collect();
+            write_pcm(&writer.sink, writer.audio[0], start, &pcm).unwrap();
+            write_pcm(&sink, track, start, &pcm).unwrap();
+        }
+        unsafe { sink.Finalize() }.unwrap();
+        drop(sink);
+        writer.finish(&video).unwrap();
+
+        let ms = |frames: f64| frames * 1000.0 / RATE as f64;
+        let found = [&video, &beside].map(|path| {
+            let (first, pcm) = read_audio(path).remove(0);
+            let left: Vec<f32> = pcm.chunks_exact(audio::BLOCK).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32).collect();
+            // By how much the sound is late, found where it fits best.
+            let late = AT.map(|at| {
+                let from = at as usize - RATE as usize / 5;
+                let fits = |by: usize| sound.iter().zip(&left[from + by..]).map(|(a, b)| *a as f32 * b).sum::<f32>();
+                let best = (0..RATE as usize * 2 / 5).map(|by| (by, fits(by))).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0;
+                (from + best) as f64 - at as f64
+            });
+            let length = left.len() as f64 / RATE as f64;
+            let (packets, listed, edits) = audio_times(path);
+            println!("{}", path.display());
+            println!("  Read by Windows: from {first:.4} s, {length:.4} s long");
+            println!("  Sound is late by {:.2} ms at 1 s, {:.2} ms after 10 minutes", ms(late[0]) + first * 1000.0, ms(late[1]) + first * 1000.0);
+            println!("  In the file: {packets} packets of 1024 = {:.4} s, listed {listed:.4} s, edits {edits:?}", packets as f64 * 1024.0 / RATE as f64);
+            (late.map(|l| ms(l) + first * 1000.0), length, edits)
+        });
+        let [(video, long, edits), (beside, length, other_edits)] = found;
+        for (a, b) in video.iter().zip(beside) {
+            println!("Distance: {:.2} ms", b - a);
+            assert!((a - b).abs() <= 10.0);
+        }
+        assert!((long - length).abs() < 0.03);
+        assert_eq!(edits.is_empty(), other_edits.is_empty());
+    }
 }
