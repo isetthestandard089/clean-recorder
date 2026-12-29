@@ -16,6 +16,8 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 const ROW: f32 = 46.0;
+/// Why the sources of sound cannot be changed for a moment.
+const TESTING: &str = "End the test first";
 /// Shown for `Tracks::EveryApp` if there is no sound of single apps.
 const NO_SINGLE_APPS: &str = "Windows mixes all sound together, so you get Microphone.m4a and PC sound.m4a.";
 /// How a display fits into the chosen format.
@@ -24,7 +26,13 @@ const FITS: [(Fit, &str); 2] = [(Fit::Whole, "Whole display"), (Fit::Fill, "Fill
 const READING: &str = "Reading your installed apps, just a moment";
 /// Size of the control window while recording, and the smallest size of the main window.
 const CONTROL: Vec2 = vec2(440.0, 640.0);
-const MAIN: Vec2 = vec2(1060.0, 700.0);
+const MAIN: Vec2 = vec2(1060.0, 600.0);
+
+/// How large everything is drawn, so that the smallest window fits on a small display and the record button never lies
+/// behind the taskbar. `room`: what a window can have inside.
+fn fitting_zoom(room: Vec2) -> f32 {
+    (room / MAIN).min_elem().clamp(0.5, 1.0)
+}
 /// Height of the header and of the bar at the bottom, width of the right card, room between the cards and at the
 /// edge of the window.
 const HEADER: f32 = 62.0;
@@ -34,6 +42,8 @@ const GAP: f32 = 16.0;
 /// Displays next to each other in the right card, and the height all of them get before they scroll.
 const DISPLAYS: usize = 3;
 const DISPLAYS_HEIGHT: f32 = 152.0;
+/// Tabs, search, filter and three apps below the displays.
+const BELOW_DISPLAYS: f32 = 306.0;
 /// How long the check mark is shown after saving.
 const SAVED: f32 = 1.6;
 
@@ -447,6 +457,7 @@ impl App {
         theme::setup(&cc.egui_ctx);
         theme::animate(&cc.egui_ctx, platform::animations());
         platform::attach(cc);
+        cc.egui_ctx.set_zoom_factor(fitting_zoom(platform::room()));
         let mut settings = Settings::load();
         apply_look(&cc.egui_ctx, settings.look);
         if let Wallpaper::File(p) = &settings.wallpaper
@@ -1849,7 +1860,8 @@ impl App {
             };
             if let Some(paused) = running {
                 let (icon, text) = if paused { (Icon::Play, "Resume") } else { (Icon::Pause, "Pause") };
-                if hint(button(&mut buttons, round(icon, text, 52.0).below()), Command::Pause).clicked()
+                let pause = button(&mut buttons, round(icon, text, 52.0).below()).on_disabled_hover_text("Your video is being saved");
+                if hint(pause, Command::Pause).clicked()
                     && let Some(s) = &mut self.session
                 {
                     s.toggle_pause();
@@ -1962,7 +1974,7 @@ impl App {
                                 }
                                 ui.separator();
                                 caption(ui, "Separate audio tracks");
-                                ui.add_enabled_ui(false, |ui| self.tracks_picker(ui)).response.on_hover_text("Cannot change during a recording");
+                                theme::group(ui, false, "Cannot change during a recording", |ui| self.tracks_picker(ui));
                                 ui.label(muted(ui, "Cannot change during a recording"));
                                 if self.settings.tracks() == Tracks::EveryApp
                                     && self.settings.system_audio
@@ -2126,7 +2138,7 @@ impl App {
         caption(ui, "Everything together");
         meter(ui, "Everything together", levels.map(|l| l.mix));
         ui.add_space(4.0);
-        ui.add_enabled_ui(free, |ui| self.microphone_picker(ui, 230.0));
+        theme::group(ui, free, TESTING, |ui| self.microphone_picker(ui, 230.0));
         if self.settings.microphone().is_some() {
             if let Some(note) = self.settings.microphone_note(&self.devices) {
                 ui.label(muted(ui, note));
@@ -2135,12 +2147,12 @@ impl App {
             meter(ui, "Microphone", levels.map(|l| l.microphone));
         }
         ui.add_space(4.0);
-        ui.add_enabled_ui(free, |ui| self.dirty |= theme::switch_row(ui, &mut self.settings.system_audio, "PC sound"));
+        theme::group(ui, free, TESTING, |ui| self.dirty |= theme::switch_row(ui, &mut self.settings.system_audio, "PC sound"));
         if !self.settings.system_audio {
             return None;
         }
         let from = SoundFrom::ALL.map(|s| (s, s.label().to_string()));
-        ui.add_enabled_ui(free, |ui| self.dirty |= segmented(ui, &from, &mut self.settings.sound_from, 13.0));
+        theme::group(ui, free, TESTING, |ui| self.dirty |= segmented(ui, &from, &mut self.settings.sound_from, 13.0));
         volume(ui, &mut self.settings.pc_volume, "PC sound");
         meter(ui, "PC sound", levels.map(|l| l.pc));
 
@@ -2201,7 +2213,8 @@ impl App {
                     _ => {}
                 }
                 let own = !matches!(state, Some(AppSound::With(_) | AppSound::Blocked));
-                ui.add_enabled_ui(own, |ui| volume(ui, &mut a.choice.volume, &a.name));
+                let why = if matches!(state, Some(AppSound::Blocked)) { "This app cannot be heard" } else { "Change the volume of the other app" };
+                theme::group(ui, own, why, |ui| volume(ui, &mut a.choice.volume, &a.name));
                 if own {
                     meter(ui, &a.name, level);
                 }
@@ -2314,9 +2327,13 @@ impl App {
         theme::page(ui, "side-page", side as usize, false, |ui| match side {
             Side::Apps => self.app_list(ui),
             Side::Desktop => {
-                self.wallpaper_picker(ui);
-                ui.add_space(6.0);
-                self.desktop_switches(ui);
+                theme::list(ui).auto_shrink([false, false]).show(ui, |ui| {
+                    Frame::new().inner_margin(Margin { left: 6, right: 14, top: 4, bottom: 10 }).show(ui, |ui| {
+                        self.wallpaper_picker(ui);
+                        ui.add_space(6.0);
+                        self.desktop_switches(ui);
+                    });
+                });
             }
         });
     }
@@ -2372,8 +2389,10 @@ impl App {
                 });
             }
         };
-        if rows as f32 * (height + gap) - gap > DISPLAYS_HEIGHT {
-            theme::list(ui).id_salt("displays").max_height(DISPLAYS_HEIGHT).show(ui, |ui| {
+        // In a low window the apps below need the room more.
+        let most = (ui.available_height() - BELOW_DISPLAYS).clamp(74.0, DISPLAYS_HEIGHT);
+        if rows as f32 * (height + gap) - gap > most {
+            theme::list(ui).id_salt("displays").max_height(most).show(ui, |ui| {
                 // Room for the shadows, the list cuts them off otherwise.
                 Frame::new().inner_margin(Margin { left: 6, right: 14, top: 4, bottom: 6 }).show(ui, tiles);
             });
@@ -3572,6 +3591,11 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(feature = "check")]
         note_time(ctx, _frame);
+        match ctx.cumulative_frame_nr() {
+            0 => ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(MAIN)),
+            1 => platform::keep_on_screen(),
+            _ => {}
+        }
         self.poll_events(ctx);
         self.collect(ctx);
         if ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
@@ -3652,6 +3676,17 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smallest_window_fits_on_small_displays() {
+        // Work areas in points of Windows, less the title bar: 1080p at 150 % and 200 %, 1366 × 768 at 125 %.
+        for (w, h, all) in [(1920.0, 1000.0, true), (1280.0, 640.0, true), (960.0, 460.0, false), (1093.0, 534.0, false)] {
+            let zoom = fitting_zoom(vec2(w, h));
+            assert_eq!(zoom == 1.0, all, "{w} × {h}: {zoom}");
+            assert!(MAIN.x * zoom <= w + 0.01 && MAIN.y * zoom <= h + 0.01, "{w} × {h}: {zoom}");
+        }
+        assert_eq!(fitting_zoom(Vec2::INFINITY), 1.0);
+    }
 
     #[test]
     fn control_window_stays_clear_of_the_webcam() {

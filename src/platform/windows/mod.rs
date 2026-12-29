@@ -35,7 +35,9 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
@@ -68,6 +70,48 @@ pub fn attach(cc: &eframe::CreationContext<'_>) {
     {
         MAIN_WINDOW.store(w.hwnd.get(), Ordering::Relaxed);
     }
+}
+
+/// The part of the display our window is on that the taskbar leaves free, the window, and the room it has inside.
+fn window_and_room() -> Option<(RECT, RECT, RECT)> {
+    let (mut window, mut inside) = (RECT::default(), RECT::default());
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        GetWindowRect(main_window(), &mut window).ok()?;
+        GetClientRect(main_window(), &mut inside).ok()?;
+        GetMonitorInfoW(MonitorFromWindow(main_window(), MONITOR_DEFAULTTONEAREST), &mut mi).as_bool().then_some(())?;
+    }
+    Some((mi.rcWork, window, inside))
+}
+
+/// How much a window can have inside on this display, in points of Windows.
+pub fn room() -> eframe::egui::Vec2 {
+    let Some((work, window, inside)) = window_and_room() else { return eframe::egui::Vec2::INFINITY };
+    let scale = unsafe { GetDpiForWindow(main_window()) }.max(96) as f32 / 96.0;
+    let part = |work: i32, window: i32, inside: i32| (work - (window - inside)) as f32 / scale;
+    eframe::egui::vec2(
+        part(work.right - work.left, window.right - window.left, inside.right),
+        part(work.bottom - work.top, window.bottom - window.top, inside.bottom),
+    )
+}
+
+/// Moves our window out from behind the taskbar and makes it smaller if it has to be.
+pub fn keep_on_screen() {
+    let Some((work, window, _)) = window_and_room() else { return };
+    if let Some([x, y, w, h]) = inside_of([work.left, work.top, work.right, work.bottom], [window.left, window.top, window.right, window.bottom]) {
+        let _ = unsafe { SetWindowPos(main_window(), None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
+}
+
+/// Place and size of a window that sticks out of `work`; both as left, top, right, bottom.
+fn inside_of(work: [i32; 4], window: [i32; 4]) -> Option<[i32; 4]> {
+    let along = |i: usize| {
+        let size = (window[i + 2] - window[i]).min(work[i + 2] - work[i]);
+        (window[i].min(work[i + 2] - size).max(work[i]), size)
+    };
+    let ((x, w), (y, h)) = (along(0), along(1));
+    let now = [window[0], window[1], window[2] - window[0], window[3] - window[1]];
+    ([x, y, w, h] != now).then_some([x, y, w, h])
 }
 
 /// Hides our own window from every screen capture.
@@ -152,4 +196,19 @@ pub fn live_windows(apps: &[AppEntry], displays: &[MonitorInfo], places: &Places
     }
     out.extend(planned_windows(apps, displays, list, |app| open.get(&app).copied().unwrap_or(0)));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inside_of;
+
+    #[test]
+    fn window_never_starts_behind_the_taskbar() {
+        let work = [0, 0, 1920, 1008];
+        assert_eq!(inside_of(work, [100, 60, 1500, 980]), None);
+        // Too low, too large, and on a display to the left.
+        assert_eq!(inside_of(work, [100, 160, 1500, 1080]), Some([100, 88, 1400, 920]));
+        assert_eq!(inside_of(work, [-60, -100, 1980, 1280]), Some([0, 0, 1920, 1008]));
+        assert_eq!(inside_of([-2560, 0, 0, 1400], [-300, 100, 700, 900]), Some([-1000, 100, 1000, 800]));
+    }
 }

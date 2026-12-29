@@ -1359,6 +1359,13 @@ pub fn turn<T: Clone + PartialEq + Send + Sync + 'static>(ui: &mut Ui, name: &st
     });
 }
 
+/// Controls that can be switched off as a group. The mouse over them then says why.
+pub fn group<R>(ui: &mut Ui, on: bool, why: &str, content: impl FnOnce(&mut Ui) -> R) -> R {
+    let r = ui.add_enabled_ui(on, content);
+    r.response.on_disabled_hover_text(why);
+    r.inner
+}
+
 /// Puts controls at the right end of a row, but in reading order, also for the Tab key.
 pub fn at_right<R>(ui: &mut Ui, name: &str, content: impl FnOnce(&mut Ui) -> R) -> R {
     let id = ui.id().with(name);
@@ -1634,15 +1641,16 @@ pub fn option(ui: &mut Ui, on: bool, text: &str) -> Response {
     }
     let mut job = egui::text::LayoutJob::simple_singleline(text.into(), if on { bold(14.0) } else { regular(14.0) }, c.ink);
     job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 34.0);
-    let text = ui.painter().layout_job(job);
-    ui.painter().galley(pos2(rect.left() + 25.0, rect.center().y - text.size().y / 2.0), text, c.ink);
+    let shown = ui.painter().layout_job(job);
+    let cut = shown.elided;
+    ui.painter().galley(pos2(rect.left() + 25.0, rect.center().y - shown.size().y / 2.0), shown, c.ink);
     if r.has_focus() {
         ui.painter().rect_stroke(rect, 11.0, line(2.0, c.ink), StrokeKind::Inside);
     }
     if r.clicked() {
         ui.close();
     }
-    r
+    if cut { r.on_hover_text(text) } else { r }
 }
 
 /// Slider: red up to the raised knob. The knob stays where it was grabbed, a click next to it brings it there.

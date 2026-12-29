@@ -11,6 +11,13 @@ pub enum AppEvent {
 
 pub fn startup() {}
 pub fn attach(_cc: &eframe::CreationContext<'_>) {}
+/// `CLEAN_RECORDER_ROOM=960x500` as if the display was that small.
+pub fn room() -> eframe::egui::Vec2 {
+    let room = std::env::var("CLEAN_RECORDER_ROOM").ok();
+    let room = room.as_deref().and_then(|r| r.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+    room.map_or(eframe::egui::Vec2::INFINITY, |(w, h)| eframe::egui::vec2(w, h))
+}
+pub fn keep_on_screen() {}
 pub fn exclude_from_capture(_on: bool) {}
 /// Whether Windows shows animations. `CLEAN_RECORDER_STILL=1` for none.
 pub fn animations() -> bool {

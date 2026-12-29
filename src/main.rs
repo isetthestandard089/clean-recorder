@@ -16,8 +16,7 @@ fn main() -> eframe::Result {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(model::APP_NAME)
             .with_icon(icon)
-            .with_inner_size([1360.0, 880.0])
-            .with_min_inner_size([1060.0, 700.0]),
+            .with_inner_size([1360.0, 880.0]),
         centered: true,
         event_loop_builder: platform::event_loop(),
         ..Default::default()
