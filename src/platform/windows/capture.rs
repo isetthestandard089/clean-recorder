@@ -1966,6 +1966,7 @@ mod tests {
             label_shadow: false,
             apps: Vec::new(),
             taskbar: false,
+            dark_taskbar: false,
             cursor: false,
             hide_notifications: false,
             sound: SoundConfig { microphone: None, system_audio: true, sound_from: SoundFrom::All, volumes: Volumes::default() },

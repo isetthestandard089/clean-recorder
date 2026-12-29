@@ -94,6 +94,7 @@ pub mod video {
     /// A window that is not there from the start: what is behind it shines through.
     pub const LATER: Color32 = super::white(205);
     pub const TASKBAR: Color32 = rgb(0xF3F5F7);
+    pub const DARK_TASKBAR: Color32 = rgb(0x1F2228);
     /// Icon that is not loaded yet.
     pub const EMPTY: Color32 = rgb(0xE2E7EB);
     pub const WINDOW_EDGE: Color32 = rgb(0x9AA5B0);

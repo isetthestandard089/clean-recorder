@@ -10,6 +10,7 @@ struct Scene {
     hills: [u32; 3],
 }
 
+/// Drawn in any size. The numbers are in saved settings: never change the order, add new pictures at the end.
 const SCENES: [Scene; 4] = [
     Scene { name: "Coast", sky: 0xCFE0E6, sun: 0xF7F3E4, hills: [0x8FB4BF, 0x4F8493, 0x2B5966] },
     Scene { name: "Dunes", sky: 0xF0D9BE, sun: 0xFBF1DF, hills: [0xDDAA7A, 0xBC7B4D, 0x8A5233] },
@@ -17,12 +18,58 @@ const SCENES: [Scene; 4] = [
     Scene { name: "Plain", sky: 0xDDE2E7, sun: 0xDDE2E7, hills: [0xDDE2E7; 3] },
 ];
 
+/// Rendered for this program, 3840 × 2160. Their numbers follow those of `SCENES`.
+struct Picture {
+    name: &'static str,
+    file: &'static [u8],
+    /// 240 × 150, so that the start does not have to wait for the large one.
+    small: &'static [u8],
+}
+
+macro_rules! picture {
+    ($name:literal, $file:literal) => {
+        Picture {
+            name: $name,
+            file: include_bytes!(concat!("../assets/wallpapers/", $file, ".jpg")),
+            small: include_bytes!(concat!("../assets/wallpapers/", $file, "-small.png")),
+        }
+    };
+}
+
+const PICTURES: [Picture; 4] = [picture!("Flow", "flow"), picture!("Ember", "ember"), picture!("Clay", "clay"), picture!("Deep", "deep")];
+
+/// The built-in wallpapers in the order in which they are offered.
+pub const OFFERED: [usize; 8] = [4, 5, 6, 7, 0, 1, 2, 3];
+/// For somebody who has not chosen one yet.
+pub const FIRST: usize = 4;
+
 pub fn count() -> usize {
-    SCENES.len()
+    SCENES.len() + PICTURES.len()
+}
+
+/// A picture, or else one of the `SCENES`; other numbers come from damaged settings.
+fn picture(i: usize) -> Option<&'static Picture> {
+    PICTURES.get((i % count()).checked_sub(SCENES.len())?)
 }
 
 pub fn name(i: usize) -> &'static str {
-    SCENES[i % SCENES.len()].name
+    picture(i).map_or(SCENES[i % SCENES.len()].name, |p| p.name)
+}
+
+/// Small picture to choose a built-in wallpaper by.
+pub fn small(i: usize) -> RgbaImage {
+    match picture(i) {
+        Some(p) => image::load_from_memory(p.small).expect("built-in picture").to_rgba8(),
+        None => scene(i, 240, 150),
+    }
+}
+
+/// Do names of icons need a shadow to be easy to read on it?
+pub fn lively(wp: &Wallpaper) -> bool {
+    match wp {
+        Wallpaper::BuiltIn(i) => picture(*i).is_some(),
+        Wallpaper::File(_) => true,
+    }
 }
 
 fn rgb(c: u32) -> [f32; 3] {
@@ -74,14 +121,21 @@ pub fn cover(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
     out
 }
 
-pub fn render(wp: &Wallpaper, w: u32, h: u32) -> Result<RgbaImage, String> {
+#[cfg(test)]
+fn render(wp: &Wallpaper, w: u32, h: u32) -> Result<RgbaImage, String> {
     Ok(render_all(wp, &[(w, h)])?.remove(0))
 }
 
 /// The same wallpaper in several sizes; the file is read only once.
 pub fn render_all(wp: &Wallpaper, sizes: &[(u32, u32)]) -> Result<Vec<RgbaImage>, String> {
     match wp {
-        Wallpaper::BuiltIn(i) => Ok(sizes.iter().map(|&(w, h)| scene(*i, w, h)).collect()),
+        Wallpaper::BuiltIn(i) => Ok(match picture(*i) {
+            Some(p) => {
+                let img = image::load_from_memory(p.file).expect("built-in picture").to_rgba8();
+                sizes.iter().map(|&(w, h)| cover(&img, w, h)).collect()
+            }
+            None => sizes.iter().map(|&(w, h)| scene(*i, w, h)).collect(),
+        }),
         Wallpaper::File(path) => {
             let img = image::ImageReader::open(path)
                 .and_then(|r| r.with_guessed_format())
@@ -134,7 +188,27 @@ mod tests {
 
     #[test]
     fn label_contrast() {
-        assert!(wants_dark_labels(&scene(0, 640, 360)));
-        assert!(!wants_dark_labels(&scene(2, 640, 360)));
+        for (name, dark) in [("Coast", true), ("Night", false), ("Flow", true), ("Ember", false), ("Clay", true), ("Deep", false)] {
+            let i = (0..count()).find(|&i| super::name(i) == name).unwrap();
+            assert_eq!(wants_dark_labels(&render(&Wallpaper::BuiltIn(i), 640, 360).unwrap()), dark, "{name}");
+        }
+    }
+
+    #[test]
+    fn built_in_wallpapers_keep_their_number_and_all_are_offered() {
+        // As saved by version 1.8.0.
+        assert_eq!([0, 1, 2, 3].map(name), ["Coast", "Dunes", "Night", "Plain"]);
+        assert_eq!([4, 5, 6, 7].map(name), ["Flow", "Ember", "Clay", "Deep"]);
+        let mut offered = OFFERED;
+        offered.sort();
+        assert_eq!(offered.to_vec(), (0..count()).collect::<Vec<_>>());
+        for i in 0..count() {
+            assert_eq!(small(i).dimensions(), (240, 150));
+            // The small one shows the same as the large one.
+            let large = render(&Wallpaper::BuiltIn(i), 240, 150).unwrap();
+            let apart = small(i).pixels().zip(large.pixels()).map(|(a, b)| a.0[1].abs_diff(b.0[1]) as u32).sum::<u32>() / (240 * 150);
+            assert!(apart < 6, "{}: {apart}", name(i));
+        }
+        assert_eq!(render(&Wallpaper::BuiltIn(99), 64, 36).unwrap().dimensions(), (64, 36));
     }
 }

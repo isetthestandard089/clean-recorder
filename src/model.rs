@@ -1770,6 +1770,8 @@ pub struct Template {
     pub displays: BTreeSet<String>,
     pub wallpaper: Wallpaper,
     pub taskbar: bool,
+    #[serde(default)]
+    pub dark_taskbar: bool,
     pub cursor: bool,
     pub resolution: Resolution,
     pub fps: u32,
@@ -1866,6 +1868,8 @@ pub struct Settings {
     pub displays: BTreeSet<String>,
     pub wallpaper: Wallpaper,
     pub taskbar: bool,
+    /// Our own taskbar in the video; it does not depend on `look`.
+    pub dark_taskbar: bool,
     pub cursor: bool,
     pub resolution: Resolution,
     pub fps: u32,
@@ -1927,8 +1931,9 @@ impl Default for Settings {
             look: Look::System,
             monitor: 0,
             displays: BTreeSet::new(),
-            wallpaper: Wallpaper::BuiltIn(0),
+            wallpaper: Wallpaper::BuiltIn(crate::wallpaper::FIRST),
             taskbar: false,
+            dark_taskbar: false,
             cursor: true,
             resolution: Resolution::Original,
             fps: 60,
@@ -1983,6 +1988,7 @@ impl Settings {
             displays: self.displays.clone(),
             wallpaper: self.wallpaper.clone(),
             taskbar: self.taskbar,
+            dark_taskbar: self.dark_taskbar,
             cursor: self.cursor,
             resolution: self.resolution,
             fps: self.fps,
@@ -2014,6 +2020,7 @@ impl Settings {
         self.displays = t.displays.clone();
         self.wallpaper = t.wallpaper.clone();
         self.taskbar = t.taskbar;
+        self.dark_taskbar = t.dark_taskbar;
         self.cursor = t.cursor;
         self.resolution = t.resolution;
         self.fps = t.fps;
@@ -2409,6 +2416,7 @@ pub struct SessionConfig {
     pub label_shadow: bool,
     pub apps: Vec<AppEntry>,
     pub taskbar: bool,
+    pub dark_taskbar: bool,
     pub cursor: bool,
     /// As in `Settings`.
     pub hide_notifications: bool,
@@ -2940,6 +2948,7 @@ mod tests {
     fn template_restores_everything() {
         let mut s = Settings {
             taskbar: true,
+            dark_taskbar: true,
             fps: 30,
             file_name: "Mine".into(),
             mic: false,
@@ -2969,8 +2978,10 @@ mod tests {
             "fps":60,"quality":"High","audio":{"id":"a","name":"Mic"},
             "choices":{"x":{"icon":true,"window":"Open"}}}"#;
         let t: Template = serde_json::from_str(old).unwrap();
-        let mut s = Settings { hide_notifications: false, ..Default::default() };
+        let mut s = Settings { hide_notifications: false, dark_taskbar: true, ..Default::default() };
         s.apply_template(&t);
+        // New in 2.0.0, the taskbar was always light before.
+        assert!(s.taskbar && !s.dark_taskbar);
         // New in 1.7.0 and on by itself, also in settings from before.
         assert!(s.hide_notifications && serde_json::from_str::<Settings>("{}").unwrap().hide_notifications);
         assert_eq!(s.microphone().unwrap().name, "Mic");
@@ -3071,6 +3082,7 @@ mod tests {
             label_shadow: false,
             apps: Vec::new(),
             taskbar: false,
+            dark_taskbar: false,
             cursor: false,
             hide_notifications: false,
             sound: SoundConfig::new(&Settings::default(), &[], &[]),
@@ -3765,6 +3777,7 @@ mod tests {
             label_shadow: false,
             apps: Vec::new(),
             taskbar: false,
+            dark_taskbar: false,
             cursor: false,
             hide_notifications: false,
             sound: SoundConfig::new(&s, &[], &[]),

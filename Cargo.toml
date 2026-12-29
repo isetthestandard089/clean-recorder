@@ -84,3 +84,9 @@ features = [
 opt-level = 3
 lto = "thin"
 strip = true
+
+# The built-in pictures are large. Without this, reading them takes seconds in tests and with `cargo run`.
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3

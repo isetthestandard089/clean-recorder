@@ -718,7 +718,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
             // Not the volume: the desktop looks the same.
             let choices = |c: &SessionConfig| c.apps.iter().map(|a| a.choice.window).collect::<Vec<_>>();
             let (before, after) = (choices(&old), choices(&cfg));
-            if cfg.taskbar != old.taskbar || before != after || !Arc::ptr_eq(&cfg.displays[0].wallpaper, &old.displays[0].wallpaper) {
+            if (cfg.taskbar, cfg.dark_taskbar) != (old.taskbar, old.dark_taskbar) || before != after || !Arc::ptr_eq(&cfg.displays[0].wallpaper, &old.displays[0].wallpaper) {
                 if let Err(e) = stage.update(&cfg, &bar_heights) {
                     note = Some((e, Instant::now()));
                 }
@@ -918,6 +918,7 @@ mod tests {
             label_shadow: false,
             apps: Vec::new(),
             taskbar: false,
+            dark_taskbar: false,
             cursor: false,
             hide_notifications: false,
             sound: SoundConfig::new(&Settings::default(), &[], &[]),

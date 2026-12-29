@@ -463,16 +463,13 @@ impl App {
         if let Wallpaper::File(p) = &settings.wallpaper
             && !p.exists()
         {
-            settings.wallpaper = Wallpaper::BuiltIn(0);
+            settings.wallpaper = Wallpaper::BuiltIn(wallpaper::FIRST);
         }
         let monitors = platform::monitors();
         settings.adopt_displays(&monitors);
         let ctx = &cc.egui_ctx;
         let wall_thumbs = (0..wallpaper::count())
-            .map(|i| {
-                let img = wallpaper::render(&Wallpaper::BuiltIn(i), 240, 150).expect("built-in wallpaper");
-                texture(&cc.egui_ctx, &format!("wall{i}"), &img)
-            })
+            .map(|i| texture(&cc.egui_ctx, &format!("wall{i}"), &wallpaper::small(i)))
             .collect();
         Self {
             events: platform::load_apps(settings.extra.clone(), cc.egui_ctx.clone()),
@@ -1498,9 +1495,10 @@ impl App {
             shortcuts: Command::ALL.into_iter().filter_map(|c| s.shortcuts.get(c).map(|k| (c, k, shortcut_text(&k)))).collect(),
             webcam: s.webcam.clone(),
             label_dark: scenery.dark,
-            label_shadow: matches!(scenery.of.wallpaper, Wallpaper::File(_)),
+            label_shadow: wallpaper::lively(&scenery.of.wallpaper),
             apps: self.apps.clone(),
             taskbar: s.taskbar,
+            dark_taskbar: s.dark_taskbar,
             cursor: s.cursor,
             hide_notifications: s.hide_notifications,
             fps: s.fps,
@@ -2417,35 +2415,45 @@ impl App {
     }
 
     fn wallpaper_picker(&mut self, ui: &mut Ui) {
-        caption(ui, "Wallpaper");
         // While recording there is no file dialog, it would be in the video. Only the own image from before is offered.
         let kept = self.before.as_ref().map(|(s, _)| s.wallpaper.clone());
         let own_button = kept.as_ref().is_none_or(|w| matches!(w, Wallpaper::File(_)));
         ui.horizontal(|ui| {
+            caption(ui, "Wallpaper");
             let own = matches!(self.settings.wallpaper, Wallpaper::File(_));
-            let w = (ui.available_width() - 3.0 * 8.0 - if own_button { 108.0 + 8.0 } else { 0.0 }) / 4.0;
-            for i in 0..self.wall_thumbs.len() {
-                let on = self.settings.wallpaper == Wallpaper::BuiltIn(i);
-                let r = theme::picture(ui, vec2(w, 44.0), on, wallpaper::name(i), &self.wall_thumbs[i]);
-                if r.on_hover_text(wallpaper::name(i)).clicked() {
-                    self.set_wallpaper(Wallpaper::BuiltIn(i));
-                }
-            }
-            if !own_button {
-                return;
-            }
-            if ui.add(pill("Your image").small().chosen(own).width(108.0)).clicked() {
+            let clicked = own_button && theme::at_right(ui, "own", |ui| ui.add(pill("Your image").small().chosen(own)).clicked());
+            if clicked {
                 match kept {
                     Some(w) => self.set_wallpaper(w),
                     None => self.ask(ui.ctx(), Ask::Wallpaper),
                 }
             }
         });
+        for row in wallpaper::OFFERED.chunks(4) {
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 3.0 * 8.0) / 4.0;
+                for &i in row {
+                    let on = self.settings.wallpaper == Wallpaper::BuiltIn(i);
+                    let r = theme::picture(ui, vec2(w, 44.0), on, wallpaper::name(i), &self.wall_thumbs[i]);
+                    if r.on_hover_text(wallpaper::name(i)).clicked() {
+                        self.set_wallpaper(Wallpaper::BuiltIn(i));
+                    }
+                }
+            });
+        }
     }
 
     fn desktop_switches(&mut self, ui: &mut Ui) {
         let s = &mut self.settings;
-        for (name, on) in [("Show taskbar", &mut s.taskbar), ("Show mouse pointer", &mut s.cursor), ("Hide notifications", &mut s.hide_notifications)] {
+        self.dirty |= theme::switch_row(ui, &mut s.taskbar, "Show taskbar");
+        theme::group(ui, s.taskbar, "Turn on \u{201c}Show taskbar\u{201d} first", |ui| {
+            ui.horizontal(|ui| {
+                theme::heading(ui, "Taskbar color");
+                let colors = [(false, "Light".to_string()), (true, "Dark".to_string())];
+                self.dirty |= theme::at_right(ui, "color", |ui| segmented(ui, &colors, &mut s.dark_taskbar, 14.0));
+            });
+        });
+        for (name, on) in [("Show mouse pointer", &mut s.cursor), ("Hide notifications", &mut s.hide_notifications)] {
             self.dirty |= theme::switch_row(ui, on, name);
         }
     }
@@ -3019,7 +3027,7 @@ impl App {
             }
             Some(Err(e)) => {
                 self.msg = Message::error(e);
-                self.settings.wallpaper = Wallpaper::BuiltIn(0);
+                self.settings.wallpaper = Wallpaper::BuiltIn(wallpaper::FIRST);
                 ctx.request_repaint();
             }
             None => self.preview_soon = soon.map(|s| (key, s)),
@@ -3430,7 +3438,7 @@ impl App {
 
         if self.settings.taskbar {
             let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - bar_h * k), rect.max);
-            p.rect_filled(bar, CornerRadius::ZERO, video::TASKBAR);
+            p.rect_filled(bar, CornerRadius::ZERO, if self.settings.dark_taskbar { video::DARK_TASKBAR } else { video::TASKBAR });
             let items: Vec<usize> = bar_items(&self.apps, m.w as f32, m.scale);
             let step = 44.0 * m.scale * k;
             let mut x = bar.center().x - step * items.len() as f32 / 2.0;

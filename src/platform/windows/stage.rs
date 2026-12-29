@@ -350,10 +350,12 @@ fn desktop_surface(cfg: &SessionConfig, display: &StageDisplay, icons: bool, res
 
 fn bar_surface(cfg: &SessionConfig, m: &MonitorInfo, height: i32) -> Result<Surface, String> {
     let mut c = Canvas::new(m.w, height, true)?;
-    c.fill([0xF3, 0xF5, 0xF7]);
+    // As in `theme::video`; the line at the top is blue, green, red.
+    let (ground, edge) = if cfg.dark_taskbar { ([0x1F, 0x22, 0x28], [0x44, 0x3D, 0x39]) } else { ([0xF3, 0xF5, 0xF7], [0xD6, 0xD1, 0xCC]) };
+    c.fill(ground);
     let line = (m.w * 4) as usize;
     for d in c.pixels()[..line].chunks_exact_mut(4) {
-        d[..3].copy_from_slice(&[0xD6, 0xD1, 0xCC]);
+        d[..3].copy_from_slice(&edge);
     }
     let items = crate::ui::bar_items(&cfg.apps, m.w as f32, m.scale);
     let step = (44.0 * m.scale).round() as i32;
@@ -398,6 +400,7 @@ mod tests {
             label_shadow: false,
             apps: vec![AppEntry { id: "a".into(), name: "A".into(), icon: Some(icon), ..Default::default() }],
             taskbar: false,
+            dark_taskbar: false,
             cursor: false,
             hide_notifications: false,
             sound: SoundConfig { microphone: None, system_audio: false, sound_from: SoundFrom::default(), volumes: Volumes::default() },
@@ -447,6 +450,13 @@ mod tests {
         let bar = bar.unwrap();
         assert!(pixel(bar, 200, 24) != pixel(bar, 10, 24));
 
+        // Dark and light again, without a new window.
+        for (dark, shade) in [(true, 0x28221F), (false, 0xF7F5F3)] {
+            cfg.dark_taskbar = dark;
+            s.update(&cfg, &[48]).unwrap();
+            assert_eq!(windows(&s, 0).1, Some(bar));
+            assert_eq!(pixel(bar, 5, 20), shade, "dark {dark}");
+        }
         // App removed: its place in the taskbar is empty. Then without taskbar.
         cfg.apps[0].choice = Choice::default();
         s.update(&cfg, &[48]).unwrap();
