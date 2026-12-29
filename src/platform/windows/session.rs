@@ -718,7 +718,9 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
             // Not the volume: the desktop looks the same.
             let choices = |c: &SessionConfig| c.apps.iter().map(|a| a.choice.window).collect::<Vec<_>>();
             let (before, after) = (choices(&old), choices(&cfg));
-            if (cfg.taskbar, cfg.dark_taskbar) != (old.taskbar, old.dark_taskbar) || before != after || !Arc::ptr_eq(&cfg.displays[0].wallpaper, &old.displays[0].wallpaper) {
+            // Icons may still be loading when the recording starts.
+            let icons = |c: &SessionConfig| c.apps.iter().map(|a| a.selected() && a.icon.is_some()).collect::<Vec<_>>();
+            if (cfg.taskbar, cfg.dark_taskbar) != (old.taskbar, old.dark_taskbar) || before != after || icons(&old) != icons(&cfg) || !Arc::ptr_eq(&cfg.displays[0].wallpaper, &old.displays[0].wallpaper) {
                 if let Err(e) = stage.update(&cfg, &bar_heights) {
                     note = Some((e, Instant::now()));
                 }

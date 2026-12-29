@@ -1347,6 +1347,8 @@ impl App {
                         let opts = TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..TextureOptions::LINEAR };
                         self.icons[i] = Some(ctx.load_texture(format!("icon{i}"), ci, opts));
                         self.apps[i].icon = Some(img);
+                        // A recording that began right after the start of the program still waits for it.
+                        self.dirty |= self.session.is_some() && self.apps[i].selected();
                     }
                 }
                 AppEvent::Finished => self.loading = false,
