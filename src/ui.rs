@@ -3636,7 +3636,7 @@ impl eframe::App for App {
         // After a recording the window keeps the size of the control window until the new size takes effect.
         // The full layout does not fit in there, egui panics on negative sizes.
         if ctx.viewport_rect().width() < 700.0 {
-            egui::CentralPanel::default().show(ctx, |_| {});
+            egui::CentralPanel::default().frame(Frame::new().fill(palette_of(ctx).ground)).show(ctx, |_| {});
             self.saved = self.saved.map(|_| Instant::now());
             ctx.request_repaint();
             return;
@@ -3663,6 +3663,11 @@ impl eframe::App for App {
             self.settings.save();
         }
         ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
+    /// Wherever nothing is drawn, for one picture while the window changes its size. Black would flash.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        theme::of(visuals.dark_mode).ground.to_normalized_gamma_f32()
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
