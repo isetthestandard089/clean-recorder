@@ -1,6 +1,8 @@
 //! Course of a recording: prepare the desktop, filter windows, record, restore everything.
 
+use super::areas::{Areas, Board};
 use super::filter::{self, Filter, Verdict};
+use super::guard::{Lookout, Watching};
 use super::notifications::Quiet;
 use super::opened::Opened;
 use super::overlay::Overlay;
@@ -32,6 +34,7 @@ struct Shared {
     /// Changed settings, until the session has taken them over.
     update: Mutex<Option<SessionConfig>>,
     volumes: Mutex<Option<Volumes>>,
+    areas: Arc<Board>,
     levels: Arc<Mutex<Option<Levels>>>,
     /// Apps to start, by their place in the list.
     open: Mutex<Vec<usize>>,
@@ -51,6 +54,7 @@ impl Session {
             webcam: Arc::new(LiveWebcam::new(cfg.webcam.clone())),
             update: Mutex::new(None),
             volumes: Mutex::new(None),
+            areas: Arc::new(Board { state: Mutex::new(AreaBoard { areas: cfg.areas.clone(), ..Default::default() }), ..Default::default() }),
             levels: Arc::default(),
             open: Mutex::default(),
         });
@@ -75,6 +79,13 @@ impl Session {
     /// Only the volumes. Much less work than `update`, a moving slider calls it with every picture.
     pub fn set_volumes(&mut self, v: Volumes) {
         *self.shared.volumes.lock().unwrap() = Some(v);
+    }
+    /// The areas as they are now. They also change by dragging.
+    pub fn areas(&self) -> AreaBoard {
+        self.shared.areas.state.lock().unwrap().clone()
+    }
+    pub fn area(&mut self, c: AreaCommand) {
+        self.shared.areas.commands.lock().unwrap().push(c);
     }
     /// How loud everything is; `None` as long as nothing is recorded.
     pub fn levels(&self) -> Option<Levels> {
@@ -593,6 +604,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
 
     let mut keeper = Keeper::new(cfg.places.clone());
     let mut connected: Vec<MonitorInfo> = cfg.connected().map(|(_, d)| d.monitor.clone()).collect();
+    let watch = Lookout::new(filter.clone(), cfg.areas.clone(), cfg.places.keys().cloned(), connected.clone());
     // Initial state: only `WindowMode::Open` stays, everything else on these displays disappears.
     let mut present = HashSet::new();
     let mut strays = Vec::new();
@@ -622,6 +634,8 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
         }
     }
 
+    let _watching = Watching::start(watch.clone());
+    let fields = Areas::start(shared.areas.clone(), watch.clone(), ctx.clone());
     let begin = Instant::now();
     let countdown = Duration::from_secs(3);
     let mut looked = begin;
@@ -658,6 +672,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
             if !now.is_empty() && cfg.follow(&now) {
                 screens = areas(&cfg);
                 connected = cfg.connected().map(|(_, d)| d.monitor.clone()).collect();
+                watch.change(|g| g.set_displays(connected.clone()));
                 desk.follow(&cfg, &bar_heights);
                 if let Err(e) = stage.update(&cfg, &bar_heights) {
                     note = Some((e, Instant::now()));
@@ -781,6 +796,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
             }
         }
         keeper.update(&filter, &connected, |w| on_stage(w, &screens));
+        watch.set_settled(keeper.settled());
 
         if note.as_ref().is_some_and(|n| n.1.elapsed() > Duration::from_secs(6)) {
             note = None;
@@ -808,9 +824,9 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
         let rec = recorder.get_or_insert_with(|| {
             let control = Arc::new(capture::Control { levels: shared.levels.clone(), ..Default::default() });
             let progress = Arc::new(Mutex::new(capture::Progress::default()));
-            let (c, f, s, p) = (cfg.clone(), filter.clone(), control.clone(), progress.clone());
+            let (c, f, s, p, w) = (cfg.clone(), filter.clone(), control.clone(), progress.clone(), watch.clone());
             let webcam = shared.webcam.clone();
-            let thread = std::thread::spawn(move || capture::record(&c, &f, &webcam, &s, &p));
+            let thread = std::thread::spawn(move || capture::record(&c, &f, &webcam, &s, &p, &w));
             Recorder { control, progress, thread }
         });
         rec.control.pause.store(shared.pause.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -846,6 +862,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
         set_state(shared, ctx, SessionState::Finishing);
     }
     let stay = opened.close(&filter, wait);
+    drop(fields);
     drop(overlay);
     drop(hotkeys);
     drop(stage);
@@ -910,6 +927,7 @@ mod tests {
             graphics: None,
             shortcuts: Vec::new(),
             places: Places::new(),
+            areas: Vec::new(),
             output: Vec::new(),
         };
         let state = || {

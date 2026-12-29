@@ -42,6 +42,7 @@ enum Page {
     Apps,
     /// Only while recording, setting up the desktop needs no sound.
     Sound,
+    Blur,
     Settings,
 }
 
@@ -198,6 +199,8 @@ pub struct App {
     opening: Vec<(String, Instant)>,
     scenery: Option<Scenery>,
     page: Page,
+    /// How the next area covers.
+    cover: Cover,
     /// Where the control window was placed, in desktop pixels.
     control_placed: egui::Pos2,
     /// It was dragged somewhere else: cleaned displays and position, kept for the next recording.
@@ -356,6 +359,7 @@ impl App {
             opening: Vec::new(),
             scenery: None,
             page: Page::Apps,
+            cover: Cover::Blur,
             control_placed: egui::Pos2::ZERO,
             control_at: None,
             staged: Vec::new(),
@@ -1053,6 +1057,7 @@ impl App {
             hide_notifications: s.hide_notifications,
             fps: s.fps,
             places: s.places.clone(),
+            areas: s.areas.clone(),
             output,
             displays: self
                 .staged
@@ -1196,6 +1201,7 @@ impl App {
     }
 
     fn finish(&mut self, ctx: &egui::Context, result: Result<Saved, String>) {
+        let areas = self.session.as_ref().map(|s| s.areas().areas);
         let webcam = self.session.take().map(|s| s.webcam());
         if let Some((settings, choices)) = self.before.take() {
             if settings.wallpaper != self.settings.wallpaper {
@@ -1213,18 +1219,30 @@ impl App {
             self.settings.set_outline(old.outline, self.camera_aspect, &self.staged);
             self.dirty |= self.settings.webcam != old;
         }
+        // Areas are kept after a recording too: whoever covers something then wants it covered the next time.
+        let mut changed = false;
+        if let Some(a) = areas.filter(|a| *a != self.settings.areas) {
+            self.settings.areas = a;
+            changed = true;
+        }
+        self.dirty |= changed;
         self.scenery = None;
         self.search.clear();
         self.msg = match result {
             Ok(saved) if saved.files.is_empty() => {
-                let changed = self.settings.take_places(&saved.places);
+                changed |= self.settings.take_places(&saved.places);
                 self.dirty |= changed;
                 // Only what the next recording really uses: hidden apps and missing displays keep their places as well.
                 let usable = |a: &&AppEntry| {
                     let on = |p: &WindowPlace| self.staged.iter().any(|m| m.id == p.display);
                     a.selected() && self.settings.places.get(&a.id).is_some_and(|l| l.iter().any(on))
                 };
-                Message::info(setup_message(self.apps.iter().filter(usable).count(), 0, changed))
+                let covers = |a: &&Area| match &a.home {
+                    AreaHome::App { id, .. } => self.apps.iter().any(|a| a.id == *id && a.selected()),
+                    AreaHome::Display(p) => self.staged.iter().any(|m| m.id == p.display),
+                };
+                let areas = self.settings.areas.iter().filter(covers).count();
+                Message::info(setup_message(self.apps.iter().filter(usable).count(), areas, changed))
             }
             Ok(Saved { mut files, note, .. }) => {
                 let names: Vec<_> = files.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy()).collect();
@@ -1398,9 +1416,9 @@ impl App {
         egui::TopBottomPanel::bottom("control-hint").frame(frame).show_separator_line(false).show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             caption(ui, if self.recording {
-                "This window is not in the video. Changes apply to this recording only."
+                "Not in the video. Only blur areas are kept after the recording."
             } else {
-                "“Done” saves where your windows are, but no other changes."
+                "“Done” saves places and blur areas, but no other changes."
             });
             let keys = |c: Command| self.settings.shortcuts.get(c).map(|k| shortcut_text(&k));
             if let Some(k) = keys(Command::Window) {
@@ -1417,14 +1435,21 @@ impl App {
             if busy {
                 ui.disable();
             }
-            let mut pages = vec![(Page::Apps, "Apps".to_string()), (Page::Sound, "Sound".to_string()), (Page::Settings, "Settings".to_string())];
+            let mut pages = vec![(Page::Apps, "Apps".to_string()), (Page::Sound, "Sound".to_string()), (Page::Blur, "Blur".to_string()), (Page::Settings, "Settings".to_string())];
             pages.retain(|p| self.recording || p.0 != Page::Sound);
-            segmented(ui, &pages, &mut self.page, 18.0);
+            segmented(ui, &pages, &mut self.page, 16.0);
+            // While setting up they can always be changed on the screen, during a recording only on their page.
+            let edit = !self.recording || self.page == Page::Blur;
+            if let Some(s) = &mut self.session
+                && s.areas().editing != edit
+            {
+                s.area(AreaCommand::Edit(edit));
+            }
             ui.add_space(2.0);
             match self.page {
                 Page::Apps => self.app_list(ui, ctx),
                 page => {
-                    egui::ScrollArea::vertical().id_salt(page == Page::Sound).auto_shrink([false, false]).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt(page as u8).auto_shrink([false, false]).show(ui, |ui| {
                         // Room for the shadows, the list cuts them off otherwise.
                         Frame::new().inner_margin(Margin { left: 6, right: 14, top: 4, bottom: 10 }).show(ui, |ui| match page {
                             Page::Sound => {
@@ -1449,12 +1474,89 @@ impl App {
                                     ctx.request_repaint_after(Duration::from_millis(33));
                                 }
                             }
+                            Page::Blur => self.blur_settings(ui),
                             _ => self.control_settings(ui),
                         });
                     });
                 }
             }
         });
+    }
+
+    /// Parts of the screen that nobody may see in the video.
+    fn blur_settings(&mut self, ui: &mut Ui) {
+        let Some(board) = self.session.as_ref().map(|s| s.areas()) else { return };
+        let mut commands = Vec::new();
+        if board.drawing.is_some() {
+            ui.horizontal(|ui| {
+                if ui.add(pill("Cancel").small()).clicked() {
+                    commands.push(AreaCommand::Cancel);
+                }
+                ui.label(muted(ui, "Drag over a private area"));
+            });
+        } else {
+            ui.horizontal(|ui| {
+                let add = ui.add(pill("Add area").small()).on_hover_text("Then drag over what nobody may see. Esc cancels.");
+                if add.clicked() {
+                    // Without a mouse there is nothing to draw with.
+                    let keys = ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+                    commands.push(if keys { AreaCommand::Middle(self.cover) } else { AreaCommand::Draw(self.cover) });
+                }
+                segmented(ui, &Cover::ALL.map(|c| (c, c.label().to_string())), &mut self.cover, 14.0);
+            });
+        }
+        ui.add(egui::Label::new(muted(ui, "Use Solid for passwords and account numbers.")).wrap());
+        if board.invisible {
+            theme::warning(ui, "Windows cannot show the areas on your screen. They are covered in the video.");
+        }
+        ui.add_space(4.0);
+        let name = |a: &Area| match &a.home {
+            AreaHome::App { id, .. } => match self.apps.iter().position(|a| a.id == *id) {
+                Some(i) => (self.apps[i].name.clone(), Some(i)),
+                None => ("Removed app".into(), None),
+            },
+            AreaHome::Display(p) => (self.monitors.iter().find(|m| m.id == p.display).map_or("Missing display".into(), |m| m.name.clone()), None),
+        };
+        for (i, a) in board.areas.iter().enumerate() {
+            let (name, app) = name(a);
+            ui.push_id(i, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let width = (ui.available_width() - 172.0).max(90.0);
+                    let r = theme::tile(ui, vec2(width, 40.0), board.picked == Some(i), &format!("{name}, area {}", i + 1));
+                    let mut inner = theme::inside(ui, r.rect.with_max_x(r.rect.right() - 24.0), vec2(9.0, 0.0), "name");
+                    inner.horizontal_centered(|ui| {
+                        if let Some(app) = app {
+                            app_icon(ui, self.icons[app].as_ref());
+                        }
+                        ui.add(egui::Label::new(&name).truncate().selectable(false).sense(Sense::empty()));
+                    });
+                    if r.clicked() || r.gained_focus() {
+                        commands.push(AreaCommand::Pick(Some(i)));
+                    }
+                    if r.has_focus() {
+                        let arrows = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+                        ui.memory_mut(|m| m.set_focus_lock_filter(r.id, arrows));
+                        commands.extend(area_keys(ui, i));
+                    }
+                    let mut cover = a.cover;
+                    if segmented(ui, &Cover::ALL.map(|c| (c, c.label().to_string())), &mut cover, 9.0) {
+                        commands.push(AreaCommand::Cover(i, cover));
+                    }
+                    if ui.add(round(Icon::Delete, "Delete area", 32.0).quiet()).on_hover_text("Delete area").clicked() {
+                        commands.push(AreaCommand::Remove(i));
+                    }
+                });
+            });
+        }
+        ui.add(egui::Label::new(muted(ui, if board.areas.is_empty() {
+            "No areas yet. An area moves with its window, but not when you scroll."
+        } else {
+            "Drag areas on your screen, or use the arrow keys: with Shift they change the size. An area moves with its window, but not when you scroll."
+        })).wrap());
+        if let Some(s) = &mut self.session {
+            commands.into_iter().for_each(|c| s.area(c));
+        }
     }
 
     fn control_settings(&mut self, ui: &mut Ui) {
@@ -2600,7 +2702,12 @@ impl App {
             self.live_at = Some(Instant::now());
         }
         // Apps that are not open yet are painted here, and live thumbnails would be on top of them.
-        let painted: Vec<Rect> = self.live.iter().filter(|l| l.hwnd == 0).filter_map(|l| Some(live_rect(places.get(l.display)?.0, l))).collect();
+        // The same for windows with an area on them, and for areas on the desktop.
+        let (here, windows): (Vec<LiveWindow>, Vec<LiveWindow>) = self.live.iter().cloned().partition(|l| l.hwnd == 0 || self.has_area(l));
+        let mut painted: Vec<Rect> = here.iter().filter_map(|l| Some(live_rect(places.get(l.display)?.0, l))).collect();
+        for (m, (whole, _)) in displays.iter().zip(places) {
+            painted.extend(self.settings.areas.iter().filter_map(|a| Some(area_rect(*whole, m, a.on_desktop(std::slice::from_ref(m))?))));
+        }
         let covered = |l: &LiveWindow| {
             let Some((whole, visible)) = places.get(l.display) else { return false };
             // A little smaller: displays next to each other share an edge.
@@ -2612,12 +2719,16 @@ impl App {
             || self.saved.is_some()
             || self.grab.is_some()
             || egui::Popup::is_any_open(ui.ctx())
-            || self.live.iter().filter(|l| l.hwnd != 0).any(covered);
+            || windows.iter().any(covered);
         if blocked {
             self.thumbs.clear();
             return false;
         }
-        self.thumbs.update(&self.live, places, ui.ctx().pixels_per_point())
+        self.thumbs.update(&windows, places, ui.ctx().pixels_per_point())
+    }
+
+    fn has_area(&self, l: &LiveWindow) -> bool {
+        self.settings.areas.iter().any(|a| a.app() == Some(&self.apps[l.app].id))
     }
 
     /// `i`: which of the chosen displays; the icons are on the first one. `live`: Windows draws the open windows.
@@ -2649,10 +2760,21 @@ impl App {
             p.galley(pos2(icon.center().x, icon.bottom() + 5.0 * m.scale * k), g, ink);
         }
 
-        for l in self.live.iter().filter(|l| l.display == i && (!live || l.hwnd == 0)) {
+        for a in &self.settings.areas {
+            if let Some(r) = a.on_desktop(std::slice::from_ref(m)) {
+                theme::veil(&p, area_rect(rect, m, r), a.cover == Cover::Solid);
+            }
+        }
+        for l in self.live.iter().filter(|l| l.display == i && (!live || l.hwnd == 0 || self.has_area(l))) {
             let r = live_rect(rect, l);
             let fill = if l.later { video::LATER } else { video::PAPER };
             p.rect(r, CornerRadius::same(5), fill, line(1.0, video::WINDOW_EDGE), StrokeKind::Outside);
+            let of = [l.rect[0] * m.w as f32, l.rect[1] * m.h as f32, l.rect[2] * m.w as f32, l.rect[3] * m.h as f32].map(|v| v.round() as i32);
+            for a in self.settings.areas.iter().filter(|a| a.app() == Some(&self.apps[l.app].id)) {
+                if let Some([x, y, w, h]) = a.in_window(of, m.scale) {
+                    theme::veil(&p, area_rect(rect, m, [x + m.x, y + m.y, w, h]), a.cover == Cover::Solid);
+                }
+            }
             // At the top left, like a title: windows on top of each other rarely hide it.
             let p = p.with_clip_rect(p.clip_rect().intersect(r));
             let mut at = r.min + vec2(9.0, 7.0);
@@ -2696,6 +2818,28 @@ fn name_tag(r: Rect) -> Rect {
 /// An open window in the preview; `display` is its whole display there.
 fn live_rect(display: Rect, l: &LiveWindow) -> Rect {
     Rect::from_min_size(display.min + vec2(l.rect[0], l.rect[1]) * display.size(), vec2(l.rect[2], l.rect[3]) * display.size())
+}
+
+/// A place on the desktop in the preview; `display` is its whole display there.
+fn area_rect(display: Rect, m: &MonitorInfo, [x, y, w, h]: [i32; 4]) -> Rect {
+    let k = display.width() / m.w as f32;
+    Rect::from_min_size(display.min + vec2((x - m.x) as f32, (y - m.y) as f32) * k, vec2(w as f32, h as f32) * k)
+}
+
+/// The arrow keys move an area, with Shift they change its size. Delete removes it.
+fn area_keys(ui: &Ui, i: usize) -> Option<AreaCommand> {
+    use egui::Key;
+    let (x, y, shift, delete) = ui.input(|input| {
+        let n = |key: Key| input.num_presses(key) as i32;
+        (n(Key::ArrowRight) - n(Key::ArrowLeft), n(Key::ArrowDown) - n(Key::ArrowUp), input.modifiers.shift, input.key_pressed(Key::Delete))
+    });
+    const STEP: i32 = 6;
+    match (x, y) {
+        _ if delete => Some(AreaCommand::Remove(i)),
+        (0, 0) => None,
+        _ if shift => Some(AreaCommand::Move(i, [0, 0, x * STEP, y * STEP])),
+        _ => Some(AreaCommand::Move(i, [x * STEP, y * STEP, 0, 0])),
+    }
 }
 
 /// Height of the control window in points; small displays have less room.

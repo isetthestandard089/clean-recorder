@@ -2,11 +2,13 @@
 
 mod app_files;
 mod apps;
+mod areas;
 mod audio;
 mod capture;
 mod clock;
 mod display;
 mod filter;
+mod guard;
 mod notifications;
 mod opened;
 mod overlay;

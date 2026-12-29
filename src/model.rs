@@ -1538,6 +1538,207 @@ fn places_from_file<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Places, D:
     Ok(all.filter(|(_, l)| !l.is_empty()).collect())
 }
 
+/// How an area is covered in the video. Do not rename the variants, they are stored in saved settings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Cover {
+    #[default]
+    Blur,
+    Solid,
+}
+
+impl Cover {
+    pub const ALL: [Cover; 2] = [Cover::Blur, Cover::Solid];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Cover::Blur => "Blur",
+            Cover::Solid => "Solid",
+        }
+    }
+}
+
+/// One edge of an area: its distance to the nearer edge of the window in units of 1/96 inch.
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub struct Edge {
+    /// Measured from the right or bottom edge of the window.
+    pub far: bool,
+    pub by: f32,
+}
+
+/// What an area belongs to.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub enum AreaHome {
+    /// All main windows of an app, by `AppEntry::id`. Left, top, right, bottom. `state`: of the window it was drawn on.
+    App {
+        id: String,
+        edges: [Edge; 4],
+        #[serde(default)]
+        state: WindowState,
+    },
+    /// A display; the state is not used.
+    Display(WindowPlace),
+}
+
+/// A part of the screen that nobody may see in the video.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Area {
+    pub cover: Cover,
+    pub home: AreaHome,
+}
+
+impl Area {
+    /// Smaller ones are hard to grab and rarely what was meant.
+    pub const SMALLEST: i32 = 12;
+
+    /// `frame`: the visible frame of the window, x, y, width, height like `rect`. `scale`: of its display.
+    pub fn on_app(cover: Cover, id: &str, rect: [i32; 4], frame: [i32; 4], scale: f32) -> Self {
+        let edge = |at: i32, axis: usize| {
+            let (near, far) = (at - frame[axis], frame[axis] + frame[axis + 2] - at);
+            Edge { far: far < near, by: near.min(far) as f32 / scale }
+        };
+        let [x, y, w, h] = rect;
+        Self { cover, home: AreaHome::App { id: id.into(), edges: [edge(x, 0), edge(y, 1), edge(x + w, 0), edge(y + h, 1)], state: WindowState::Normal } }
+    }
+
+    pub fn drawn_on(mut self, now: WindowState) -> Self {
+        if let AreaHome::App { state, .. } = &mut self.home {
+            *state = now;
+        }
+        self
+    }
+
+    pub fn on_display(cover: Cover, rect: [i32; 4], displays: &[MonitorInfo]) -> Option<Self> {
+        Some(Self { cover, home: AreaHome::Display(WindowPlace::of(rect, WindowState::Normal, displays)?) })
+    }
+
+    pub fn app(&self) -> Option<&str> {
+        match &self.home {
+            AreaHome::App { id, .. } => Some(id),
+            AreaHome::Display(_) => None,
+        }
+    }
+
+    /// Where it is on a window. `None` if it belongs to a display.
+    pub fn in_window(&self, frame: [i32; 4], scale: f32) -> Option<[i32; 4]> {
+        let AreaHome::App { edges, .. } = &self.home else { return None };
+        let at = |e: Edge, axis: usize| {
+            let by = (e.by * scale).round() as i32;
+            if e.far { frame[axis] + frame[axis + 2] - by } else { frame[axis] + by }
+        };
+        let side = |axis: usize| {
+            let (from, to) = (at(edges[axis], axis), at(edges[axis + 2], axis));
+            // The window has become so small that the edges have met. Nobody knows where the content is now.
+            let met = to - from < (Self::SMALLEST as f32 * scale / 2.0) as i32;
+            if met { (frame[axis], frame[axis + 2]) } else { (from, to - from) }
+        };
+        let ((x, w), (y, h)) = (side(0), side(1));
+        Some([x, y, w, h])
+    }
+
+    /// Like `in_window`, but large enough if the window fills its display and did not when the area was drawn, or
+    /// the other way round. Windows moves the content closer to the edges of a maximized window, and in full screen
+    /// whole bars are missing; nobody knows how high they are.
+    pub fn in_state(&self, frame: [i32; 4], scale: f32, now: WindowState) -> Option<[i32; 4]> {
+        let [x, y, w, h] = self.in_window(frame, scale)?;
+        let AreaHome::App { state, .. } = &self.home else { return None };
+        let more = |by: f32| (by * scale).ceil() as i32;
+        let (side, up, down) = match (*state, now) {
+            (a, b) if a == b => return Some([x, y, w, h]),
+            (WindowState::FullScreen, _) | (_, WindowState::FullScreen) => (more(2.0), frame[3], frame[3]),
+            (_, WindowState::Maximized) => (more(2.0), more(10.0), more(1.0)),
+            _ => (more(2.0), more(1.0), more(10.0)),
+        };
+        // Not beyond the window, unless it was drawn there.
+        let grow = |from: i32, to: i32, axis: usize, before: i32, after: i32| {
+            let (first, last) = (frame[axis], frame[axis] + frame[axis + 2]);
+            let (a, b) = ((from - before).max(first.min(from)), (to + after).min(last.max(to)));
+            (a, b - a)
+        };
+        let ((x, w), (y, h)) = (grow(x, x + w, 0, side, side), grow(y, y + h, 1, up, down));
+        Some([x, y, w, h])
+    }
+
+    /// Where it is on its display. `None` if it belongs to an app or the display is not there.
+    pub fn on_desktop(&self, displays: &[MonitorInfo]) -> Option<[i32; 4]> {
+        let AreaHome::Display(place) = &self.home else { return None };
+        displays.iter().find(|m| m.id == place.display).map(|m| place.on(m))
+    }
+
+    /// Damaged areas must not cost the other settings, but must not uncover anything either: the whole window or
+    /// the whole display is covered then.
+    fn from_value(v: &serde_json::Value) -> Option<Self> {
+        let cover = v.get("cover").and_then(|c| Cover::deserialize(c).ok()).unwrap_or(Cover::Solid);
+        let home = v.get("home")?;
+        if let Some(app) = home.get("App") {
+            let edges = app.get("edges").and_then(|e| <[Edge; 4]>::deserialize(e).ok());
+            let fine = edges.filter(|e| e.iter().all(|e| e.by.is_finite() && e.by.abs() < 100_000.0));
+            let whole = [false, false, true, true].map(|far| Edge { far, by: 0.0 });
+            let (cover, edges) = fine.map_or((Cover::Solid, whole), |e| (cover, e));
+            let state = app.get("state").and_then(|s| WindowState::deserialize(s).ok()).unwrap_or_default();
+            return Some(Self { cover, home: AreaHome::App { id: app.get("id")?.as_str()?.into(), edges, state } });
+        }
+        let place = home.get("Display")?;
+        let fine = WindowPlace::deserialize(place).ok().filter(WindowPlace::makes_sense);
+        // A size of one pixel that fills the display, whatever its resolution is.
+        let whole = || Some(WindowPlace { display: place.get("display")?.as_str()?.into(), rect: [0, 0, 1, 1], size: [1, 1], ..Default::default() });
+        let (cover, place) = match fine {
+            Some(p) => (cover, p),
+            None => (Cover::Solid, whole()?),
+        };
+        Some(Self { cover, home: AreaHome::Display(place) })
+    }
+}
+
+/// Changes to the areas while the desktop is set up or recorded. Numbers are places in the list.
+#[derive(Clone, PartialEq, Debug)]
+pub enum AreaCommand {
+    /// The next drag with the mouse draws one.
+    Draw(Cover),
+    Cancel,
+    /// A new one in the middle of the front window, for the keyboard.
+    Middle(Cover),
+    /// Moves it by x, y and makes it larger by width, height.
+    Move(usize, [i32; 4]),
+    Cover(usize, Cover),
+    Remove(usize),
+    /// Marked on the screen.
+    Pick(Option<usize>),
+    /// They can be changed with the mouse.
+    Edit(bool),
+}
+
+/// The areas as they are right now.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AreaBoard {
+    pub areas: Vec<Area>,
+    pub drawing: Option<Cover>,
+    pub picked: Option<usize>,
+    pub editing: bool,
+    /// Windows cannot keep them out of the video, so they are not on the screen. The video is covered all the same.
+    pub invisible: bool,
+}
+
+fn areas_from_file<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Area>, D::Error> {
+    let raw = serde_json::Value::deserialize(d)?;
+    Ok(raw.as_array().map(|l| l.iter().filter_map(Area::from_value).collect()).unwrap_or_default())
+}
+
+/// Which window a new area belongs to: the one with most of it. `windows`: front to back. Only an area without
+/// any window below it belongs to the display.
+pub fn window_below([x, y, w, h]: [i32; 4], windows: &[[i32; 4]]) -> Option<usize> {
+    const STEPS: i32 = 24;
+    let mut found = vec![0; windows.len()];
+    for i in 0..STEPS * STEPS {
+        let middle = |start: i32, length: i32, n: i32| start + ((2 * n + 1) as i64 * length as i64 / (2 * STEPS) as i64) as i32;
+        let (px, py) = (middle(x, w, i % STEPS), middle(y, h, i / STEPS));
+        let inside = |[x, y, w, h]: &[i32; 4]| (*x..x + w).contains(&px) && (*y..y + h).contains(&py);
+        if let Some(k) = windows.iter().position(inside) {
+            found[k] += 1;
+        }
+    }
+    (0..windows.len()).rev().max_by_key(|k| found[*k]).filter(|k| found[*k] > 0)
+}
+
 /// A named setup: everything except file name and save location.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Template {
@@ -1593,6 +1794,9 @@ pub struct Template {
     /// Set up with "Set up desktop". Apps without an entry open like without Clean Recorder.
     #[serde(default, deserialize_with = "places_from_file")]
     pub places: Places,
+    /// What is covered in the video.
+    #[serde(default, deserialize_with = "areas_from_file")]
+    pub areas: Vec<Area>,
 }
 
 fn on() -> bool {
@@ -1683,6 +1887,9 @@ pub struct Settings {
     /// As in `Template`. A hidden app keeps its place.
     #[serde(deserialize_with = "places_from_file")]
     pub places: Places,
+    /// As in `Template`.
+    #[serde(deserialize_with = "areas_from_file")]
+    pub areas: Vec<Area>,
     pub templates: BTreeMap<String, Template>,
     /// Most recently loaded or saved template.
     pub template: Option<String>,
@@ -1726,6 +1933,7 @@ impl Default for Settings {
             sections: BTreeMap::new(),
             choices: BTreeMap::new(),
             places: Places::new(),
+            areas: Vec::new(),
             templates: BTreeMap::new(),
             template: None,
             file_name: String::new(),
@@ -1777,6 +1985,7 @@ impl Settings {
             sections: self.sections.clone(),
             choices: self.choices.clone(),
             places: self.places.clone(),
+            areas: self.areas.clone(),
         }
     }
 
@@ -1807,6 +2016,7 @@ impl Settings {
         self.sections = t.sections.clone();
         self.choices = t.choices.clone();
         self.places = t.places.clone();
+        self.areas = t.areas.clone();
     }
 
     /// Takes over where the windows are after the desktop was set up. Windows that were not open keep their
@@ -2198,6 +2408,8 @@ pub struct SessionConfig {
     pub shortcuts: Vec<(Command, Shortcut, String)>,
     /// As in `Settings`. Cannot change while recording.
     pub places: Places,
+    /// Areas at the start; changes come through `Session::area`.
+    pub areas: Vec<Area>,
     /// One file for each video; empty while the desktop is only set up.
     pub output: Vec<PathBuf>,
 }
@@ -2468,6 +2680,102 @@ mod tests {
         assert_eq!(shown(&displays, 1), [(0, true, 1, 0.0), (1, true, 1, 0.5)]);
         // The second display is not recorded.
         assert_eq!(shown(&displays[..1], 0), [(0, false, 0, 0.0)]);
+    }
+
+    #[test]
+    fn areas_keep_the_distance_to_the_nearer_edges() {
+        let frame = [-2000, 100, 1200, 800];
+        // Over a whole bookmarks bar: stays over the whole bar. At the bottom right: stays there with its size.
+        let bar = Area::on_app(Cover::Blur, "app", [-2000, 180, 1200, 40], frame, 1.0);
+        let corner = Area::on_app(Cover::Blur, "app", [-1100, 800, 250, 60], frame, 1.0);
+        assert_eq!((bar.in_window(frame, 1.0), corner.in_window(frame, 1.0)), (Some([-2000, 180, 1200, 40]), Some([-1100, 800, 250, 60])));
+        for [x, y, w, h] in [[0, 0, 1920, 1080], [50, -40, 700, 500], [-3000, 7, 1201, 799]] {
+            assert_eq!(bar.in_window([x, y, w, h], 1.0), Some([x, y + 80, w, 40]));
+            assert_eq!(corner.in_window([x, y, w, h], 1.0), Some([x + w - 300, y + h - 100, 250, 60]));
+        }
+        // On a display with another scale, there and back.
+        assert_eq!(bar.in_window([0, 0, 1800, 1200], 1.5), Some([0, 120, 1800, 60]));
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for rect in [[-1999, 101, 333, 77], [-1500, 333, 401, 299], [-2010, 90, 1300, 900]] {
+                assert_eq!(Area::on_app(Cover::Solid, "app", rect, frame, scale).in_window(frame, scale), Some(rect));
+            }
+        }
+        // The edges have met: everything between left and right is covered.
+        let middle = Area::on_app(Cover::Blur, "app", [-1500, 180, 400, 40], frame, 1.0);
+        assert_eq!(middle.in_window([0, 0, 700, 800], 1.0), Some([0, 80, 700, 40]));
+        assert_eq!(middle.on_desktop(&placed(&[(0, 0, 1920, 1080)])), None);
+    }
+
+    #[test]
+    fn areas_cover_what_moves_when_a_window_fills_its_display() {
+        use WindowState::*;
+        let (small, full) = ([300, 200, 1000, 700], [0, 0, 1920, 1080]);
+        let a = Area::on_app(Cover::Solid, "app", [350, 300, 200, 50], small, 1.0);
+        assert_eq!((a.in_state(small, 1.0, Normal), a.in_state(full, 1.0, Maximized)), (Some([350, 300, 200, 50]), Some([48, 90, 204, 61])));
+        assert_eq!(a.in_state([0, 0, 2560, 1440], 1.5, Maximized), Some([72, 135, 306, 92]));
+        assert_eq!(a.in_state(full, 1.0, FullScreen), Some([48, 0, 204, 1080]));
+        let b = Area::on_app(Cover::Solid, "app", [50, 100, 200, 50], full, 1.0).drawn_on(Maximized);
+        assert_eq!((b.in_state(full, 1.0, Maximized), b.in_state(small, 1.0, Normal)), (Some([50, 100, 200, 50]), Some([348, 299, 204, 61])));
+        // A whole bar stays a whole bar, and what was drawn beyond the window stays there.
+        let bar = Area::on_app(Cover::Solid, "app", [300, 200, 1000, 40], small, 1.0);
+        assert_eq!(bar.in_state(full, 1.0, Maximized), Some([0, 0, 1920, 41]));
+        let beyond = Area::on_app(Cover::Solid, "app", [280, 190, 1040, 40], small, 1.0);
+        assert_eq!(beyond.in_state(full, 1.0, Maximized), Some([-20, -10, 1960, 41]));
+        // Saved with it.
+        let s = Settings { areas: vec![b], ..Default::default() };
+        assert_eq!(serde_json::from_str::<Settings>(&serde_json::to_string(&s).unwrap()).unwrap().areas, s.areas);
+    }
+
+    #[test]
+    fn areas_on_the_desktop_belong_to_their_display() {
+        let list = placed(&[(0, 0, 1920, 1080), (-2560, -300, 2560, 1440)]);
+        let a = Area::on_display(Cover::Solid, [-500, -200, 301, 99], &list).unwrap();
+        assert_eq!((a.on_desktop(&list), a.app()), (Some([-500, -200, 301, 99]), None));
+        assert_eq!((a.on_desktop(&list[..1]), a.in_window([0, 0, 9, 9], 1.0)), (None, None));
+        assert_eq!(Area::on_display(Cover::Solid, [9000, 0, 10, 10], &list), None);
+    }
+
+    #[test]
+    fn an_area_belongs_to_the_window_with_most_of_it() {
+        let (front, back) = ([100, 100, 400, 300], [300, 200, 800, 600]);
+        let below = |rect| window_below(rect, &[front, back]);
+        assert_eq!(below([350, 220, 100, 50]), Some(0));
+        assert_eq!(below([450, 220, 200, 50]), Some(1));
+        // Only a small part is on a window: still better than leaving it uncovered when that moves.
+        assert_eq!(below([1050, 700, 400, 400]), Some(1));
+        assert_eq!((below([2000, 0, 50, 50]), window_below([0, 0, 50, 50], &[])), (None, None));
+    }
+
+    #[test]
+    fn damaged_areas_cover_too_much_rather_than_too_little() {
+        let list = placed(&[(0, 0, 1920, 1080)]);
+        let app = Area::on_app(Cover::Blur, "app", [10, 20, 100, 50], [0, 0, 800, 600], 1.0);
+        let desk = Area::on_display(Cover::Blur, [10, 20, 100, 50], &list).unwrap();
+        let mut s = Settings { fps: 30, areas: vec![app.clone(), desk.clone()], ..Default::default() };
+        let t = s.to_template();
+        assert!(s.matches(&t) && !Settings { fps: 30, ..Default::default() }.matches(&t));
+        s.templates.insert("mine".into(), t.clone());
+        let mut json = serde_json::to_value(&s).unwrap();
+        let read = |json: &serde_json::Value| serde_json::from_value::<Settings>(json.clone()).unwrap();
+        assert_eq!((&read(&json).areas, &read(&json).templates["mine"].areas), (&s.areas, &s.areas));
+        let mut other = Settings::default();
+        other.apply_template(&t);
+        assert_eq!(other.areas, s.areas);
+
+        json["areas"][0]["home"]["App"]["edges"][1]["by"] = "x".into();
+        json["areas"][1]["home"]["Display"]["rect"] = 5.into();
+        let bad = read(&json);
+        assert_eq!((bad.fps, bad.areas[0].cover, bad.areas[1].cover), (30, Cover::Solid, Cover::Solid));
+        assert_eq!(bad.areas[0].in_window([5, 6, 700, 800], 1.5), Some([5, 6, 700, 800]));
+        assert_eq!(bad.areas[1].on_desktop(&list), Some([0, 0, 1920, 1080]));
+        // A kind of a later version.
+        json = serde_json::to_value(&s).unwrap();
+        json["areas"][0]["cover"] = "Mosaic".into();
+        assert_eq!((read(&json).areas[0].cover, &read(&json).areas[0].home), (Cover::Solid, &app.home));
+        // Older files have none.
+        json.as_object_mut().unwrap().remove("areas").unwrap();
+        json["templates"]["mine"].as_object_mut().unwrap().remove("areas").unwrap();
+        assert!(read(&json).areas.is_empty() && read(&json).templates["mine"].areas.is_empty());
     }
 
     #[test]
@@ -2754,6 +3062,7 @@ mod tests {
             graphics: None,
             shortcuts: Vec::new(),
             places: Places::new(),
+            areas: Vec::new(),
             output: Vec::new(),
         };
         // The order and displays that were not chosen do not matter.
@@ -3447,6 +3756,7 @@ mod tests {
             graphics: None,
             shortcuts: Vec::new(),
             places: Places::new(),
+            areas: Vec::new(),
             output: Vec::new(),
         }
     }

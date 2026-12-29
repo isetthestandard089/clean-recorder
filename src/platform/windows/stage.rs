@@ -409,6 +409,7 @@ mod tests {
             graphics: None,
             shortcuts: Vec::new(),
             places: Default::default(),
+            areas: Vec::new(),
             output: Vec::new(),
         }
     }

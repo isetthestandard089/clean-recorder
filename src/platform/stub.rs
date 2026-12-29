@@ -168,6 +168,7 @@ pub struct Session {
     apps: Vec<AppEntry>,
     volumes: Volumes,
     displays: Vec<MonitorInfo>,
+    board: AreaBoard,
 }
 
 /// Moving levels. The apps take turns in what can be said about them.
@@ -209,6 +210,7 @@ impl Session {
             apps: cfg.apps,
             volumes: cfg.sound.volumes,
             displays: cfg.displays.into_iter().map(|d| d.monitor).collect(),
+            board: AreaBoard { areas: cfg.areas, ..Default::default() },
         }
     }
     /// As if every app had been opened and moved a little.
@@ -241,6 +243,40 @@ impl Session {
         (self.record && t > 3.0).then(|| sample_levels(&self.apps, &self.volumes, t))
     }
     pub fn open_app(&mut self, _app: usize) {}
+    pub fn areas(&self) -> AreaBoard {
+        self.board.clone()
+    }
+    /// There is no screen to draw on, so a new area is on the first app at once.
+    pub fn area(&mut self, c: AreaCommand) {
+        let b = &mut self.board;
+        match c {
+            AreaCommand::Draw(cover) | AreaCommand::Middle(cover) => {
+                let n = b.areas.len() as i32;
+                let window = self.places().into_iter().find_map(|(id, l)| Some((id, l.into_iter().flatten().next()?)));
+                let b = &mut self.board;
+                let new = match window.filter(|_| n % 3 < 2) {
+                    Some((id, p)) => {
+                        let m = self.displays.iter().find(|m| m.id == p.display).expect("was just placed there");
+                        let [x, y, w, h] = p.on(m);
+                        let rect = [[x, y + h / 8, w, h / 10], [x + w / 2, y + h / 2, w / 3, h / 4]][n as usize % 2];
+                        Some(Area::on_app(cover, &id, rect, [x, y, w, h], m.scale))
+                    }
+                    None => self.displays.first().and_then(|m| Area::on_display(cover, [m.x + m.w * 3 / 4, m.y + m.h / 8, m.w / 6, m.h / 8], &self.displays)),
+                };
+                b.areas.extend(new);
+                b.picked = Some(b.areas.len() - 1);
+            }
+            AreaCommand::Cover(i, cover) => b.areas[i].cover = cover,
+            AreaCommand::Remove(i) => {
+                b.areas.remove(i);
+                b.picked = None;
+            }
+            AreaCommand::Pick(i) => b.picked = i,
+            AreaCommand::Edit(on) => b.editing = on,
+            AreaCommand::Cancel => b.drawing = None,
+            AreaCommand::Move(..) => {}
+        }
+    }
     pub fn webcam(&self) -> Webcam {
         self.webcam.clone()
     }

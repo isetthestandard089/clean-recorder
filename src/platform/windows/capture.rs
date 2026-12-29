@@ -7,8 +7,9 @@ use super::app_files::AppFiles;
 use super::audio::{self, Block, Channel, Input, Mixer, Packet, Recorder};
 use super::clock::Clock;
 use super::filter::{Filter, Offender, Program, settle};
+use super::guard::{Lookout, Patch};
 use super::webcam::{CameraFrame, LiveWebcam};
-use crate::model::{ALL_SOUND_HINT, AUDIO_BITRATE, AUDIO_TRACKS, AppSound, FrameLayout, LOST_TRACKS_HINT, Levels, MonitorInfo, Outline, SIDE_FILES_HINT, SessionConfig, SoundConfig, SoundFrom, Trial, Video, VideoLayout, VideoSpec, Volumes, Webcam, audio_folder, side_files};
+use crate::model::{ALL_SOUND_HINT, AUDIO_BITRATE, AUDIO_TRACKS, AppSound, FrameLayout, LOST_TRACKS_HINT, Cover, Levels, MonitorInfo, Outline, SIDE_FILES_HINT, SessionConfig, SoundConfig, SoundFrom, Trial, Video, VideoLayout, VideoSpec, Volumes, Webcam, audio_folder, side_files};
 use image::RgbaImage;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -26,6 +27,7 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -34,6 +36,7 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
@@ -214,21 +217,27 @@ impl Source {
         let _ = self.session.SetIsCursorCaptureEnabled(on);
     }
 
-    /// The newest frame since the last call, copied to `to`.
-    fn latest(&self, gpu: &Gpu, to: &ID3D11Texture2D) -> Res<bool> {
+    /// The newest frame since the last call, copied to `to`. Returns when Windows has put it together.
+    fn latest(&self, gpu: &Gpu, to: &ID3D11Texture2D) -> Res<Option<Instant>> {
         let mut newest = None;
         while let Ok(f) = self.pool.TryGetNextFrame() {
             newest = Some(f);
         }
-        let Some(frame) = newest else { return Ok(false) };
+        let Some(frame) = newest else { return Ok(None) };
         let what = "Cannot read a frame";
         unsafe {
             let access: IDirect3DDxgiInterfaceAccess = frame.Surface().and_then(|s| s.cast()).ctx(what)?;
             let tex: ID3D11Texture2D = access.GetInterface().ctx(what)?;
             gpu.context.CopyResource(to, &tex);
         }
+        // Both clocks count the same way, in steps of 100 ns.
+        let (mut now, mut rate) = (0, 1);
+        let _ = unsafe { QueryPerformanceCounter(&mut now).and_then(|_| QueryPerformanceFrequency(&mut rate)) };
+        let now = (now as i128 * 10_000_000 / rate.max(1) as i128) as i64;
+        let age = frame.SystemRelativeTime().map_or(0, |t| now - t.Duration).clamp(0, 50_000_000);
+        let taken = Instant::now().checked_sub(Duration::from_nanos(age as u64 * 100)).unwrap_or_else(Instant::now);
         let _ = frame.Close();
-        Ok(true)
+        Ok(Some(taken))
     }
 }
 
@@ -254,10 +263,19 @@ struct Screen {
     source: Source,
     /// The newest picture, not checked yet.
     latest: ID3D11Texture2D,
-    /// The newest picture that was checked. Only this one gets into the video.
+    /// The newest picture that was checked, still without the areas on it.
+    checked: ID3D11Texture2D,
+    /// The same with everything covered. Only this one gets into the video.
     clean: ID3D11Texture2D,
-    /// `latest` is newer than `clean`.
-    pending: bool,
+    /// `latest` is newer than `checked`: when Windows has put it together.
+    pending: Option<Instant>,
+    /// The same for `checked`.
+    taken: Option<Instant>,
+    veil: Option<Veil>,
+    /// What is covered in `clean`; `None` if that has to be done again.
+    covered: Option<Vec<Patch>>,
+    /// Which version of the areas that was.
+    version: u64,
     has_clean: bool,
     /// `clean` is newer than the last composed picture.
     changed: bool,
@@ -283,9 +301,14 @@ impl Screen {
             monitor,
             area: RECT { left: m.x, top: m.y, right: m.x + m.w, bottom: m.y + m.h },
             latest: gpu.texture(w, h)?,
+            checked: gpu.texture(w, h)?,
             clean: gpu.texture(w, h)?,
             source,
-            pending: false,
+            pending: None,
+            taken: None,
+            veil: None,
+            covered: None,
+            version: 0,
             has_clean: false,
             changed: true,
             blocked_until: None,
@@ -326,7 +349,7 @@ impl Screen {
 
     /// Takes over the newest picture if it is clean. `offender`: a window on this display that must not be seen.
     /// Returns what to tell about it.
-    fn accept(&mut self, gpu: &Gpu, now: Instant, offender: Option<Offender>, several: bool) -> Option<String> {
+    fn accept(&mut self, gpu: &Gpu, now: Instant, offender: Option<Offender>, several: bool, watch: &Lookout) -> Option<String> {
         let mut note = None;
         if let Some(offender) = offender {
             self.hold(now);
@@ -342,11 +365,68 @@ impl Screen {
         } else {
             self.blocked_since = None;
         }
-        if self.pending && self.blocked_until.is_none_or(|t| now >= t) {
-            unsafe { gpu.context.CopyResource(&self.clean, &self.latest) };
-            (self.pending, self.has_clean, self.changed) = (false, true, true);
+        let free = self.blocked_until.is_none_or(|t| now >= t) && !watch.holds(&self.area);
+        if free && let Some(taken) = self.pending.take() {
+            unsafe { gpu.context.CopyResource(&self.checked, &self.latest) };
+            (self.taken, self.covered) = (Some(taken), None);
+        }
+        // Windows sends a picture only if something has changed. Without a newer one this is still what the display
+        // shows, so places from before do not count any more. A little earlier, it may be on its way.
+        if self.pending.is_none()
+            && let Some(still) = now.checked_sub(Duration::from_millis(30))
+        {
+            self.taken = self.taken.map(|t| t.max(still));
+        }
+        let Some(taken) = self.taken else { return note };
+        let (patches, version) = watch.patches(&self.id, &self.area, taken);
+        // A new area counts at once, even if nothing moves or the picture is held back. Otherwise a held picture
+        // stays exactly as it is.
+        let again = self.covered.is_none() || (free || version != self.version) && self.covered.as_ref() != Some(&patches);
+        if again {
+            match self.cover(gpu, &patches) {
+                Ok(()) => {
+                    (self.covered, self.version) = (Some(patches), version);
+                    (self.has_clean, self.changed) = (true, true);
+                }
+                Err(e) => {
+                    // Never uncovered: `clean` is still the picture from before.
+                    self.covered = None;
+                    let what = if several { &self.name } else { "the video" };
+                    note = Some(format!("The blur areas cannot be drawn, {what} is frozen. {e}"));
+                }
+            }
         }
         note
+    }
+
+    /// Makes everything for covering areas and tries it out.
+    fn prepare(&mut self, gpu: &Gpu) -> Res<()> {
+        let veil = Veil::new(gpu, &self.checked, self.source.size)?;
+        for cover in Cover::ALL {
+            veil.draw(gpu, &self.checked, &[Patch { cover, rect: [0, 0, 64, 64], parts: vec![[0, 0, 64, 64]], scale: 1.0 }])?;
+        }
+        self.veil = Some(veil);
+        Ok(())
+    }
+
+    /// Turns `checked` into `clean`. If anything goes wrong, `clean` is not touched.
+    fn cover(&mut self, gpu: &Gpu, patches: &[Patch]) -> Res<()> {
+        if patches.is_empty() {
+            unsafe { gpu.context.CopyResource(&self.clean, &self.checked) };
+            return Ok(());
+        }
+        if self.veil.is_none() {
+            self.veil = Some(Veil::new(gpu, &self.checked, self.source.size)?);
+        }
+        let drawn = self.veil.as_ref().expect("was just made").draw(gpu, &self.checked, patches);
+        match drawn {
+            Ok(picture) => unsafe { gpu.context.CopyResource(&self.clean, picture) },
+            Err(e) => {
+                self.veil = None;
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -476,7 +556,25 @@ struct WebcamLayer {
     at: [u32; 4],
 }
 
-/// Draws a picture with soft edges: Direct2D on the same graphics card.
+fn bitmap(context: &ID2D1DeviceContext, t: &ID3D11Texture2D, options: D2D1_BITMAP_OPTIONS) -> Result<ID2D1Bitmap1> {
+    unsafe {
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        t.GetDesc(&mut d);
+        let format = D2D1_PIXEL_FORMAT { format: d.Format, alphaMode: D2D1_ALPHA_MODE_IGNORE };
+        let p = D2D1_BITMAP_PROPERTIES1 { pixelFormat: format, dpiX: 96.0, dpiY: 96.0, bitmapOptions: options, ..Default::default() };
+        context.CreateBitmapFromDxgiSurface(&t.cast::<IDXGISurface>()?, Some(&p))
+    }
+}
+
+/// Direct2D on the same graphics card, and `to` as a target for it.
+fn drawing(gpu: &Gpu, to: &ID3D11Texture2D) -> Result<(ID2D1DeviceContext, ID2D1Bitmap1)> {
+    let dxgi: IDXGIDevice = gpu.device.cast()?;
+    let context = unsafe { D2D1CreateDevice(&dxgi, None)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)? };
+    let target = bitmap(&context, to, D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW)?;
+    Ok((context, target))
+}
+
+/// Draws a picture with soft edges.
 struct Brush {
     context: ID2D1DeviceContext,
     target: ID2D1Bitmap1,
@@ -486,19 +584,10 @@ struct Brush {
 impl Brush {
     fn new(gpu: &Gpu, to: &ID3D11Texture2D, from: &ID3D11Texture2D) -> Res<Self> {
         let what = "Cannot draw the webcam";
-        unsafe {
-            let dxgi: IDXGIDevice = gpu.device.cast().ctx(what)?;
-            let context = D2D1CreateDevice(&dxgi, None).and_then(|d| d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)).ctx(what)?;
-            let bitmap = |t: &ID3D11Texture2D, options| {
-                let format = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE };
-                let p = D2D1_BITMAP_PROPERTIES1 { pixelFormat: format, dpiX: 96.0, dpiY: 96.0, bitmapOptions: options, ..Default::default() };
-                t.cast::<IDXGISurface>().and_then(|s| context.CreateBitmapFromDxgiSurface(&s, Some(&p)))
-            };
-            let target = bitmap(to, D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW).ctx(what)?;
-            let picture = bitmap(from, D2D1_BITMAP_OPTIONS_NONE).ctx(what)?;
-            context.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            Ok(Self { context, target, picture })
-        }
+        let (context, target) = drawing(gpu, to).ctx(what)?;
+        let picture = bitmap(&context, from, D2D1_BITMAP_OPTIONS_NONE).ctx(what)?;
+        unsafe { context.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
+        Ok(Self { context, target, picture })
     }
 
     /// The top left part of the picture with the size of `at`.
@@ -527,6 +616,123 @@ impl Brush {
             self.context.SetTarget(None);
             drawn.ctx(what)
         }
+    }
+}
+
+/// Covers areas so that nobody can bring back what was there.
+struct Veil {
+    context: ID2D1DeviceContext,
+    /// The covered picture, and the same for Direct2D.
+    picture: ID3D11Texture2D,
+    target: ID2D1Bitmap1,
+    /// Makes the spots of color, see `spots.hlsl`.
+    shader: ID3D11ComputeShader,
+    input: ID3D11Buffer,
+    from: ID3D11ShaderResourceView,
+    to: ID3D11UnorderedAccessView,
+    spots: ID2D1Bitmap1,
+}
+
+impl Veil {
+    /// One spot of color is at least this large, in units of 1/96 inch. A line of text has about 20.
+    const SPOT: f32 = 72.0;
+    const SPOTS: (u32, u32) = (8, 5);
+    const SOLID: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.169, g: 0.196, b: 0.231, a: 1.0 };
+
+    fn new(gpu: &Gpu, source: &ID3D11Texture2D, (w, h): (u32, u32)) -> Res<Self> {
+        let what = "Cannot cover areas";
+        let picture = gpu.texture(w, h)?;
+        let (context, target) = drawing(gpu, &picture).ctx(what)?;
+        let code = include_bytes!("spots.hlsl");
+        unsafe {
+            let mut compiled = None;
+            D3DCompile(code.as_ptr() as *const _, code.len(), None, None, None, s!("main"), s!("cs_5_0"), D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &mut compiled, None).ctx(what)?;
+            let compiled = compiled.ok_or(what)?;
+            let compiled = std::slice::from_raw_parts(compiled.GetBufferPointer() as *const u8, compiled.GetBufferSize());
+            let mut shader = None;
+            gpu.device.CreateComputeShader(compiled, None, Some(&mut shader)).ctx(what)?;
+            let size = D3D11_BUFFER_DESC { ByteWidth: 32, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
+            let mut input = None;
+            gpu.device.CreateBuffer(&size, None, Some(&mut input)).ctx(what)?;
+            let mut from = None;
+            gpu.device.CreateShaderResourceView(source, None, Some(&mut from)).ctx(what)?;
+            let small = D3D11_TEXTURE2D_DESC {
+                Width: Self::SPOTS.0,
+                Height: Self::SPOTS.1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_UNORDERED_ACCESS.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                ..Default::default()
+            };
+            let (mut texture, mut to) = (None, None);
+            gpu.device.CreateTexture2D(&small, None, Some(&mut texture)).ctx(what)?;
+            let texture: ID3D11Texture2D = texture.ok_or(what)?;
+            gpu.device.CreateUnorderedAccessView(&texture, None, Some(&mut to)).ctx(what)?;
+            let spots = bitmap(&context, &texture, D2D1_BITMAP_OPTIONS_NONE).ctx(what)?;
+            let (shader, input, from, to) = (shader.ok_or(what)?, input.ok_or(what)?, from.ok_or(what)?, to.ok_or(what)?);
+            Ok(Self { context, picture, target, shader, input, from, to, spots })
+        }
+    }
+
+    /// Fills `spots` with the colors of a part of the picture. Returns how many of them are used.
+    fn blend(&self, gpu: &Gpu, p: &Patch) -> (u32, u32) {
+        let count = |length: i32, most: u32| ((length as f32 / (Self::SPOT * p.scale)) as u32).clamp(1, most);
+        let used = (count(p.rect[2], Self::SPOTS.0), count(p.rect[3], Self::SPOTS.1));
+        let [x, y, w, h] = p.rect;
+        let input = [x, y, w, h, used.0 as i32, used.1 as i32, 0, 0];
+        let c = &gpu.context;
+        unsafe {
+            c.UpdateSubresource(&self.input, 0, None, input.as_ptr() as *const _, 0, 0);
+            c.CSSetShader(&self.shader, None);
+            c.CSSetConstantBuffers(0, Some(&[Some(self.input.clone())]));
+            c.CSSetShaderResources(0, Some(&[Some(self.from.clone())]));
+            c.CSSetUnorderedAccessViews(0, 1, Some(&Some(self.to.clone())), None);
+            c.Dispatch(Self::SPOTS.0, Self::SPOTS.1, 1);
+            c.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+            c.CSSetShaderResources(0, Some(&[None]));
+            c.CSSetShader(None, None);
+        }
+        used
+    }
+
+    /// `from`: the texture `new` was called with.
+    fn draw(&self, gpu: &Gpu, from: &ID3D11Texture2D, patches: &[Patch]) -> Res<&ID3D11Texture2D> {
+        let what = "Cannot cover areas";
+        let c = &self.context;
+        let rect = |[x, y, w, h]: [i32; 4]| D2D_RECT_F { left: x as f32, top: y as f32, right: (x + w) as f32, bottom: (y + h) as f32 };
+        unsafe {
+            gpu.context.CopyResource(&self.picture, from);
+            let solid = c.CreateSolidColorBrush(&Self::SOLID, None).ctx(what)?;
+            c.SetTarget(&self.target);
+            c.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            for p in patches {
+                // One after the other: all of them use the same spots.
+                let used = (p.cover == Cover::Blur).then(|| self.blend(gpu, p));
+                c.BeginDraw();
+                for part in &p.parts {
+                    let part = rect(*part);
+                    // Below everything, in case the spots leave something out.
+                    c.FillRectangle(&part, &solid);
+                    if let Some((w, h)) = used {
+                        c.PushAxisAlignedClip(&part, D2D1_ANTIALIAS_MODE_ALIASED);
+                        // Spread from the middle of the first to the middle of the last spot.
+                        let from = |n: u32| if n > 1 { (0.5, n as f32 - 0.5) } else { (0.25, 0.75) };
+                        let ((left, right), (top, bottom)) = (from(w), from(h));
+                        let middle = D2D_RECT_F { left, top, right, bottom };
+                        c.DrawBitmap(&self.spots, Some(&rect(p.rect)), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, Some(&middle), None);
+                        c.PopAxisAlignedClip();
+                    }
+                }
+                c.EndDraw(None, None).ctx(what)?;
+            }
+            c.SetTarget(None);
+        }
+        // A graphics card that was reset draws nothing and says so only here.
+        unsafe { gpu.device.GetDeviceRemovedReason() }.ctx(what)?;
+        Ok(&self.picture)
     }
 }
 
@@ -1536,10 +1742,20 @@ pub fn record(
     webcam: &LiveWebcam,
     control: &Control,
     progress: &Mutex<Progress>,
+    watch: &Lookout,
 ) -> Res<Option<String>> {
     let _rt = Runtime::new()?;
     let gpu = Gpu::new(cfg.graphics.as_deref())?;
     let mut screens = cfg.displays.iter().map(|d| Screen::open(&gpu, &d.monitor, cfg.cursor)).collect::<Res<Vec<_>>>()?;
+    for s in &mut screens {
+        // Before the first picture: this takes a moment, and an area can also be added later. Without any area
+        // nothing depends on it yet.
+        if let Err(e) = s.prepare(&gpu)
+            && !cfg.areas.is_empty()
+        {
+            return Err(format!("The blur areas cannot be drawn, so nothing was recorded. {e}"));
+        }
+    }
     let several = screens.len() > 1;
     let mut videos = cfg.videos.clone();
     let clock = Arc::new(Clock::default());
@@ -1601,21 +1817,22 @@ pub fn record(
             sound.set_volumes(v);
         }
         // Order matters: fetch the frames of all displays first, then check whether they were clean.
-        let fetched: Vec<Res<bool>> = screens.iter().map(|s| if s.gone { Ok(false) } else { s.source.latest(&gpu, &s.latest) }).collect();
+        let fetched: Vec<Res<Option<Instant>>> = screens.iter().map(|s| if s.gone { Ok(None) } else { s.source.latest(&gpu, &s.latest) }).collect();
         let now = Instant::now();
         let certain: Vec<bool> = screens.iter_mut().map(|s| s.locate(now)).collect();
         let areas: Vec<RECT> = screens.iter().map(|s| s.area).collect();
         let mut note = None;
         let checked = fetched.into_iter().zip(certain).zip(filter.offenders(&areas));
+        watch.check();
         for (s, ((new, certain), offender)) in screens.iter_mut().zip(checked) {
             match new {
-                Ok(new) => s.pending |= new,
+                Ok(new) => s.pending = new.or(s.pending),
                 // A display that was just unplugged is no reason to stop.
                 Err(e) if certain => result = Err(e),
                 Err(_) => {}
             }
             if certain {
-                note = note.or(s.accept(&gpu, now, offender, several));
+                note = note.or(s.accept(&gpu, now, offender, several, watch));
             } else if s.gone {
                 note = note.or(Some(format!("{} is not connected any more. Its last picture stays in the video.", s.name)));
             }
@@ -1765,8 +1982,13 @@ mod tests {
             graphics: None,
             shortcuts: Vec::new(),
             places: Default::default(),
+            areas: Vec::new(),
             output: Vec::new(),
         }
+    }
+
+    fn nothing_covered() -> Arc<Lookout> {
+        Lookout::new(Arc::new(Filter::new(&[])), Vec::new(), std::iter::empty(), Vec::new())
     }
 
     impl Writer {
@@ -1808,6 +2030,90 @@ mod tests {
 
     fn near(a: [u8; 3], b: [u8; 3]) -> bool {
         a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 6)
+    }
+
+    /// All pixels of a part as RGB.
+    fn pixels(gpu: &Gpu, t: &ID3D11Texture2D, [x, y, w, h]: [i32; 4]) -> Vec<[u8; 3]> {
+        unsafe {
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            t.GetDesc(&mut d);
+            (d.Usage, d.BindFlags, d.CPUAccessFlags, d.MiscFlags) = (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32, 0);
+            let mut copy = None;
+            gpu.device.CreateTexture2D(&d, None, Some(&mut copy)).unwrap();
+            let copy = copy.unwrap();
+            gpu.context.CopyResource(&copy, t);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            gpu.context.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+            let all = std::slice::from_raw_parts(m.pData as *const u8, (m.RowPitch * d.Height) as usize);
+            let at = |x: i32, y: i32| (y as u32 * m.RowPitch + x as u32 * 4) as usize;
+            let list = (y..y + h).flat_map(|y| (x..x + w).map(move |x| (x, y))).map(|(x, y)| [all[at(x, y) + 2], all[at(x, y) + 1], all[at(x, y)]]).collect();
+            gpu.context.Unmap(&copy, 0);
+            list
+        }
+    }
+
+    /// Real writing of Windows, lines below each other.
+    fn writing(gpu: &Gpu, t: &ID3D11Texture2D, lines: &[&str], height: i32, ink: u32, ground: u32) {
+        use windows::Win32::Graphics::Gdi::*;
+        let (w, h) = (800, 400);
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let head = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() };
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(Some(dc), &BITMAPINFO { bmiHeader: head, ..Default::default() }, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let old = SelectObject(dc, bmp.into());
+            let brush = CreateSolidBrush(COLORREF(ground));
+            FillRect(dc, &RECT { left: 0, top: 0, right: w, bottom: h }, brush);
+            let font = CreateFontW(-height, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, windows::core::w!("Segoe UI"));
+            let before = SelectObject(dc, font.into());
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, COLORREF(ink));
+            for (i, l) in lines.iter().enumerate() {
+                let _ = TextOutW(dc, 60, 60 + i as i32 * height * 3 / 2, &l.encode_utf16().collect::<Vec<_>>());
+            }
+            let _ = GdiFlush();
+            gpu.upload(t, w as usize, h as usize, std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize));
+            SelectObject(dc, before);
+            SelectObject(dc, old);
+            let _ = (DeleteObject(font.into()), DeleteObject(brush.into()), DeleteObject(bmp.into()), DeleteDC(dc));
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn writing_below_an_area_cannot_be_told_apart() {
+        let gpu = Gpu::new(None).unwrap();
+        let t = gpu.texture(800, 400).unwrap();
+        let veil = Veil::new(&gpu, &t, (800, 400)).unwrap();
+        let rect = [40, 50, 520, 150];
+        let texts = [["Account 4711 0815 2342", "Password: correct horse"], ["Account 9999 1111 8888", "Password: MMMWWW illlij"], ["iiiii lllll ..... ,,,,", "WWWWW MMMMM @@@@@ #####"]];
+        let mut most = 0;
+        for (ink, ground) in [(0, 0xFFFFFF), (0xE0E0E0, 0x1E1E1E), (0x606060, 0xF3F3F3), (0xD07000, 0xFFFFFF), (0xFFFFFF, 0xB06020), (0x202020, 0x909090), (0xB0B0B0, 0x404040)] {
+            for (height, scale) in [(12, 1.0), (16, 1.0), (24, 1.0), (24, 1.5), (32, 2.0)] {
+                for count in [1, 2] {
+                    let look = |cover| texts.map(|l| {
+                        writing(&gpu, &t, &l[..count], height, ink, ground);
+                        let patch = Patch { cover, rect, parts: vec![rect], scale };
+                        let picture = veil.draw(&gpu, &t, &[patch]).unwrap();
+                        // Around it nothing changes.
+                        for around in [[0, 0, 800, 50], [0, 200, 800, 200], [560, 50, 240, 150]] {
+                            assert_eq!(pixels(&gpu, picture, around), pixels(&gpu, &t, around));
+                        }
+                        pixels(&gpu, picture, rect)
+                    });
+                    let [a, b, c] = look(Cover::Solid);
+                    assert!(a == b && b == c && a.iter().all(|p| near(*p, [43, 50, 59])), "solid");
+                    let [a, b, c] = look(Cover::Blur);
+                    let far = |a: &[[u8; 3]], b: &[[u8; 3]]| a.iter().flatten().zip(b.iter().flatten()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                    let off = far(&a, &b).max(far(&a, &c));
+                    if off > 0 {
+                        println!("ink {ink:06x} on {ground:06x}, {height} px, scale {scale}, {count} lines: {off}");
+                    }
+                    most = most.max(off);
+                }
+            }
+        }
+        assert_eq!(most, 0, "the texts look different");
     }
 
     #[test]
@@ -1879,7 +2185,11 @@ mod tests {
         };
         let plain = (Outline::Rectangle, false);
         let mut wrong = Vec::new();
-        for (before, after) in [(plain, plain), (plain, (Outline::Circle, false)), ((Outline::Circle, false), plain), ((Outline::Rounded, true), plain), (plain, (Outline::Rectangle, true))] {
+        let changes = [(plain, plain), (plain, (Outline::Circle, false)), ((Outline::Circle, false), plain), ((Outline::Rounded, true), plain), (plain, (Outline::Rectangle, true))];
+        // Direct2D also draws areas; this one is at the bottom, where nothing is compared.
+        let area = Area::on_display(Cover::Blur, [m.x, m.y + m.h * 3 / 4, m.w / 2, m.h / 8], std::slice::from_ref(&m)).unwrap();
+        for ((before, after), areas) in changes.into_iter().flat_map(|c| [(c, Vec::new()), (c, vec![area.clone()])]) {
+            let watch = Lookout::new(Arc::new(Filter::new(&[])), areas, std::iter::empty(), vec![m.clone()]);
             let gpu = Gpu::new(None).unwrap();
             let mut screen = [Screen::open(&gpu, &m, false).unwrap()];
             let (conv, mut c) = Film::compose(&gpu, &screen, &cfg.videos[0]).unwrap();
@@ -1889,8 +2199,8 @@ mod tests {
             // Until shortly after the change: some cards notice new pictures again after about 200 ms.
             while n < 12 {
                 let s = &mut screen[0];
-                s.pending |= s.source.latest(&gpu, &s.latest).unwrap();
-                let _ = s.accept(&gpu, Instant::now(), None, false);
+                s.pending = s.source.latest(&gpu, &s.latest).unwrap().or(s.pending);
+                let _ = s.accept(&gpu, Instant::now(), None, false, &watch);
                 if s.has_clean {
                     let (outline, mirror) = if n < 4 { before } else { after };
                     let w = Webcam { on: true, outline, mirror, ..Default::default() };
@@ -2741,6 +3051,7 @@ mod tests {
     /// Not a test but a measurement: how many pictures are left out at 60 fps. Covers the displays with moving
     /// bars, so it runs only on request:
     /// `CLEAN_RECORDER_MEASURE=1 cargo test --release dropped_pictures -- --ignored --nocapture`
+    /// With `CLEAN_RECORDER_AREAS=5` there are five areas on each display.
     #[test]
     #[ignore]
     fn dropped_pictures() {
@@ -2770,7 +3081,15 @@ mod tests {
                     let mut filter = Filter::new(&[]);
                     filter.allow_all = true;
                     let filter = Arc::new(filter);
-                    record(&cfg, &filter, &LiveWebcam::new(Webcam::default()), &control, &Mutex::default())
+                    let count = std::env::var("CLEAN_RECORDER_AREAS").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+                    let areas = (0..count).flat_map(|i| {
+                        let chosen = &chosen;
+                        let cover = Cover::ALL[i as usize % 2];
+                        chosen.iter().filter_map(move |m| Area::on_display(cover, [m.x + m.w / 10, m.y + m.h * (i + 1) / 7, m.w / 2, m.h / 10], chosen))
+                    });
+                    let watch = Lookout::new(filter.clone(), areas.collect(), std::iter::empty(), chosen.clone());
+                    let _watching = super::super::guard::Watching::start(watch.clone());
+                    record(&cfg, &filter, &LiveWebcam::new(Webcam::default()), &control, &Mutex::default(), &watch)
                 });
                 std::thread::sleep(Duration::from_secs(8));
                 control.stop.store(true, Ordering::Relaxed);
@@ -2827,7 +3146,7 @@ mod tests {
                     super::super::display::use_real_pixels();
                     let mut filter = Filter::new(&[]);
                     filter.allow_all = true;
-                    record(&cfg, &Arc::new(filter), &LiveWebcam::new(Webcam::default()), &control, &Mutex::default())
+                    record(&cfg, &Arc::new(filter), &LiveWebcam::new(Webcam::default()), &control, &Mutex::default(), &nothing_covered())
                 });
                 std::thread::sleep(Duration::from_secs(2));
                 if with {

@@ -303,7 +303,7 @@ fn parent(path: &str) -> &str {
     path.rfind('\\').map_or("", |i| &path[..i])
 }
 
-fn class_name(w: HWND) -> String {
+pub fn class_name(w: HWND) -> String {
     let mut buf = [0u16; 128];
     let n = unsafe { GetClassNameW(w, &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
@@ -319,6 +319,10 @@ fn pid_of(w: HWND) -> u32 {
 pub fn identity(w: HWND) -> Option<(u32, u64)> {
     let pid = pid_of(w);
     Some((pid, query_process(pid).created?))
+}
+
+pub fn is_own(w: HWND) -> bool {
+    pid_of(w) == unsafe { GetCurrentProcessId() }
 }
 
 fn window_aumid(w: HWND) -> Option<String> {
@@ -369,7 +373,7 @@ fn query_process(pid: u32) -> Proc {
     out
 }
 
-fn cloaked(w: HWND) -> bool {
+pub fn cloaked(w: HWND) -> bool {
     let mut v = 0u32;
     unsafe { DwmGetWindowAttribute(w, DWMWA_CLOAKED, &mut v as *mut _ as *mut _, 4) }.is_ok() && v != 0
 }
@@ -411,17 +415,20 @@ pub fn app_windows() -> Vec<HWND> {
 }
 
 fn is_app_window(w: HWND) -> bool {
+    is_main(w) && !is_own(w) && unsafe { GetWindowTextLengthW(w) } > 0
+}
+
+/// The same for a window that may not have its title yet.
+pub fn is_main(w: HWND) -> bool {
     unsafe {
         let ex = GetWindowLongW(w, GWL_EXSTYLE) as u32;
         let owned = GetWindow(w, GW_OWNER).is_ok_and(|o| !o.is_invalid());
         (ex & WS_EX_APPWINDOW.0 != 0 || (!owned && ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0))
-            && GetWindowTextLengthW(w) > 0
-            && pid_of(w) != GetCurrentProcessId()
             && !SYSTEM_CLASSES.contains(&class_name(w).as_str())
     }
 }
 
-fn see_through(w: HWND) -> bool {
+pub fn see_through(w: HWND) -> bool {
     let ex = unsafe { GetWindowLongW(w, GWL_EXSTYLE) } as u32;
     ex & WS_EX_TRANSPARENT.0 != 0 && ex & WS_EX_LAYERED.0 != 0
 }

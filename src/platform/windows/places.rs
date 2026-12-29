@@ -48,17 +48,27 @@ pub fn held(w: HWND) -> bool {
     }
 }
 
+/// How a window looks. Browsers in full screen can be maximized at the same time.
+pub fn state_of(w: HWND, frame: [i32; 4], displays: &[MonitorInfo]) -> WindowState {
+    let whole = |m: &MonitorInfo| frame == [m.x, m.y, m.w, m.h];
+    if style(w) & WS_CAPTION.0 != WS_CAPTION.0 && displays.iter().any(whole) {
+        WindowState::FullScreen
+    } else if zoomed(w) {
+        WindowState::Maximized
+    } else {
+        WindowState::Normal
+    }
+}
+
 /// Where a window is; `None` if it is minimized or on none of the displays.
 fn place_of(w: HWND, displays: &[MonitorInfo]) -> Option<WindowPlace> {
     if iconic(w) {
         return None;
     }
     let rect = as_array(filter::frame_rect(w)?);
-    let whole = |m: &MonitorInfo| rect == [m.x, m.y, m.w, m.h];
     let state = match zoomed(w) {
         true => WindowState::Maximized,
-        false if displays.iter().any(whole) && style(w) & WS_CAPTION.0 != WS_CAPTION.0 => WindowState::FullScreen,
-        false => WindowState::Normal,
+        false => state_of(w, rect, displays),
     };
     WindowPlace::of(rect, state, displays)
 }
@@ -117,6 +127,8 @@ struct Moving {
     /// Steps since it was there the last time, and where it was before the last one.
     tries: u32,
     from: Option<RECT>,
+    /// It was there at least once.
+    arrived: bool,
 }
 
 /// One main window of an app.
@@ -185,7 +197,7 @@ impl Keeper {
         let n = self.slot(app, w);
         let place = filter.ids(app).find_map(|id| self.places.get(id)).and_then(|l| l.get(n));
         let Some(place) = place.filter(|p| displays.iter().any(|m| m.id == p.display)).cloned() else { return false };
-        self.moving.push(Moving { window: key, place, since: Instant::now(), tries: 0, from: None });
+        self.moving.push(Moving { window: key, place, since: Instant::now(), tries: 0, from: None, arrived: false });
         true
     }
 
@@ -203,7 +215,6 @@ impl Keeper {
                 self.show(w, app, filter, displays);
             }
         }
-        let mut arrived = Vec::new();
         self.moving.retain_mut(|m| {
             let w = hwnd(m.window);
             // Never against the user.
@@ -213,7 +224,7 @@ impl Keeper {
             let Some(d) = displays.iter().find(|d| d.id == m.place.display) else { return false };
             if step(w, &m.place, d) {
                 m.tries = 0;
-                arrived.push(m.window);
+                m.arrived = true;
             } else {
                 let now = window_rect(w);
                 m.tries = if now == m.from { m.tries + 1 } else { 0 };
@@ -236,6 +247,12 @@ impl Keeper {
                 s.seen = (s.seen.is_some() || s.put.as_ref() != Some(&now)).then_some(now);
             }
         }
+    }
+
+    /// Windows that have their place, or never get one.
+    pub fn settled(&self) -> HashSet<isize> {
+        let on_the_way = |w: isize| self.moving.iter().any(|m| m.window == w && !m.arrived);
+        self.slots.values().flatten().map(|s| s.window).filter(|w| !on_the_way(*w)).collect()
     }
 
     /// Where the windows are, for the next recording. Those that were not touched are `None`.

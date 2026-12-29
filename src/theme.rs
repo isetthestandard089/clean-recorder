@@ -96,6 +96,31 @@ pub mod video {
     pub const EMPTY: Color32 = rgb(0xE2E7EB);
     pub const WINDOW_EDGE: Color32 = rgb(0x9AA5B0);
     pub const WINDOW_NAME: Color32 = rgb(0x55616E);
+    /// As in `Veil` in `capture.rs`.
+    pub const SOLID: Color32 = rgb(0x2B323B);
+    /// Patches of a blurred area, one after the other.
+    pub const BLUR: [Color32; 5] = [rgb(0xC9D0D6), rgb(0xE3E7EA), rgb(0xB9C1C9), rgb(0xD7DCE0), rgb(0xC0C8CF)];
+}
+
+/// A covered area as it looks in the video.
+pub fn veil(p: &Painter, rect: Rect, solid: bool) {
+    if solid {
+        p.rect_filled(rect, 0.0, video::SOLID);
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    const W: u32 = 7;
+    const H: u32 = 4;
+    for (x, y) in (0..H).flat_map(|y| (0..W).map(move |x| (x, y))) {
+        let at = rect.min + vec2(x as f32 / (W - 1) as f32, y as f32 / (H - 1) as f32) * rect.size();
+        mesh.colored_vertex(at, video::BLUR[(x * 3 + y * 7 + x * y) as usize % video::BLUR.len()]);
+        if x + 1 < W && y + 1 < H {
+            let i = y * W + x;
+            mesh.add_triangle(i, i + 1, i + W);
+            mesh.add_triangle(i + 1, i + W, i + W + 1);
+        }
+    }
+    p.add(mesh);
 }
 
 /// With a fixed type, a plain number would be ambiguous.
@@ -445,6 +470,7 @@ pub enum Icon {
     Display,
     /// A window that has its place.
     Placed,
+    Delete,
 }
 
 /// Draws an icon into a square with the given side length.
@@ -515,6 +541,11 @@ pub fn icon(p: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
         Icon::Placed => {
             path(&[(-0.38, -0.3), (0.38, -0.3), (0.38, 0.3), (-0.38, 0.3), (-0.38, -0.3)]);
             p.circle_filled(center, size * 0.12, color);
+        }
+        Icon::Delete => {
+            path(&[(-0.36, -0.24), (0.36, -0.24)]);
+            path(&[(-0.13, -0.26), (-0.13, -0.4), (0.13, -0.4), (0.13, -0.26)]);
+            path(&[(-0.27, -0.22), (-0.21, 0.4), (0.21, 0.4), (0.27, -0.22)]);
         }
         Icon::Speaker | Icon::Muted => {
             path(&[(-0.42, -0.14), (-0.24, -0.14), (-0.02, -0.34), (-0.02, 0.34), (-0.24, 0.14), (-0.42, 0.14), (-0.42, -0.14)]);
@@ -638,10 +669,12 @@ pub struct Round<'a> {
     size: f32,
     red: bool,
     below: bool,
+    /// Only the icon, the name is for screen readers.
+    quiet: bool,
 }
 
 pub fn round(icon: Icon, text: &str, size: f32) -> Round<'_> {
-    Round { icon, text, size, red: false, below: false }
+    Round { icon, text, size, red: false, below: false, quiet: false }
 }
 
 impl Round<'_> {
@@ -655,26 +688,42 @@ impl Round<'_> {
         self.below = true;
         self
     }
+    /// Without its name. Say it when the mouse is over it.
+    pub fn quiet(mut self) -> Self {
+        self.quiet = true;
+        self
+    }
 }
 
 impl Widget for Round<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let c = palette(ui);
         let text = ui.painter().layout_no_wrap(self.text.into(), bold(if self.below { 13.0 } else { 15.0 }), c.ink);
-        let size = if self.below {
+        let size = if self.quiet {
+            Vec2::splat(self.size)
+        } else if self.below {
             vec2(self.size.max(text.size().x), self.size + 8.0 + text.size().y)
         } else {
             vec2(self.size + 12.0 + text.size().x, self.size)
         };
         let (rect, all) = ui.allocate_exact_size(size, Sense::hover());
         let half = self.size / 2.0;
-        let center = if self.below { pos2(rect.center().x, rect.top() + half) } else { pos2(rect.left() + half, rect.center().y) };
+        let center = if self.quiet {
+            rect.center()
+        } else if self.below {
+            pos2(rect.center().x, rect.top() + half)
+        } else {
+            pos2(rect.left() + half, rect.center().y)
+        };
         let circle = Rect::from_center_size(center, Vec2::splat(self.size));
         // The name is only text: a click on it must not start or stop a recording.
         let r = ui.interact(circle, all.id.with("button"), Sense::click());
         r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), self.text));
         body(ui, &r, circle, PILL, Height::Button);
         icon(ui.painter(), self.icon, center, self.size * 0.42, if self.red { c.accent } else { c.ink });
+        if self.quiet {
+            return r;
+        }
         let at = if self.below {
             pos2(rect.center().x - text.size().x / 2.0, rect.bottom() - text.size().y)
         } else {
