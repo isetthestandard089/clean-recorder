@@ -4,7 +4,7 @@
 
 <p align="center">Screen recorder for Windows 11. The video shows only the wallpaper, icons and apps you choose.</p>
 
-![Demo: choose apps and displays, arrange them, place the webcam, check the sound, pick a platform, record](docs/demo.gif)
+![Demo: choose apps and displays, arrange them, place the webcam, cover private areas, check the sound, pick a platform, record](docs/demo.gif)
 
 [Watch the demo in full quality](docs/demo.mp4)
 
@@ -24,16 +24,17 @@
 - Pause and continue
 - Shortcuts of your choice
 - Light and dark look
+- Feels familiar: preview in the middle, start at the bottom, everything rare under **Settings**
 - Choice of the graphics card, if your PC has more than one
 - Templates for setups you use often
 
 | Set up | Arrange displays | One video per display |
 | --- | --- | --- |
-| ![Main window with three displays in one video and the webcam](docs/screenshot.png) | ![A display is moved in the preview and snaps to the one next to it](docs/arrange.png) | ![Menu with the videos of three displays](docs/per-display.png) |
+| ![Main window: preview, apps on the right, sources and the record button at the bottom](docs/screenshot.png) | ![A display is moved in the preview and snaps to the one next to it](docs/arrange.png) | ![Menu with the videos of three displays](docs/per-display.png) |
 
 | Vertical for TikTok | While recording | Result |
 | --- | --- | --- |
-| ![Main window with the TikTok format, dark look](docs/formats.png) | ![Control window with volumes, dark look](docs/control.png) | ![Frame of a finished video](docs/result.png) |
+| ![Main window with the TikTok format, dark look](docs/formats.png) | ![Control window with the settings while recording, dark look](docs/control.png) | ![Frame of a finished video](docs/result.png) |
 
 ## Start
 
@@ -44,13 +45,19 @@ The program is not signed, so Windows may show a warning the first time.
 
 ## Your first recording
 
-1. For each app you want to show, choose a **Window** setting. Its icon is then on the desktop and in the taskbar of the video.
+The preview in the middle shows your video. On the right are your displays, **Apps** and **Desktop**; at the bottom are format, file name, microphone, PC sound, webcam and the red button.
+
+1. For each app you want to show, choose a **Window** setting under **Apps**. Its icon is then on the desktop and in the taskbar of the video.
    - **On launch**: opens by itself when the recording starts
    - **Open**: appears once you open the app in the video
    - **Hidden**: never visible, neither its window nor its icon
+
+   The eye next to an app hides it with one click. One more click brings back what you had chosen.
 2. Click **Set up desktop** to [place your apps and cover private areas](#set-up-the-desktop) without recording, and **Done** when you are finished.
-3. Click **Start recording**. Recording begins after three seconds.
+3. Click the red button, **Start recording**. Recording begins after three seconds.
 4. Press **Ctrl+Shift+F8** to pause and to continue, **Ctrl+Shift+F9** to finish. You can [change the shortcuts](#shortcuts).
+
+Afterwards the preview shows the name of your video and **Show in folder**. The folder button next to the file name opens all recordings at any time.
 
 ## Set up the desktop
 
@@ -88,11 +95,11 @@ Places and areas are part of your settings and of templates. Titles of windows a
 
 The main window turns into a small control window. It is not visible in the video. It opens on a display you do not record if there is one, otherwise in a corner of a recorded one; you can drag it anywhere.
 
-- **Top**: duration, **Pause** and **Stop**
+- **Top**: duration, **Pause** and **Stop**. The X of the window asks first, and the recording goes on until you choose **Stop and save**.
 - **Apps**: add or remove apps. **On launch** starts the app right away or brings its window to the front, **Open** lets you open it yourself, **Hidden** removes it from the video.
 - **Sound**: microphone and PC sound with volume, mute and live level, also for every app in the video. An app you add gets its row by itself.
-- **Settings**: webcam with its shape, wallpaper, taskbar, mouse pointer and notifications
 - **Blur**: add, change and remove [blur areas](#blur-areas)
+- **Settings**: webcam with its shape, wallpaper, taskbar, mouse pointer and notifications
 
 Press **Ctrl+Shift+F6** to hide the control window and to show it again. The recording continues.
 
@@ -100,7 +107,16 @@ Changes apply to the current recording only. Afterwards your setup is as it was 
 
 With **Every app**, an app you add gets its own audio file once it is heard, filled up with silence from the start of the video. The file of an app you remove or close goes on silently, and continues if the app comes back.
 
-Save a setup as a **template** to load it again later.
+Save a setup as a **template** to load it again later, with **Templates** at the top left or **Ctrl+S**.
+
+## Settings
+
+**Settings** at the top right, or **Ctrl+,**, has what you rarely change. Everything counts at once, and **Esc** closes it.
+
+- **General**: light or dark look, save location
+- **Video**: resolution, frames per second, quality, [graphics card](#graphics-card)
+- **Audio**: [separate audio tracks](#separate-audio-tracks), [sound check](#volume-and-sound-check)
+- **Shortcuts**: [the keys while recording](#shortcuts)
 
 ## Shortcuts
 
@@ -111,9 +127,9 @@ Save a setup as a **template** to load it again later.
 | **Ctrl+Shift+F8** | Pause and resume |
 | **Ctrl+Shift+F9** | Stop |
 
-Click **Shortcuts** at the top to change them: click one, press the new keys, done. **Esc** cancels, **Remove** leaves one without keys, and **Reset** brings all four back.
+Change them in **Settings** under **Shortcuts**: click one, press the new keys, done. **Esc** cancels, **Remove** leaves one without keys, and **Reset** brings all four back.
 
-![Window with the four shortcuts, each with a button to remove it](docs/shortcuts.png)
+![Settings with the four shortcuts, each with a button to remove it](docs/shortcuts.png)
 
 - A shortcut is a key together with **Ctrl** or **Alt**, with **Shift** as well if you like, or one of **F1** to **F24** alone. Keys that Windows needs itself, such as **Alt+F4**, and the Windows key are not possible.
 - If another program already uses the keys, you see that right away.
@@ -122,9 +138,20 @@ Click **Shortcuts** at the top to change them: click one, press the new keys, do
 
 The shortcuts belong to your PC and are not part of templates.
 
+In the main window these keys work, as in most programs:
+
+| Keys | What they do |
+| --- | --- |
+| **Ctrl+F** | Search the apps |
+| **Ctrl+S** | Save as a template, or save the changes to the loaded one |
+| **Ctrl+,** | Open the settings |
+| **Ctrl+Z** | Take back the last step in the arrangement |
+| **Esc** | Close what was opened last |
+| **Tab**, **Space**, arrow keys | Reach and use everything without a mouse |
+
 ## Notifications
 
-With **Hide notifications**, which is on at first, no banner of a Windows notification gets into the video:
+With **Hide notifications** under **Desktop**, which is on at first, no banner of a Windows notification gets into the video:
 
 - While you record or set up the desktop, **Do not disturb** of Windows is on. Notifications wait in the notification center, and nothing is lost. Afterwards it is as it was before: if you had it on, it stays on.
 - If a banner appears nevertheless, for example because your organization does not allow the change, the video keeps its last clean picture until the banner is gone. The control window tells you so. The sound of the notification can then be in the video with **All sound**.
@@ -133,7 +160,7 @@ Notifications that programs draw themselves are ordinary windows and are kept ou
 
 ## Several displays
 
-Under **Display**, choose as many displays as you like, or **All displays**. The chosen ones are pressed in and have a red dot. Each gets the wallpaper and, if you like, the taskbar; the icons are only on one of them: your main display if it is chosen, otherwise the first one. Displays that are not chosen stay as they are.
+At the top right, choose as many displays as you like, or **All displays**. The chosen ones are pressed in and have a red dot. Each gets the wallpaper and, if you like, the taskbar; the icons are only on one of them: your main display if it is chosen, otherwise the first one. Displays that are not chosen stay as they are.
 
 The menu below the preview decides what you get.
 
@@ -159,11 +186,11 @@ If you unplug a display while recording, the video goes on with its last picture
 
 ## Light and dark
 
-The program follows the Windows setting. The switch with sun and moon at the top right changes the look, and your choice is kept. If **Animation effects** are off in Windows, nothing moves here either.
+The program follows the Windows setting. To choose for yourself, use **Look** in **Settings** under **General**. If **Animation effects** are off in Windows, nothing moves here either.
 
 ## Format
 
-Choose the platform under **Format**, and the video gets the right size:
+The first button at the bottom left has format and resolution. Choose the platform, and the video gets the right size:
 
 | Shape | Size | Platforms |
 | --- | --- | --- |
@@ -176,7 +203,8 @@ Choose the platform under **Format**, and the video gets the right size:
 
 ## Sound and webcam
 
-- **Microphone** and **PC sound** have their own switches. Both end up in one audio track, which is silent if both are off, unless you choose separate tracks. Use headphones, otherwise the microphone picks up the PC sound again.
+- A click on **Microphone**, **PC sound** or **Webcam** at the bottom switches it on or off; what is off is crossed out. The arrow next to it has the device and more options.
+- Microphone and PC sound end up in one audio track, which is silent if both are off, unless you choose separate tracks. Use headphones, otherwise the microphone picks up the PC sound again.
 - If the chosen microphone is not connected, the default one of Windows is used, and a line below the preview tells you so. As soon as you plug yours in again, it is back.
 - For PC sound, choose what is recorded:
   - **Only apps in the video**: apps set to **On launch** or **Open**, even while their window is closed. Apps set to **Hidden**, File Explorer and the sounds of Windows itself stay silent. Apps you add or remove while recording are heard or silent from then on.
@@ -196,11 +224,11 @@ Templates remember all of this.
 
 ## Graphics card
 
-If your PC has more than one graphics card, as many laptops do, choose under **Graphics card** which one records. **Automatic** leaves it to Windows; the menu shows which one that is. A faster card manages more and larger videos at once.
+If your PC has more than one graphics card, as many laptops do, choose in **Settings** under **Video** which one records. **Automatic** leaves it to Windows; the menu shows which one that is. A faster card manages more and larger videos at once.
 
 ### Volume and sound check
 
-Click **Sound check** to set the volumes before you record. Every source has a slider from 0 to 150 %, a mute button and a live level that warns you when it is too loud.
+Choose **Sound check** in the menu of the microphone or the PC sound to set the volumes before you record. Every source has a slider from 0 to 150 %, a mute button and a live level that warns you when it is too loud.
 
 - The sliders change only the video, not what you hear on your PC.
 - The slider for all PC sound also applies to every app: an app at 50 % is at 25 % in the video if PC sound is at 50 % as well.
@@ -211,7 +239,7 @@ The microphone and the apps are recorded only while the sound check is open.
 
 ### Separate audio tracks
 
-Choose under **Separate audio tracks** what you get for editing the sound later:
+Choose in **Settings** under **Audio** what you get for editing the sound later:
 
 - **Off**: one audio track with everything
 - **Mic and apps**: microphone and apps as tracks of their own in the video
@@ -305,6 +333,7 @@ The program is then in `target\release\clean-recorder.exe`.
 | --- | --- |
 | `src/ui.rs` | User interface |
 | `src/theme.rs` | Colors, distances, fonts and controls of the user interface |
+| `src/background.rs` | Slow work in the background, so that the user interface never waits |
 | `src/model.rs` | Settings, templates, arrangement of displays, app name (`APP_NAME`) |
 | `src/wallpaper.rs` | Wallpapers |
 | `src/platform/windows/display.rs` | Connected displays |
@@ -328,7 +357,7 @@ The program is then in `target\release\clean-recorder.exe`.
 | `src/platform/windows/thumbs.rs` | Live thumbnails in the preview |
 | `src/platform/stub.rs` | Sample data to view the user interface without Windows, or on Windows with `cargo run --features sample` |
 
-To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.8.0`. GitHub then builds the program and prepares a draft release, which you check and publish.
+To publish a version, set it in `Cargo.toml` and push a matching tag such as `v2.0.0`. GitHub then builds the program and prepares a draft release, which you check and publish.
 
 Settings and templates are stored in `%APPDATA%\Clean Recorder\settings.json`.
 
