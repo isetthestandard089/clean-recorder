@@ -40,12 +40,12 @@ enum Tab {
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Apps,
-    /// Only while recording, a test run has no sound.
+    /// Only while recording, setting up the desktop needs no sound.
     Sound,
     Settings,
 }
 
-/// Wallpaper in full size for a recording or test run.
+/// Wallpaper in full size, to record or to set up the desktop.
 struct Scenery {
     of: Wallpaper,
     /// One for each display.
@@ -634,7 +634,7 @@ impl App {
             heading(ui, "Sound check");
             let live = state.phase == CheckPhase::Live;
             let what = match state.phase {
-                CheckPhase::Live => "Set the volumes, then record a test to hear how your video will sound.".to_string(),
+                CheckPhase::Live => "Set the volumes, then click “Test sound” to hear how your video will sound.".to_string(),
                 CheckPhase::Recording(1) => "Recording the test, 1 second left. Talk and let your apps play.".into(),
                 CheckPhase::Recording(n) => format!("Recording the test, {n} seconds left. Talk and let your apps play."),
                 CheckPhase::Playing => "Your test plays in a loop. Move the sliders to hear the difference.".into(),
@@ -660,7 +660,7 @@ impl App {
             ui.horizontal(|ui| {
                 let sound = self.settings.microphone_among(&self.devices).is_some() || self.settings.system_audio;
                 if live {
-                    let r = ui.add_enabled(sound, pill("Record test"));
+                    let r = ui.add_enabled(sound, pill("Test sound"));
                     if r.on_hover_text(format!("{CHECK_SECONDS} seconds, only kept until you close this window")).clicked() {
                         check.test();
                     }
@@ -1215,7 +1215,7 @@ impl App {
         self.scenery = None;
         self.search.clear();
         self.msg = match result {
-            Ok(saved) if saved.files.is_empty() => Message::info("Test run finished. Nothing was recorded."),
+            Ok(saved) if saved.files.is_empty() => Message::info(setup_message(0, 0, false)),
             Ok(Saved { mut files, note }) => {
                 let names: Vec<_> = files.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy()).collect();
                 let folder = audio_folder(&files);
@@ -1324,8 +1324,7 @@ impl App {
             // The buttons first, the rest gets what they leave free.
             let mut buttons = ui.new_child(UiBuilder::new().max_rect(row).id_salt("buttons").layout(Layout::right_to_left(Align::Center)));
             buttons.spacing_mut().item_spacing.x = 14.0;
-            let stop = round(Icon::Stop, if self.recording { "Stop" } else { "End test run" }, 52.0).below();
-            let stop = if self.recording { stop.red() } else { stop };
+            let stop = if self.recording { round(Icon::Stop, "Stop", 52.0).red() } else { round(Icon::Check, "Done", 52.0) }.below();
             let keys = |c: Command| self.settings.shortcuts.get(c).map(|k| shortcut_text(&k));
             let hint = |r: egui::Response, c: Command| if let Some(k) = keys(c) { r.on_hover_text(k) } else { r };
             if hint(buttons.add_enabled(!busy, stop), Command::Stop).clicked()
@@ -1345,8 +1344,8 @@ impl App {
             let center = pos2(row.left() + 46.0, row.center().y);
             // One turn is the countdown or a minute of the video.
             let (share, sign, color) = match state {
-                SessionState::Countdown(n) => (self.counted(ctx, *n), Icon::Record, if self.recording { c.accent } else { c.ink }),
-                SessionState::Running { .. } if !self.recording => (0.0, Icon::Play, c.ink),
+                _ if !self.recording => (0.0, Icon::Display, c.ink),
+                SessionState::Countdown(n) => (self.counted(ctx, *n), Icon::Record, c.accent),
                 SessionState::Running { seconds, paused: false, .. } => ((seconds % 60) as f32 / 60.0, Icon::Record, c.accent),
                 SessionState::Running { seconds, .. } => ((seconds % 60) as f32 / 60.0, Icon::Pause, c.ink),
                 _ => (1.0, Icon::Record, c.muted),
@@ -1358,12 +1357,13 @@ impl App {
             let place = Rect::from_min_max(pos2(left, row.top()), pos2(buttons.min_rect().left().max(left + 60.0), row.bottom()));
             // Small text above or below the large one; together they are one line for screen readers.
             let (above, big, size, below) = match state {
+                _ if !self.recording => ("Set up desktop", if busy { "Closing" } else { "Not recording" }.into(), 26.0, ""),
                 SessionState::Countdown(n) => ("Starting in", n.to_string(), 44.0, ""),
                 SessionState::Running { seconds, paused, .. } => {
                     let size = if *seconds >= 3600 { 33.0 } else { 42.0 };
                     ("", time_text(*seconds), size, if *paused { "paused" } else { "" })
                 }
-                _ => ("", if self.recording { "Saving" } else { "Closing" }.into(), 28.0, ""),
+                _ => ("", "Saving".into(), 28.0, ""),
             };
             let mut text = ui.new_child(UiBuilder::new().max_rect(place).id_salt("time").layout(Layout::top_down(Align::Min)));
             text.spacing_mut().item_spacing.y = 0.0;
@@ -1387,13 +1387,16 @@ impl App {
         let frame = Frame::new().fill(ground).inner_margin(Margin { left: 24, right: 24, top: 0, bottom: 10 });
         egui::TopBottomPanel::bottom("control-hint").frame(frame).show_separator_line(false).show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            let run = if self.recording { "recording" } else { "test run" };
-            caption(ui, &format!("This window is not in the video. Changes apply to this {run} only."));
+            caption(ui, if self.recording {
+                "This window is not in the video. Changes apply to this recording only."
+            } else {
+                "Changes to apps and settings apply only until you click “Done”."
+            });
             let keys = |c: Command| self.settings.shortcuts.get(c).map(|k| shortcut_text(&k));
             if let Some(k) = keys(Command::Window) {
                 caption(ui, &format!("Hide or show it: {k}"));
             } else if let Some(k) = keys(Command::Stop) {
-                caption(ui, &format!("Stop: {k}"));
+                caption(ui, &format!("{}: {k}", if self.recording { "Stop" } else { "Done" }));
             }
         });
         egui::CentralPanel::default().frame(Frame::new().fill(ground)).show(ctx, |ui| {
@@ -1600,8 +1603,8 @@ impl App {
         if ui.add_enabled(self.listed, round(Icon::Record, "Start recording", 44.0).red()).clicked() {
             self.start(&ctx, true);
         }
-        let test = ui.add_enabled(self.listed, pill("Test run")).on_hover_text("Shows the clean desktop without recording");
-        if test.clicked() {
+        let setup = ui.add_enabled(self.listed, pill("Set up desktop"));
+        if setup.on_hover_text("Place your apps and blur private areas. Nothing is recorded.").clicked() {
             self.start(&ctx, false);
         }
     }

@@ -16,7 +16,7 @@ pub enum Command {
     Webcam,
     /// Pauses and resumes the recording.
     Pause,
-    /// Ends the recording or test run.
+    /// Ends the recording, or setting up the desktop.
     Stop,
 }
 
@@ -2068,7 +2068,7 @@ impl Video {
     }
 }
 
-/// Everything a recording or test run needs. Wallpaper, background, apps, taskbar, mouse pointer and
+/// Everything needed to record or to set up the desktop. Wallpaper, background, apps, taskbar, mouse pointer and
 /// sound can be changed while it is running.
 #[derive(Clone)]
 pub struct SessionConfig {
@@ -2095,7 +2095,7 @@ pub struct SessionConfig {
     pub graphics: Option<String>,
     /// With the text to show for each. Cannot change while recording.
     pub shortcuts: Vec<(Command, Shortcut, String)>,
-    /// One file for each video; empty for a test run without recording.
+    /// One file for each video; empty while the desktop is only set up.
     pub output: Vec<PathBuf>,
 }
 
@@ -2157,10 +2157,32 @@ pub enum SessionState {
 /// What a recording has left behind.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Saved {
-    /// The videos; none after a test run.
+    /// The videos; none if the desktop was only set up.
     pub files: Vec<PathBuf>,
     /// What went wrong with the audio files next to them.
     pub note: Option<String>,
+}
+
+/// What to tell after the desktop was set up: how much of it the next recording will use.
+pub fn setup_message(apps: usize, areas: usize, changed: bool) -> String {
+    if !changed {
+        return "Nothing was changed.".into();
+    }
+    let places = match apps {
+        0 => None,
+        1 => Some("The place of 1 app".to_string()),
+        n => Some(format!("Places of {n} apps")),
+    };
+    let blurred = match areas {
+        0 => None,
+        1 => Some("1 blur area".to_string()),
+        n => Some(format!("{n} blur areas")),
+    };
+    let what: Vec<String> = [places, blurred].into_iter().flatten().collect();
+    if what.is_empty() {
+        return "Desktop saved. Your next recording has no saved places or blur areas.".into();
+    }
+    format!("Desktop saved. {} will be used in your next recording.", what.join(" and "))
 }
 
 /// A running window for the preview, coordinates relative to its display (0..1).
@@ -2232,6 +2254,18 @@ mod tests {
         assert_eq!((w, h), (4096, 1152));
         let (w, h) = Resolution::P1080.output_size(1366, 768);
         assert!(w % 2 == 0 && h % 2 == 0);
+    }
+
+    #[test]
+    fn setup_message_counts_correctly() {
+        let used = |what: &str| format!("Desktop saved. {what} will be used in your next recording.");
+        assert_eq!(setup_message(3, 2, true), used("Places of 3 apps and 2 blur areas"));
+        assert_eq!(setup_message(1, 1, true), used("The place of 1 app and 1 blur area"));
+        assert_eq!(setup_message(2, 0, true), used("Places of 2 apps"));
+        assert_eq!(setup_message(0, 1, true), used("1 blur area"));
+        assert_eq!(setup_message(3, 2, false), "Nothing was changed.");
+        // Everything was deleted.
+        assert_eq!(setup_message(0, 0, true), "Desktop saved. Your next recording has no saved places or blur areas.");
     }
 
     #[test]

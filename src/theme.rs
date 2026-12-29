@@ -440,6 +440,7 @@ pub enum Icon {
     Warning,
     Speaker,
     Muted,
+    Display,
 }
 
 /// Draws an icon into a square with the given side length.
@@ -501,6 +502,11 @@ pub fn icon(p: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
             path(&[(0.0, -0.36), (0.42, 0.36), (-0.42, 0.36), (0.0, -0.36)]);
             path(&[(0.0, -0.1), (0.0, 0.1)]);
             p.circle_filled(at(0.0, 0.23), stroke.width * 0.6, color);
+        }
+        Icon::Display => {
+            path(&[(-0.42, -0.34), (0.42, -0.34), (0.42, 0.2), (-0.42, 0.2), (-0.42, -0.34)]);
+            path(&[(0.0, 0.2), (0.0, 0.38)]);
+            path(&[(-0.2, 0.38), (0.2, 0.38)]);
         }
         Icon::Speaker | Icon::Muted => {
             path(&[(-0.42, -0.14), (-0.24, -0.14), (-0.02, -0.34), (-0.02, 0.34), (-0.24, 0.14), (-0.42, 0.14), (-0.42, -0.14)]);

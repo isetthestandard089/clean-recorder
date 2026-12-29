@@ -46,7 +46,7 @@ The program is not signed, so Windows may show a warning the first time.
    - **On launch**: opens by itself when the recording starts
    - **Open**: appears once you open the app in the video
    - **Hidden**: never visible, neither its window nor its icon
-2. Use **Test run** to check everything without recording.
+2. Click **Set up desktop** to see everything without recording, and **Done** when you are finished.
 3. Click **Start recording**. Recording begins after three seconds.
 4. Press **Ctrl+Shift+F8** to pause and to continue, **Ctrl+Shift+F9** to finish. You can [change the shortcuts](#shortcuts).
 
@@ -91,7 +91,7 @@ The shortcuts belong to your PC and are not part of templates.
 
 With **Hide notifications**, which is on at first, no banner of a Windows notification gets into the video:
 
-- While you record and during a test run, **Do not disturb** of Windows is on. Notifications wait in the notification center, and nothing is lost. Afterwards it is as it was before: if you had it on, it stays on.
+- While you record or set up the desktop, **Do not disturb** of Windows is on. Notifications wait in the notification center, and nothing is lost. Afterwards it is as it was before: if you had it on, it stays on.
 - If a banner appears nevertheless, for example because your organization does not allow the change, the video keeps its last clean picture until the banner is gone. The control window tells you so. The sound of the notification can then be in the video with **All sound**.
 
 Notifications that programs draw themselves are ordinary windows and are kept out like any other window that is not allowed.
@@ -170,7 +170,7 @@ Click **Sound check** to set the volumes before you record. Every source has a s
 - The sliders change only the video, not what you hear on your PC.
 - The slider for all PC sound also applies to every app: an app at 50 % is at 25 % in the video if PC sound is at 50 % as well.
 - Apps have their own sliders only with **Only apps in the video**. With **All sound**, Windows delivers everything as one sound.
-- **Record test** records ten seconds and then plays them in a loop. Move the sliders to hear the difference right away. Pause the sound in your apps meanwhile, so that you hear only the test. It is kept in memory only and is gone when you close the sound check.
+- **Test sound** records ten seconds and then plays them in a loop. Move the sliders to hear the difference right away. Pause the sound in your apps meanwhile, so that you hear only the test. It is kept in memory only and is gone when you close the sound check.
 
 The microphone and the apps are recorded only while the sound check is open.
 
@@ -227,7 +227,7 @@ The sound takes about 1.4 MB per minute, with **Mic and apps** about 4.3 MB. Tra
 - The Windows taskbar is hidden on every recorded display. Displays you do not record stay untouched.
 - Allowed windows stay on their display if it is recorded. Otherwise they are moved to a recorded one.
 - Windows that are not allowed are minimized. Until they are gone, the displays they are on keep their last clean picture in the video.
-- At the end, also of a test run, the apps opened by Clean Recorder or from its desktop and taskbar are closed, like with the X. What was open before stays open, and so does an app that asks whether to save. Apps that keep running in the notification area do so here as well.
+- At the end, also after **Set up desktop**, the apps opened by Clean Recorder or from its desktop and taskbar are closed, like with the X. What was open before stays open, and so does an app that asks whether to save. Apps that keep running in the notification area do so here as well.
 - Everything else comes back at the end. After a crash, start the program once to restore the taskbar and the notifications.
 
 ## Known limits
