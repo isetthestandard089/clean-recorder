@@ -9,6 +9,8 @@
 [Watch the demo in full quality](docs/demo.mp4)
 
 - Records a clean desktop: no private icons, no unexpected windows
+- Place your windows before you record: every app appears exactly there
+- Blur or cover private areas, before the first picture and while recording
 - One display, several or all of them: freely arranged in one video, or one video per display
 - Microphone, PC sound and webcam, each with its own switch
 - PC sound only from the apps in the video, so a chat in the background stays silent
@@ -46,9 +48,41 @@ The program is not signed, so Windows may show a warning the first time.
    - **On launch**: opens by itself when the recording starts
    - **Open**: appears once you open the app in the video
    - **Hidden**: never visible, neither its window nor its icon
-2. Click **Set up desktop** to see everything without recording, and **Done** when you are finished.
+2. Click **Set up desktop** to [place your apps and cover private areas](#set-up-the-desktop) without recording, and **Done** when you are finished.
 3. Click **Start recording**. Recording begins after three seconds.
 4. Press **Ctrl+Shift+F8** to pause and to continue, **Ctrl+Shift+F9** to finish. You can [change the shortcuts](#shortcuts).
+
+## Set up the desktop
+
+**Set up desktop** shows your desktop as it will be in the video. The small window on the screen says **Not recording**.
+
+1. Move and resize your apps as you like, also onto another display you record.
+2. Open **Blur** in the small window, click **Add area** and drag over whatever nobody should see.
+3. Click **Done**. The places and the areas are saved, and the preview shows them.
+
+![Preview with two covered parts of the browser, next to the small window with the list of blur areas](docs/blur.png)
+
+### Places
+
+- In your next recordings every app appears where it was, with the same size, also maximized or in full screen. This applies to **On launch**, **Open** and apps that were already open. Afterwards you can move it freely; what you move while recording does not change the saved place.
+- If an app had several windows, each gets its place in the order in which they open.
+- With another resolution or scale, places are converted so that the whole window stays visible. If the display is missing, the place is kept until it is back.
+- An app with a saved place has a small mark in the list. **Forget place** in its menu removes it.
+- Apps that were open before the recording are back at their old place afterwards.
+
+### Blur areas
+
+- **Blur** turns the area into a few large, soft spots of color. What was there cannot be restored from the video. **Solid** fills it with one color. Use **Solid** for passwords and account numbers, because **Blur** still shows roughly how bright and colorful the area is.
+- An area over an app belongs to that app: it follows every main window of the app, also onto another display, and keeps its distance to the nearer edges when the window is resized. An area over the free desktop stays where it is.
+- Drag an area to move it, drag a corner to resize it. **Esc** cancels drawing. With the keyboard, choose an area in the small window and use the arrow keys, with **Shift** to resize it and **Delete** to remove it.
+- You can add, change and remove areas while recording as well. They count at once, and are saved.
+- On your screen you see a thin frame that is not in the video. Clicks go through it to the app.
+
+If in doubt, the video covers more than necessary, or keeps its last clean picture for a moment: while a window opens, is minimized, maximized or snapped, and as long as Alt+Tab or the task view is open. While you drag a window, its areas are larger than usual.
+
+**An area follows the window, not what is in it.** If you scroll, zoom, switch tabs or open a sidebar, the private part moves out from under the area. Leave some space around what you cover, or cover the whole part of the window. This also helps with apps that lay out their text differently on a display with another scale. Menus, tooltips and dialogs are windows of their own and are not covered.
+
+Places and areas are part of your settings and of templates. Titles of windows and what is in them are never saved.
 
 ## While recording
 
@@ -58,10 +92,11 @@ The main window turns into a small control window. It is not visible in the vide
 - **Apps**: add or remove apps. **On launch** starts the app right away or brings its window to the front, **Open** lets you open it yourself, **Hidden** removes it from the video.
 - **Sound**: microphone and PC sound with volume, mute and live level, also for every app in the video. An app you add gets its row by itself.
 - **Settings**: webcam with its shape, wallpaper, taskbar, mouse pointer and notifications
+- **Blur**: add, change and remove [blur areas](#blur-areas)
 
 Press **Ctrl+Shift+F6** to hide the control window and to show it again. The recording continues.
 
-Changes apply to the current recording only. Afterwards your setup is as it was before, except for the place and size of the webcam. Displays and their arrangement, format, resolution, frames per second, quality, graphics card, separate audio tracks and shortcuts cannot change during a recording.
+Changes apply to the current recording only. Afterwards your setup is as it was before, except for the place and size of the webcam and the blur areas. Displays and their arrangement, format, resolution, frames per second, quality, graphics card, separate audio tracks and shortcuts cannot change during a recording.
 
 With **Every app**, an app you add gets its own audio file once it is heard, filled up with silence from the start of the video. The file of an app you remove or close goes on silently, and continues if the app comes back.
 
@@ -225,7 +260,7 @@ The sound takes about 1.4 MB per minute, with **Mic and apps** about 4.3 MB. Tra
 ## What happens while recording
 
 - The Windows taskbar is hidden on every recorded display. Displays you do not record stay untouched.
-- Allowed windows stay on their display if it is recorded. Otherwise they are moved to a recorded one.
+- Allowed windows with a [saved place](#places) go there. All others stay on their display if it is recorded. Otherwise they are moved to a recorded one.
 - Windows that are not allowed are minimized. Until they are gone, the displays they are on keep their last clean picture in the video.
 - At the end, also after **Set up desktop**, the apps opened by Clean Recorder or from its desktop and taskbar are closed, like with the X. What was open before stays open, and so does an app that asks whether to save. Apps that keep running in the notification area do so here as well.
 - Everything else comes back at the end. After a crash, start the program once to restore the taskbar and the notifications.
@@ -233,6 +268,8 @@ The sound takes about 1.4 MB per minute, with **Mic and apps** about 4.3 MB. Tra
 ## Known limits
 
 - If the webcam covers an open window in the preview, that window is shown as a placeholder.
+- Blur areas follow windows, not scrolling, and do not cover menus and dialogs. See [Blur areas](#blur-areas).
+- An app that takes longer than about 0.2 seconds to draw itself again after its window was resized can show a covered part for a moment.
 - With **Every app**, an app that was started by another one, for example a game by its launcher, gets its own file. The launcher itself cannot be separated from it: while the game runs, its sound is only in the video. When an app starts or ends inside of another one, up to about half a second is missing in the file of the outer one.
 - The audio files end early if less than 1 GB is free, so that the video has the rest. The control window tells you so.
 - If an app is heard for the first time right before the end of a long recording, saving takes a few seconds longer.
@@ -275,6 +312,9 @@ The program is then in `target\release\clean-recorder.exe`.
 | `src/platform/windows/filter.rs` | Decides which windows are visible and which apps are heard |
 | `src/platform/windows/stage.rs` | The clean desktop |
 | `src/platform/windows/session.rs` | Course of a recording |
+| `src/platform/windows/places.rs` | Puts windows at their saved place and back |
+| `src/platform/windows/guard.rs` | Decides what must be covered in every picture |
+| `src/platform/windows/areas.rs` | Draws and shows blur areas on the screen |
 | `src/platform/windows/notifications.rs` | Do not disturb while recording, finds banners |
 | `src/platform/windows/shortcuts.rs` | Reads new shortcuts, names of keys |
 | `src/platform/windows/opened.rs` | Closes the apps a recording has opened |
@@ -288,7 +328,7 @@ The program is then in `target\release\clean-recorder.exe`.
 | `src/platform/windows/thumbs.rs` | Live thumbnails in the preview |
 | `src/platform/stub.rs` | Sample data to view the user interface without Windows, or on Windows with `cargo run --features sample` |
 
-To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.7.1`. GitHub then builds the program and prepares a draft release, which you check and publish.
+To publish a version, set it in `Cargo.toml` and push a matching tag such as `v1.8.0`. GitHub then builds the program and prepares a draft release, which you check and publish.
 
 Settings and templates are stored in `%APPDATA%\Clean Recorder\settings.json`.
 
