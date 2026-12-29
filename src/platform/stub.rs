@@ -124,12 +124,14 @@ pub fn load_apps(_extra: Vec<std::path::PathBuf>, _ctx: eframe::egui::Context) -
     rx
 }
 
-pub fn live_windows(apps: &[AppEntry], displays: &[MonitorInfo]) -> Vec<LiveWindow> {
-    apps.iter()
-        .enumerate()
-        .filter(|(_, a)| a.choice.window == WindowMode::Open)
-        .map(|(i, _)| LiveWindow { hwnd: i as isize + 1, app: i, display: i % displays.len().max(1), rect: [0.28, 0.14, 0.62, 0.66] })
-        .collect()
+pub fn live_windows(apps: &[AppEntry], displays: &[MonitorInfo], places: &Places) -> Vec<LiveWindow> {
+    let window = |(i, a): (usize, &AppEntry)| {
+        let rect = [0.28, 0.14, 0.62, 0.66];
+        (!places.contains_key(&a.id)).then(|| LiveWindow { hwnd: i as isize + 1, later: false, app: i, display: i % displays.len().max(1), rect })
+    };
+    let mut out: Vec<_> = apps.iter().enumerate().filter(|(_, a)| a.choice.window == WindowMode::Open).filter_map(window).collect();
+    out.extend(planned_windows(apps, displays, |i| places.get(&apps[i].id), |_| 0));
+    out
 }
 
 #[derive(Default)]
@@ -165,6 +167,7 @@ pub struct Session {
     webcam: Webcam,
     apps: Vec<AppEntry>,
     volumes: Volumes,
+    displays: Vec<MonitorInfo>,
 }
 
 /// Moving levels. The apps take turns in what can be said about them.
@@ -205,7 +208,18 @@ impl Session {
             webcam: cfg.webcam,
             apps: cfg.apps,
             volumes: cfg.sound.volumes,
+            displays: cfg.displays.into_iter().map(|d| d.monitor).collect(),
         }
+    }
+    /// As if every app had been opened and moved a little.
+    fn places(&self) -> SeenPlaces {
+        let open = self.apps.iter().filter(|a| a.selected()).enumerate();
+        open.map(|(i, a)| {
+            let m = &self.displays[i % self.displays.len()];
+            let rect = [m.x + m.w * (1 + 3 * (i as i32 % 3)) / 12, m.y + m.h * (1 + 2 * (i as i32 % 3)) / 10, m.w / 2, m.h / 2];
+            (a.id.clone(), vec![WindowPlace::of(rect, WindowState::Normal, &self.displays)])
+        })
+        .collect()
     }
     pub fn stop(&mut self) {
         self.stopped = true;
@@ -238,7 +252,7 @@ impl Session {
     }
     pub fn state(&self) -> SessionState {
         if self.stopped {
-            return SessionState::Done(if self.record { Err("Recording only works on Windows.".into()) } else { Ok(Saved::default()) });
+            return SessionState::Done(if self.record { Err("Recording only works on Windows.".into()) } else { Ok(Saved { places: self.places(), ..Default::default() }) });
         }
         let pause = self.paused + self.paused_at.map_or(Duration::ZERO, |t| t.elapsed());
         match (self.start.elapsed() - pause).as_secs() {

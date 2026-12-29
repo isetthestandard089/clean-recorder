@@ -89,6 +89,8 @@ pub mod video {
     use super::{Color32, rgb};
     pub const INK: Color32 = rgb(0x16202B);
     pub const PAPER: Color32 = rgb(0xFFFFFF);
+    /// A window that is not there from the start: what is behind it shines through.
+    pub const LATER: Color32 = super::white(205);
     pub const TASKBAR: Color32 = rgb(0xF3F5F7);
     /// Icon that is not loaded yet.
     pub const EMPTY: Color32 = rgb(0xE2E7EB);
@@ -441,6 +443,8 @@ pub enum Icon {
     Speaker,
     Muted,
     Display,
+    /// A window that has its place.
+    Placed,
 }
 
 /// Draws an icon into a square with the given side length.
@@ -507,6 +511,10 @@ pub fn icon(p: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
             path(&[(-0.42, -0.34), (0.42, -0.34), (0.42, 0.2), (-0.42, 0.2), (-0.42, -0.34)]);
             path(&[(0.0, 0.2), (0.0, 0.38)]);
             path(&[(-0.2, 0.38), (0.2, 0.38)]);
+        }
+        Icon::Placed => {
+            path(&[(-0.38, -0.3), (0.38, -0.3), (0.38, 0.3), (-0.38, 0.3), (-0.38, -0.3)]);
+            p.circle_filled(center, size * 0.12, color);
         }
         Icon::Speaker | Icon::Muted => {
             path(&[(-0.42, -0.14), (-0.24, -0.14), (-0.02, -0.34), (-0.02, 0.34), (-0.24, 0.14), (-0.42, 0.14), (-0.42, -0.14)]);

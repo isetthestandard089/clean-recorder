@@ -315,6 +315,12 @@ fn pid_of(w: HWND) -> u32 {
     pid
 }
 
+/// The process of a window and when it was started.
+pub fn identity(w: HWND) -> Option<(u32, u64)> {
+    let pid = pid_of(w);
+    Some((pid, query_process(pid).created?))
+}
+
 fn window_aumid(w: HWND) -> Option<String> {
     unsafe {
         let store: IPropertyStore = SHGetPropertyStoreForWindow(w).ok()?;
@@ -541,6 +547,17 @@ impl Filter {
 
     pub fn app_of(&self, w: HWND) -> Option<usize> {
         self.identify(&class_name(w), &self.aumid(w), &self.process(pid_of(w)))
+    }
+
+    /// The app of a window, unless it is hidden.
+    pub fn allowed_app(&self, w: HWND) -> Option<usize> {
+        self.app_of(w).filter(|i| self.apps[*i].mode() != WindowMode::Off)
+    }
+
+    /// `AppEntry::id` of this entry of the list and of others for the same program, its own first.
+    pub fn ids(&self, app: usize) -> impl Iterator<Item = &str> {
+        let own = &self.apps[app];
+        std::iter::once(own).chain(self.apps.iter().filter(move |k| k.id != own.id && k.same_program(own))).map(|k| k.id.as_str())
     }
 
     /// Whether a window belongs to this entry of the list or to another one for the same program.

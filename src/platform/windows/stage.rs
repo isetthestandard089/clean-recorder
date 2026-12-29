@@ -408,6 +408,7 @@ mod tests {
             fps: 60,
             graphics: None,
             shortcuts: Vec::new(),
+            places: Default::default(),
             output: Vec::new(),
         }
     }

@@ -1052,6 +1052,7 @@ impl App {
             cursor: s.cursor,
             hide_notifications: s.hide_notifications,
             fps: s.fps,
+            places: s.places.clone(),
             output,
             displays: self
                 .staged
@@ -1215,8 +1216,17 @@ impl App {
         self.scenery = None;
         self.search.clear();
         self.msg = match result {
-            Ok(saved) if saved.files.is_empty() => Message::info(setup_message(0, 0, false)),
-            Ok(Saved { mut files, note }) => {
+            Ok(saved) if saved.files.is_empty() => {
+                let changed = self.settings.take_places(&saved.places);
+                self.dirty |= changed;
+                // Only what the next recording really uses: hidden apps and missing displays keep their places as well.
+                let usable = |a: &&AppEntry| {
+                    let on = |p: &WindowPlace| self.staged.iter().any(|m| m.id == p.display);
+                    a.selected() && self.settings.places.get(&a.id).is_some_and(|l| l.iter().any(on))
+                };
+                Message::info(setup_message(self.apps.iter().filter(usable).count(), 0, changed))
+            }
+            Ok(Saved { mut files, note, .. }) => {
                 let names: Vec<_> = files.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy()).collect();
                 let folder = audio_folder(&files);
                 let side = if side_files(&files[0]).iter().all(|f| f.exists()) {
@@ -1390,7 +1400,7 @@ impl App {
             caption(ui, if self.recording {
                 "This window is not in the video. Changes apply to this recording only."
             } else {
-                "Changes to apps and settings apply only until you click “Done”."
+                "“Done” saves where your windows are, but no other changes."
             });
             let keys = |c: Command| self.settings.shortcuts.get(c).map(|k| shortcut_text(&k));
             if let Some(k) = keys(Command::Window) {
@@ -1842,6 +1852,9 @@ impl App {
                 app_icon(ui, self.icons[i].as_ref());
                 let a = &mut self.apps[i];
                 let before = a.choice;
+                // Changing a running recording would have no effect.
+                let placed = self.session.is_none() && self.settings.places.contains_key(&a.id);
+                let mut forget = false;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(12.0);
                     let window = a.choice.window;
@@ -1851,12 +1864,24 @@ impl App {
                                 a.choice.window = m;
                             }
                         }
+                        if placed {
+                            ui.separator();
+                            forget = theme::option(ui, false, "Forget place").on_hover_text("The app opens wherever it likes again").clicked();
+                        }
                     });
+                    if placed {
+                        let (rect, r) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                        theme::icon(ui.painter(), Icon::Placed, rect.center(), 15.0, palette(ui).muted);
+                        r.on_hover_text("Opens at its saved place");
+                    }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(egui::Label::new(&a.name).truncate()).on_hover_text(&a.name);
                     });
                 });
-                if a.choice != before {
+                if forget {
+                    self.settings.places.remove(&a.id);
+                }
+                if a.choice != before || forget {
                     self.dirty = true;
                     self.live_at = None;
                 }
@@ -2571,21 +2596,23 @@ impl App {
     /// `above`: what is drawn on top of the windows.
     fn update_live(&mut self, ui: &Ui, places: &[(Rect, Rect)], order: &[usize], above: &[Rect], displays: &[MonitorInfo]) -> bool {
         if self.live_at.is_none_or(|t| t.elapsed() > Duration::from_millis(400)) {
-            self.live = platform::live_windows(&self.apps, displays);
+            self.live = platform::live_windows(&self.apps, displays, &self.settings.places);
             self.live_at = Some(Instant::now());
         }
+        // Apps that are not open yet are painted here, and live thumbnails would be on top of them.
+        let painted: Vec<Rect> = self.live.iter().filter(|l| l.hwnd == 0).filter_map(|l| Some(live_rect(places.get(l.display)?.0, l))).collect();
         let covered = |l: &LiveWindow| {
             let Some((whole, visible)) = places.get(l.display) else { return false };
             // A little smaller: displays next to each other share an edge.
             let r = live_rect(*whole, l).intersect(*visible).shrink(1.0);
             let in_front = order.iter().skip_while(|&&i| i != l.display).skip(1).map(|&i| places[i].1);
-            r.is_positive() && above.iter().copied().chain(in_front).any(|other| r.intersects(other))
+            r.is_positive() && above.iter().copied().chain(in_front).chain(painted.iter().copied()).any(|other| r.intersects(other))
         };
         let blocked = self.overlay
             || self.saved.is_some()
             || self.grab.is_some()
             || egui::Popup::is_any_open(ui.ctx())
-            || self.live.iter().any(covered);
+            || self.live.iter().filter(|l| l.hwnd != 0).any(covered);
         if blocked {
             self.thumbs.clear();
             return false;
@@ -2622,11 +2649,21 @@ impl App {
             p.galley(pos2(icon.center().x, icon.bottom() + 5.0 * m.scale * k), g, ink);
         }
 
-        if !live {
-            for l in self.live.iter().filter(|l| l.display == i) {
-                let r = live_rect(rect, l);
-                p.rect(r, CornerRadius::same(5), video::PAPER, line(1.0, video::WINDOW_EDGE), StrokeKind::Outside);
-                p.text(r.center(), Align2::CENTER_CENTER, &self.apps[l.app].name, bold(15.0), video::WINDOW_NAME);
+        for l in self.live.iter().filter(|l| l.display == i && (!live || l.hwnd == 0)) {
+            let r = live_rect(rect, l);
+            let fill = if l.later { video::LATER } else { video::PAPER };
+            p.rect(r, CornerRadius::same(5), fill, line(1.0, video::WINDOW_EDGE), StrokeKind::Outside);
+            // At the top left, like a title: windows on top of each other rarely hide it.
+            let p = p.with_clip_rect(p.clip_rect().intersect(r));
+            let mut at = r.min + vec2(9.0, 7.0);
+            if let Some(t) = &self.icons[l.app] {
+                let whole = Rect::from_min_size(egui::Pos2::ZERO, Vec2::splat(1.0));
+                p.image(t.id(), Rect::from_min_size(at + vec2(0.0, 2.0), Vec2::splat(16.0)), whole, video::PAPER);
+                at.x += 22.0;
+            }
+            let name = p.text(at, Align2::LEFT_TOP, &self.apps[l.app].name, bold(14.0), video::WINDOW_NAME);
+            if l.later {
+                p.text(name.left_bottom(), Align2::LEFT_TOP, "once you open it", regular(12.0), video::WINDOW_NAME);
             }
         }
 

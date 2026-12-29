@@ -4,6 +4,7 @@ use super::filter::{self, Filter, Verdict};
 use super::notifications::Quiet;
 use super::opened::Opened;
 use super::overlay::Overlay;
+use super::places::{self, Home, Keeper};
 use super::shortcuts::modifiers;
 use super::stage::{self, Action, Stage};
 use super::webcam::LiveWebcam;
@@ -238,13 +239,17 @@ pub fn recover() {
             appbar_state(Some(state));
         }
         let mut done = true;
+        let mut homes = Vec::new();
         for line in lines {
             if let Some(w) = WorkArea::from_text(line) {
                 w.apply();
             } else if let Some(q) = Quiet::from_text(line) {
                 done = q.restore();
+            } else if let Some(h) = Home::from_text(line) {
+                homes.push(h);
             }
         }
+        places::put_back(&homes);
         // Otherwise the next start tries again.
         if done {
             let _ = std::fs::remove_file(marker());
@@ -268,6 +273,8 @@ struct Desktop {
     touched: HashSet<isize>,
     /// All app windows before the recording, front to back.
     order: Vec<HWND>,
+    /// Where these windows were.
+    homes: Vec<Home>,
     /// "Do not disturb" as it was before, if it is changed.
     quiet: Option<Quiet>,
 }
@@ -281,7 +288,8 @@ fn show_bar(h: HWND) {
 impl Desktop {
     fn new(cfg: &SessionConfig, bar_heights: &[i32]) -> Self {
         let order = filter::app_windows();
-        let mut s = Self { bars: Vec::new(), areas: Vec::new(), minimized: Vec::new(), hidden: Vec::new(), touched: HashSet::new(), order, quiet: None };
+        let homes = order.iter().filter_map(|w| Home::of(*w)).collect();
+        let mut s = Self { homes, bars: Vec::new(), areas: Vec::new(), minimized: Vec::new(), hidden: Vec::new(), touched: HashSet::new(), order, quiet: None };
         s.follow(cfg, bar_heights);
         s
     }
@@ -318,7 +326,7 @@ impl Desktop {
     /// Before anything changes, so that it can be repaired after a crash. Older versions skip lines they do not know.
     fn write_marker(&self) {
         let areas = self.areas.iter().map(|(old, _)| old.to_text());
-        let text: Vec<String> = [appbar_state(None).to_string()].into_iter().chain(areas).chain(self.quiet.as_ref().map(Quiet::to_text)).collect();
+        let text: Vec<String> = [appbar_state(None).to_string()].into_iter().chain(areas).chain(self.quiet.as_ref().map(Quiet::to_text)).chain(self.homes.iter().map(Home::to_text)).collect();
         let _ = std::fs::create_dir_all(Settings::dir());
         let _ = std::fs::write(marker(), text.join("\n"));
     }
@@ -358,13 +366,16 @@ impl Desktop {
         }
     }
 
-    /// Showing a window does not reliably bring it to the front, so the order is set explicitly.
-    fn restore_order(&self) {
+    fn wait_for_minimized(&self) {
         let iconic = |h: HWND| unsafe { IsWindow(Some(h)).as_bool() && IsIconic(h).as_bool() };
         let begin = Instant::now();
         while begin.elapsed() < Duration::from_millis(800) && self.minimized.iter().any(|(h, _)| iconic(*h)) {
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Showing a window does not reliably bring it to the front, so the order is set explicitly.
+    fn restore_order(&self) {
         // HWND_TOP has no effect on windows of other programs. So lift the front window once,
         // then place every other window right behind the one before it.
         let mut previous: Option<HWND> = None;
@@ -428,6 +439,9 @@ impl Drop for Desktop {
                 }
             }
         }
+        self.wait_for_minimized();
+        // After the work areas are back, maximized windows depend on them.
+        places::put_back(&self.homes);
         self.restore_order();
         // If Windows did not put it back, the note stays, and the next start tries again.
         if self.quiet.as_ref().is_none_or(Quiet::restore) {
@@ -577,6 +591,8 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
     shared.webcam.sync();
     let mut overlay = Overlay::open(cfg.webcam_spots(), shared.webcam.clone());
 
+    let mut keeper = Keeper::new(cfg.places.clone());
+    let mut connected: Vec<MonitorInfo> = cfg.connected().map(|(_, d)| d.monitor.clone()).collect();
     // Initial state: only `WindowMode::Open` stays, everything else on these displays disappears.
     let mut present = HashSet::new();
     let mut strays = Vec::new();
@@ -586,13 +602,16 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
             && cfg.apps[i].choice.window == WindowMode::Open
         {
             present.insert(i);
-            strays.push(w);
+            strays.push((w, i));
         } else if on_stage(w, &screens) && !unsafe { IsIconic(w) }.as_bool() {
             desk.remove(w, Verdict::Minimize);
+            keeper.leaves(w);
         }
     }
-    for w in strays.into_iter().rev() {
-        bring_to(w, &screens);
+    for (w, app) in strays.into_iter().rev() {
+        if !keeper.show(w, app, &filter, &connected) {
+            bring_to(w, &screens);
+        }
     }
     // Shown after the countdown, hence the later time.
     let mut note: Note = (!hotkeys.taken.is_empty())
@@ -638,6 +657,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
             let now = display::monitors();
             if !now.is_empty() && cfg.follow(&now) {
                 screens = areas(&cfg);
+                connected = cfg.connected().map(|(_, d)| d.monitor.clone()).collect();
                 desk.follow(&cfg, &bar_heights);
                 if let Err(e) = stage.update(&cfg, &bar_heights) {
                     note = Some((e, Instant::now()));
@@ -692,7 +712,9 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
             for i in (0..after.len()).filter(|&i| after[i] == WindowMode::Open && before[i] != WindowMode::Open) {
                 let open: Vec<HWND> = filter::app_windows().into_iter().filter(|w| filter.app_of(*w) == Some(i)).collect();
                 for &w in open.iter().rev() {
-                    bring_to(w, &screens);
+                    if !keeper.show(w, i, &filter, &connected) {
+                        bring_to(w, &screens);
+                    }
                 }
                 match open.first() {
                     Some(&w) => unsafe {
@@ -729,7 +751,9 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
                     if GetForegroundWindow() == w {
                         let _ = ShowWindowAsync(w, SW_MINIMIZE);
                     } else {
-                        bring_to(w, &screens);
+                        if !keeper.show(w, i, &filter, &connected) {
+                            bring_to(w, &screens);
+                        }
                         let _ = SetForegroundWindow(w);
                     }
                 }
@@ -749,17 +773,22 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
 
         // Move newly opened windows to the chosen displays, unless they are on one of them.
         for w in opened.arrived(&filter) {
-            if filter::frame_rect(w).is_some() && !on_stage(w, &screens) && !unsafe { IsIconic(w) }.as_bool() {
-                bring_to(w, &screens);
+            if filter::frame_rect(w).is_some() && !unsafe { IsIconic(w) }.as_bool() {
+                let placed = filter.allowed_app(w).is_some_and(|app| keeper.show(w, app, &filter, &connected));
+                if !placed && !on_stage(w, &screens) {
+                    bring_to(w, &screens);
+                }
             }
         }
+        keeper.update(&filter, &connected, |w| on_stage(w, &screens));
 
         if note.as_ref().is_some_and(|n| n.1.elapsed() > Duration::from_secs(6)) {
             note = None;
         }
         let stop = shared.stop.load(Ordering::Relaxed);
         let t = begin.elapsed();
-        if t < countdown {
+        // Setting up the desktop begins right away.
+        if t < countdown && !cfg.output.is_empty() {
             if stop {
                 break Ok(Saved::default());
             }
@@ -769,9 +798,9 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
         }
         if cfg.output.is_empty() {
             if stop {
-                break Ok(Saved::default());
+                break Ok(Saved { places: keeper.seen(&cfg.apps), ..Default::default() });
             }
-            let seconds = (t - countdown).as_secs();
+            let seconds = t.as_secs();
             let note = note.as_ref().map(|n| n.0.clone()).or_else(|| shared.webcam.error().filter(|_| shared.webcam.get().on));
             set_state(shared, ctx, SessionState::Running { seconds, paused: false, note });
             continue;
@@ -795,7 +824,7 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
                 wait();
             }
             break match rec.thread.join() {
-                Ok(Ok(note)) => Ok(Saved { files: cfg.output.clone(), note }),
+                Ok(Ok(note)) => Ok(Saved { files: cfg.output.clone(), note, ..Default::default() }),
                 Ok(Err(e)) => Err(e),
                 Err(_) => Err("The recording stopped because of an internal error.".into()),
             };
@@ -880,6 +909,7 @@ mod tests {
             fps: 60,
             graphics: None,
             shortcuts: Vec::new(),
+            places: Places::new(),
             output: Vec::new(),
         };
         let state = || {

@@ -10,6 +10,7 @@ mod filter;
 mod notifications;
 mod opened;
 mod overlay;
+mod places;
 mod session;
 mod shortcuts;
 mod soundcheck;
@@ -90,35 +91,42 @@ pub fn show_file(path: &std::path::Path) {
     }
 }
 
-/// Windows that are already open for apps set to `WindowMode::Open`. Order: back to front.
-pub fn live_windows(apps: &[AppEntry], displays: &[MonitorInfo]) -> Vec<LiveWindow> {
-    if displays.is_empty() || !apps.iter().any(|a| a.choice.window == WindowMode::Open) {
+/// The windows as they will be in the video: at their saved place, otherwise where they are now. Order: back to
+/// front.
+pub fn live_windows(apps: &[AppEntry], displays: &[MonitorInfo], places: &Places) -> Vec<LiveWindow> {
+    if displays.is_empty() || !apps.iter().any(AppEntry::selected) {
         return Vec::new();
     }
     let f = filter::Filter::new(apps);
     let mut out = Vec::new();
+    let mut open = std::collections::HashMap::new();
+    let list = |app: usize| f.ids(app).find_map(|id| places.get(id));
+    let saved = |app: usize, n: usize| list(app).and_then(|l| l.get(n)).map(|p| planned(p, displays)).unwrap_or_default();
     for w in filter::app_windows().into_iter().rev() {
         let Some(app) = f.app_of(w) else { continue };
-        if apps[app].choice.window != WindowMode::Open || unsafe { IsIconic(w) }.as_bool() {
+        if apps[app].choice.window != WindowMode::Open {
+            continue;
+        }
+        let n = open.entry(app).or_insert(0usize);
+        let at = saved(app, *n);
+        *n += 1;
+        if !at.is_empty() {
+            out.extend(at.into_iter().map(|(display, rect)| LiveWindow { hwnd: w.0 as isize, later: false, app, display, rect }));
+            continue;
+        }
+        if unsafe { IsIconic(w) }.as_bool() {
             continue;
         }
         let Some(r) = filter::frame_rect(w) else { continue };
-        let relative = |m: &MonitorInfo| {
-            let (mw, mh) = (m.w as f32, m.h as f32);
-            [(r.left - m.x) as f32 / mw, (r.top - m.y) as f32 / mh, (r.right - r.left) as f32 / mw, (r.bottom - r.top) as f32 / mh]
-        };
-        let before = out.len();
-        for (display, m) in displays.iter().enumerate() {
-            let rect @ [x, y, fw, fh] = relative(m);
-            if x < 1.0 && y < 1.0 && x + fw > 0.0 && y + fh > 0.0 {
-                out.push(LiveWindow { hwnd: w.0 as isize, app, display, rect });
-            }
-        }
-        if out.len() == before {
+        let visible = on_displays([r.left, r.top, r.right - r.left, r.bottom - r.top], displays);
+        let elsewhere = visible.is_empty();
+        out.extend(visible.into_iter().map(|(display, rect)| LiveWindow { hwnd: w.0 as isize, later: false, app, display, rect }));
+        if elsewhere {
             // On another display; it is moved over when the recording starts.
-            let [_, _, fw, fh] = relative(&displays[0]);
-            out.push(LiveWindow { hwnd: w.0 as isize, app, display: 0, rect: [(1.0 - fw) / 2.0, (1.0 - fh) / 2.0, fw, fh] });
+            let (fw, fh) = ((r.right - r.left) as f32 / displays[0].w as f32, (r.bottom - r.top) as f32 / displays[0].h as f32);
+            out.push(LiveWindow { hwnd: w.0 as isize, later: false, app, display: 0, rect: [(1.0 - fw) / 2.0, (1.0 - fh) / 2.0, fw, fh] });
         }
     }
+    out.extend(planned_windows(apps, displays, list, |app| open.get(&app).copied().unwrap_or(0)));
     out
 }

@@ -1461,6 +1461,83 @@ pub fn spot_at(spots: &[WebcamSpot], (px, py): (i32, i32)) -> Option<usize> {
     spots.iter().position(|s| s.connected && inside(s.display))
 }
 
+/// How a window fills its display. Do not rename the variants, they are stored in saved settings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum WindowState {
+    #[default]
+    Normal,
+    Maximized,
+    FullScreen,
+}
+
+/// Where a window was when the desktop was set up. Never its title or anything in it.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowPlace {
+    /// `MonitorInfo::id`.
+    pub display: String,
+    /// x, y, width, height of the visible frame in pixels, relative to the display.
+    pub rect: [i32; 4],
+    /// Size and scale of the display at that time.
+    pub size: [i32; 2],
+    pub scale: f32,
+    pub state: WindowState,
+}
+
+/// The places of each app by `AppEntry::id`, its windows in the order in which they were opened.
+pub type Places = BTreeMap<String, Vec<WindowPlace>>;
+
+/// What was seen while the desktop was set up, like `Places`. `None`: the window is still where it was put, so
+/// the saved place counts, even if it had to be adapted to another display.
+pub type SeenPlaces = BTreeMap<String, Vec<Option<WindowPlace>>>;
+
+impl WindowPlace {
+    /// `rect`: the visible frame on the desktop. It belongs to the display that has most of it; `None` if it is
+    /// on none of them.
+    pub fn of(rect: [i32; 4], state: WindowState, displays: &[MonitorInfo]) -> Option<Self> {
+        let [x, y, w, h] = rect;
+        let share = |m: &MonitorInfo| {
+            let length = |a: i32, l: i32, b: i32, k: i32| ((a + l).min(b + k) - a.max(b)).max(0) as i64;
+            length(x, w, m.x, m.w) * length(y, h, m.y, m.h)
+        };
+        let m = displays.iter().rev().max_by_key(|m| share(m)).filter(|m| share(m) > 0)?;
+        Some(Self { display: m.id.clone(), rect: [x - m.x, y - m.y, w, h], size: [m.w, m.h], scale: m.scale, state })
+    }
+
+    /// The visible frame on the desktop. With the same resolution exactly as it was, otherwise in proportion and
+    /// completely visible.
+    pub fn on(&self, m: &MonitorInfo) -> [i32; 4] {
+        let [x, y, w, h] = self.rect;
+        if self.size == [m.w, m.h] {
+            return [m.x + x, m.y + y, w, h];
+        }
+        let fit = |start: i32, length: i32, old: i32, new: i32| {
+            let part = |v: i32| (v as f64 * new as f64 / old.max(1) as f64).round() as i32;
+            let length = part(length).clamp(1, new.max(1));
+            (part(start).clamp(0, new - length), length)
+        };
+        let ((x, w), (y, h)) = (fit(x, w, self.size[0], m.w), fit(y, h, self.size[1], m.h));
+        [m.x + x, m.y + y, w, h]
+    }
+
+    /// A file can be damaged or made by hand.
+    fn makes_sense(&self) -> bool {
+        let far = |v: &i32| v.unsigned_abs() > 100_000;
+        !self.display.is_empty() && self.rect[2..].iter().chain(&self.size).all(|v| *v > 0) && !self.rect.iter().chain(&self.size).any(far)
+    }
+}
+
+/// Damaged places must not cost the other settings.
+fn places_from_file<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Places, D::Error> {
+    let raw = serde_json::Value::deserialize(d)?;
+    let list = |v: &serde_json::Value| -> Vec<WindowPlace> {
+        let one = |v: &serde_json::Value| serde_json::from_value(v.clone()).ok().filter(WindowPlace::makes_sense);
+        v.as_array().map(|l| l.iter().map_while(one).collect()).unwrap_or_default()
+    };
+    let all = raw.as_object().into_iter().flatten().map(|(id, v)| (id.clone(), list(v)));
+    Ok(all.filter(|(_, l)| !l.is_empty()).collect())
+}
+
 /// A named setup: everything except file name and save location.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Template {
@@ -1513,6 +1590,9 @@ pub struct Template {
     #[serde(default)]
     pub sections: BTreeMap<String, f32>,
     pub choices: BTreeMap<String, Choice>,
+    /// Set up with "Set up desktop". Apps without an entry open like without Clean Recorder.
+    #[serde(default, deserialize_with = "places_from_file")]
+    pub places: Places,
 }
 
 fn on() -> bool {
@@ -1600,6 +1680,9 @@ pub struct Settings {
     /// As in `Template`.
     pub sections: BTreeMap<String, f32>,
     pub choices: BTreeMap<String, Choice>,
+    /// As in `Template`. A hidden app keeps its place.
+    #[serde(deserialize_with = "places_from_file")]
+    pub places: Places,
     pub templates: BTreeMap<String, Template>,
     /// Most recently loaded or saved template.
     pub template: Option<String>,
@@ -1642,6 +1725,7 @@ impl Default for Settings {
             shortcuts: Shortcuts::default(),
             sections: BTreeMap::new(),
             choices: BTreeMap::new(),
+            places: Places::new(),
             templates: BTreeMap::new(),
             template: None,
             file_name: String::new(),
@@ -1692,6 +1776,7 @@ impl Settings {
             files: self.files,
             sections: self.sections.clone(),
             choices: self.choices.clone(),
+            places: self.places.clone(),
         }
     }
 
@@ -1721,6 +1806,22 @@ impl Settings {
         self.files = t.files;
         self.sections = t.sections.clone();
         self.choices = t.choices.clone();
+        self.places = t.places.clone();
+    }
+
+    /// Takes over where the windows are after the desktop was set up. Windows that were not open keep their
+    /// place. Returns whether anything is different.
+    pub fn take_places(&mut self, seen: &SeenPlaces) -> bool {
+        let before = self.places.clone();
+        for (id, windows) in seen {
+            let old = self.places.remove(id).unwrap_or_default();
+            let count = old.len().max(windows.len());
+            let new: Vec<_> = (0..count).filter_map(|i| windows.get(i).cloned().flatten().or_else(|| old.get(i).cloned())).collect();
+            if !new.is_empty() {
+                self.places.insert(id.clone(), new);
+            }
+        }
+        self.places != before
     }
 
     pub fn tracks(&self) -> Tracks {
@@ -2095,6 +2196,8 @@ pub struct SessionConfig {
     pub graphics: Option<String>,
     /// With the text to show for each. Cannot change while recording.
     pub shortcuts: Vec<(Command, Shortcut, String)>,
+    /// As in `Settings`. Cannot change while recording.
+    pub places: Places,
     /// One file for each video; empty while the desktop is only set up.
     pub output: Vec<PathBuf>,
 }
@@ -2161,6 +2264,8 @@ pub struct Saved {
     pub files: Vec<PathBuf>,
     /// What went wrong with the audio files next to them.
     pub note: Option<String>,
+    /// Where the windows were; only after the desktop was set up.
+    pub places: SeenPlaces,
 }
 
 /// What to tell after the desktop was set up: how much of it the next recording will use.
@@ -2188,7 +2293,10 @@ pub fn setup_message(apps: usize, areas: usize, changed: bool) -> String {
 /// A running window for the preview, coordinates relative to its display (0..1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveWindow {
+    /// 0 if this is only a saved place.
     pub hwnd: isize,
+    /// Not there from the start: it appears at this place once it is opened.
+    pub later: bool,
     pub app: usize,
     /// Place in the list of displays. A window on two of them is listed for both.
     pub display: usize,
@@ -2202,6 +2310,43 @@ pub struct Cell {
     pub w: f32,
     pub h: f32,
     pub icon: f32,
+}
+
+/// The displays on which something is visible, with its place relative to each of them.
+pub fn on_displays([x, y, w, h]: [i32; 4], displays: &[MonitorInfo]) -> Vec<(usize, [f32; 4])> {
+    let relative = |m: &MonitorInfo| {
+        let (mw, mh) = (m.w as f32, m.h as f32);
+        [(x - m.x) as f32 / mw, (y - m.y) as f32 / mh, w as f32 / mw, h as f32 / mh]
+    };
+    let visible = |[x, y, w, h]: [f32; 4]| x < 1.0 && y < 1.0 && x + w > 0.0 && y + h > 0.0;
+    displays.iter().map(relative).enumerate().filter(|(_, r)| visible(*r)).collect()
+}
+
+/// Where the preview shows a window with a saved place. Empty if the display of that place is not there.
+pub fn planned(place: &WindowPlace, displays: &[MonitorInfo]) -> Vec<(usize, [f32; 4])> {
+    let Some(i) = displays.iter().position(|m| m.id == place.display) else { return Vec::new() };
+    match place.state {
+        WindowState::Normal => on_displays(place.on(&displays[i]), displays),
+        _ => vec![(i, [0.0, 0.0, 1.0, 1.0])],
+    }
+}
+
+/// The saved places the preview has to show besides the windows that are open. `open`: how many windows each app
+/// that opens by itself has already; it is not asked for the others, they start without a window.
+pub fn planned_windows<'a>(apps: &[AppEntry], displays: &[MonitorInfo], places: impl Fn(usize) -> Option<&'a Vec<WindowPlace>>, open: impl Fn(usize) -> usize) -> Vec<LiveWindow> {
+    let mut out = Vec::new();
+    for (app, a) in apps.iter().enumerate().filter(|(_, a)| a.selected()) {
+        let itself = a.choice.window == WindowMode::Open;
+        let there = if itself { open(app) } else { 0 };
+        for (n, p) in places(app).into_iter().flatten().enumerate().skip(there) {
+            // Starting an app opens one window.
+            let later = !itself || n > 0;
+            out.extend(planned(p, displays).into_iter().map(|(display, rect)| LiveWindow { hwnd: 0, later, app, display, rect }));
+        }
+    }
+    // What is there from the start is behind the rest.
+    out.sort_by_key(|l| l.later);
+    out
 }
 
 /// Desktop icon layout as in Windows: top to bottom, then the next column.
@@ -2266,6 +2411,115 @@ mod tests {
         assert_eq!(setup_message(3, 2, false), "Nothing was changed.");
         // Everything was deleted.
         assert_eq!(setup_message(0, 0, true), "Desktop saved. Your next recording has no saved places or blur areas.");
+    }
+
+    fn place_on(id: &str, rect: [i32; 4], size: [i32; 2]) -> WindowPlace {
+        WindowPlace { display: id.into(), rect, size, scale: 1.0, state: WindowState::Normal }
+    }
+
+    #[test]
+    fn a_window_belongs_to_the_display_with_most_of_it() {
+        // The second one is left of and above the main display, with another scale.
+        let mut list = placed(&[(0, 0, 1920, 1080), (-2560, -300, 2560, 1440)]);
+        list[1].scale = 1.5;
+        let of = |rect| WindowPlace::of(rect, WindowState::Normal, &list);
+        let p = of([-2000, -200, 800, 600]).unwrap();
+        assert_eq!((p.display.as_str(), p.rect, p.size, p.scale), (list[1].id.as_str(), [560, 100, 800, 600], [2560, 1440], 1.5));
+        // On both: mostly on the main display, and negative there.
+        let p = of([-100, 50, 800, 600]).unwrap();
+        assert_eq!((p.display.as_str(), p.rect), (list[0].id.as_str(), [-100, 50, 800, 600]));
+        assert_eq!(of([5000, 5000, 100, 100]), None);
+    }
+
+    #[test]
+    fn places_are_exact_with_the_same_resolution_and_visible_with_another() {
+        let list = placed(&[(0, 0, 1920, 1080), (-2560, -300, 2560, 1440)]);
+        for rect in [[-2000, -200, 801, 599], [-2570, -310, 700, 500], [-300, 900, 600, 400]] {
+            let p = WindowPlace::of(rect, WindowState::Normal, &list).unwrap();
+            assert_eq!(p.on(&list[1]), rect);
+            // Another scale alone changes nothing, and the display may have been moved.
+            let m = MonitorInfo { scale: 2.0, x: 1920, y: 40, ..list[1].clone() };
+            assert_eq!(p.on(&m), [rect[0] + 4480, rect[1] + 340, rect[2], rect[3]]);
+        }
+        let half = MonitorInfo { x: 100, y: 200, w: 1280, h: 720, ..Default::default() };
+        assert_eq!(place_on("a", [560, 100, 800, 600], [2560, 1440]).on(&half), [380, 250, 400, 300]);
+        // Sticks out, is larger than the display, or the display is upright now.
+        for rect in [[-300, -200, 900, 800], [2400, 1300, 900, 800], [0, 0, 5000, 3000], [2559, 1439, 1, 1]] {
+            for m in [&half, &MonitorInfo { x: -1080, y: -500, w: 1080, h: 1920, ..Default::default() }] {
+                let [x, y, w, h] = place_on("a", rect, [2560, 1440]).on(m);
+                assert!(x >= m.x && y >= m.y && x + w <= m.x + m.w && y + h <= m.y + m.h && w > 0 && h > 0, "{rect:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_preview_shows_the_planned_desktop() {
+        let displays = placed(&[(0, 0, 1920, 1080), (-2560, 0, 2560, 1440)]);
+        let app = |id: &str, window| AppEntry { id: id.into(), choice: Choice { window, ..Default::default() }, ..Default::default() };
+        let apps = [app("itself", WindowMode::Open), app("on click", WindowMode::Launchable), app("hidden", WindowMode::Off), app("no place", WindowMode::Open)];
+        let on = |i: usize, x: i32| place_on(&displays[i].id, [x, 0, 960, 540], [displays[i].w, displays[i].h]);
+        let places: Places = [("itself", vec![on(0, 0), on(1, 0)]), ("on click", vec![on(1, 1280)]), ("hidden", vec![on(0, 0)])].map(|(id, l)| (id.to_string(), l)).into();
+        let shown = |displays: &[MonitorInfo], open: usize| {
+            let list = planned_windows(&apps, displays, |i| places.get(&apps[i].id), |_| open);
+            list.into_iter().map(|l| (l.app, l.later, l.display, l.rect[0])).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&displays, 0), [(0, false, 0, 0.0), (0, true, 1, 0.0), (1, true, 1, 0.5)]);
+        // Its first window is open already and shown by itself.
+        assert_eq!(shown(&displays, 1), [(0, true, 1, 0.0), (1, true, 1, 0.5)]);
+        // The second display is not recorded.
+        assert_eq!(shown(&displays[..1], 0), [(0, false, 0, 0.0)]);
+    }
+
+    #[test]
+    fn untouched_windows_keep_their_saved_place() {
+        let (a, b, c) = (place_on("x", [1, 2, 300, 400], [1920, 1080]), place_on("y", [5, 6, 700, 800], [1920, 1080]), place_on("x", [9, 9, 90, 90], [800, 600]));
+        let mut s = Settings::default();
+        let seen = |list: &[(&str, Vec<Option<WindowPlace>>)]| list.iter().map(|(id, l)| (id.to_string(), l.clone())).collect::<SeenPlaces>();
+        assert!(s.take_places(&seen(&[("one", vec![Some(a.clone()), Some(b.clone())]), ("two", vec![Some(c.clone())])])));
+        assert_eq!(s.places["one"], [a.clone(), b.clone()]);
+        // Nothing moved, and one app was not opened at all.
+        assert!(!s.take_places(&seen(&[("one", vec![None, None])])));
+        // Only one window this time: the place of the second one stays.
+        assert!(s.take_places(&seen(&[("one", vec![Some(c.clone())])])));
+        assert_eq!((&s.places["one"][..], &s.places["two"][..]), (&[c.clone(), b][..], &[c.clone()][..]));
+        // A window without a saved place that was not seen anywhere leaves no gap.
+        assert!(s.take_places(&seen(&[("three", vec![None, Some(a.clone())]), ("four", vec![None])])));
+        assert_eq!((&s.places["three"][..], s.places.contains_key("four")), (&[a][..], false));
+    }
+
+    #[test]
+    fn places_are_in_templates_and_damage_costs_nothing_else() {
+        let mut s = Settings { fps: 30, ..Default::default() };
+        let place = WindowPlace { state: WindowState::Maximized, scale: 1.5, ..place_on("x", [-8, 2, 300, 400], [2560, 1440]) };
+        s.places.insert("app".into(), vec![place.clone()]);
+        let t = s.to_template();
+        assert!(s.matches(&t) && !Settings { fps: 30, ..Default::default() }.matches(&t));
+        let mut other = Settings::default();
+        other.apply_template(&serde_json::from_value(serde_json::to_value(&t).unwrap()).unwrap());
+        assert_eq!(other.places, s.places);
+
+        // Older files have none, neither in the settings nor in the templates.
+        s.templates.insert("mine".into(), t);
+        let mut json = serde_json::to_value(&s).unwrap();
+        assert_eq!(serde_json::from_value::<Settings>(json.clone()).unwrap().places, s.places);
+        json.as_object_mut().unwrap().remove("places").unwrap();
+        json["templates"]["mine"].as_object_mut().unwrap().remove("places").unwrap();
+        let old: Settings = serde_json::from_value(json.clone()).unwrap();
+        assert!(old.places.is_empty() && old.templates["mine"].places.is_empty() && old.fps == 30);
+
+        let good = serde_json::to_value(&place).unwrap();
+        let with = |name: &str, v: serde_json::Value| {
+            let mut bad = good.clone();
+            bad[name] = v;
+            bad
+        };
+        for bad in [with("state", "Sideways".into()), with("rect", vec![1, 2, 0, 4].into()), with("size", "x".into()), with("rect", vec![1, 2, i32::MAX, 4].into()), 7.into()] {
+            json["places"] = serde_json::json!({ "app": [good.clone(), bad], "other": "?" });
+            let s: Settings = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!((s.fps, s.places.len(), &s.places["app"][..]), (30, 1, &[place.clone()][..]));
+        }
+        json["places"] = 5.into();
+        assert_eq!(serde_json::from_value::<Settings>(json).unwrap().fps, 30);
     }
 
     #[test]
@@ -2499,6 +2753,7 @@ mod tests {
             fps: 60,
             graphics: None,
             shortcuts: Vec::new(),
+            places: Places::new(),
             output: Vec::new(),
         };
         // The order and displays that were not chosen do not matter.
@@ -3191,6 +3446,7 @@ mod tests {
             fps: 60,
             graphics: None,
             shortcuts: Vec::new(),
+            places: Places::new(),
             output: Vec::new(),
         }
     }
