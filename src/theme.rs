@@ -231,8 +231,13 @@ impl Glide {
 
 /// Moves a value to `to` with a spring. The first time it is there already.
 pub fn glide(ctx: &egui::Context, id: egui::Id, to: f32, pace: Pace) -> f32 {
+    glide_from(ctx, id, to, to, pace)
+}
+
+/// The same for something new that starts at `from`.
+pub fn glide_from(ctx: &egui::Context, id: egui::Id, from: f32, to: f32, pace: Pace) -> f32 {
     let known: Option<Glide> = ctx.data(|d| d.get_temp(id));
-    let mut g = known.unwrap_or(Glide { spring: Spring::resting(to), at: 0.0 });
+    let mut g = known.unwrap_or(Glide { spring: Spring::resting(from), at: 0.0 });
     let at = g.follow(ctx, to, pace);
     ctx.data_mut(|d| d.insert_temp(id, g));
     at
@@ -484,6 +489,12 @@ pub fn leave(ctx: &egui::Context) {
         }
         true
     });
+}
+
+/// Whether a menu or a dialog was open in the picture before.
+pub fn open(ctx: &egui::Context) -> bool {
+    let last = ctx.cumulative_pass_nr().saturating_sub(1);
+    AllFloating::of(ctx).0.lock().unwrap().values().any(|f| f.shown >= last)
 }
 
 /// Whether a menu or a dialog is on top of everything, or just going away.
@@ -831,6 +842,9 @@ pub enum Icon {
     Eye,
     Close,
     Keyboard,
+    Apps,
+    /// Something that is covered.
+    Blur,
 }
 
 /// Draws an icon into a square with the given side length.
@@ -925,6 +939,20 @@ pub fn icon(p: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
                 p.circle_filled(at(x, -0.09), stroke.width * 0.6, color);
             }
             path(&[(-0.17, 0.12), (0.17, 0.12)]);
+        }
+        Icon::Apps => {
+            for (x, y) in [(-0.2, -0.2), (0.2, -0.2), (-0.2, 0.2), (0.2, 0.2)] {
+                p.rect_stroke(Rect::from_center_size(at(x, y), Vec2::splat(0.26 * size)), size * 0.07, stroke, StrokeKind::Middle);
+            }
+        }
+        Icon::Blur => {
+            // Spots that get smaller towards the edge.
+            for (x, y) in (-2..=2).flat_map(|x| (-2..=2).map(move |y| (x as f32, y as f32))) {
+                let far = (x * x + y * y).sqrt();
+                if far < 2.5 {
+                    p.circle_filled(at(x * 0.19, y * 0.19), size * (0.088 - 0.02 * far), color);
+                }
+            }
         }
         Icon::Speaker | Icon::Muted => {
             path(&[(-0.42, -0.14), (-0.24, -0.14), (-0.02, -0.34), (-0.02, 0.34), (-0.24, 0.14), (-0.42, 0.14), (-0.42, -0.14)]);
@@ -1138,11 +1166,22 @@ impl Widget for Round<'_> {
 
 /// Options side by side in a groove, the chosen one is raised.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, options: &[(T, String)], value: &mut T, pad: f32) -> bool {
+    segments(ui, &options.iter().map(|(v, name)| (*v, None, name.as_str())).collect::<Vec<_>>(), value, pad)
+}
+
+/// The same for pages, with an icon in front of each name.
+pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, options: &[(T, Icon, &str)], value: &mut T, pad: f32) -> bool {
+    segments(ui, &options.iter().map(|(v, sign, name)| (*v, Some(*sign), *name)).collect::<Vec<_>>(), value, pad)
+}
+
+fn segments<T: PartialEq + Copy>(ui: &mut Ui, options: &[(T, Option<Icon>, &str)], value: &mut T, pad: f32) -> bool {
+    const SIGN: f32 = 21.0;
     let c = palette(ui);
     let before = *value;
     const EDGE: f32 = 4.0;
-    let texts: Vec<_> = options.iter().map(|(_, t)| ui.painter().layout_no_wrap(t.clone(), bold(13.5), Color32::PLACEHOLDER)).collect();
-    let width: f32 = texts.iter().map(|t| t.size().x + 2.0 * pad).sum();
+    let texts: Vec<_> = options.iter().map(|(_, _, t)| ui.painter().layout_no_wrap((*t).into(), bold(13.5), Color32::PLACEHOLDER)).collect();
+    let front = |sign: &Option<Icon>| if sign.is_some() { SIGN } else { 0.0 };
+    let width: f32 = options.iter().zip(&texts).map(|(o, t)| front(&o.1) + t.size().x + 2.0 * pad).sum();
     let (rect, group) = ui.allocate_exact_size(vec2(width + 2.0 * EDGE, 38.0), Sense::hover());
     inset(ui.painter(), rect, PILL);
     // The raised part goes below all names, but its place is known only after the clicks.
@@ -1150,17 +1189,17 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, options: &[(T, String)], valu
     let mut x = rect.left() + EDGE;
     let mut chosen = None;
     let mut parts = Vec::new();
-    for (i, ((v, name), text)) in options.iter().zip(&texts).enumerate() {
-        let part = Rect::from_min_size(pos2(x, rect.top() + EDGE), vec2(text.size().x + 2.0 * pad, rect.height() - 2.0 * EDGE));
+    for (i, ((v, sign, name), text)) in options.iter().zip(&texts).enumerate() {
+        let part = Rect::from_min_size(pos2(x, rect.top() + EDGE), vec2(front(sign) + text.size().x + 2.0 * pad, rect.height() - 2.0 * EDGE));
         x = part.right();
         // The groove belongs to it as well, that is easier to hit.
         let r = ui.interact(part.expand2(vec2(0.0, EDGE)), group.id.with(i), Sense::click());
         if r.clicked() {
             *value = *v;
         }
-        parts.push((part, r, *v, name));
+        parts.push((part, r, *v, *sign, name));
     }
-    for ((part, r, v, name), text) in parts.iter().zip(texts) {
+    for ((part, r, v, sign, name), text) in parts.iter().zip(texts) {
         let on = *v == *value;
         r.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), on, *name));
         if on {
@@ -1171,7 +1210,11 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, options: &[(T, String)], valu
         }
         let t = glide_on(ui.ctx(), r.id.with("on"), on);
         let color = if on || r.hovered() { c.ink } else { c.muted };
-        ui.painter().galley(part.center() - text.size() / 2.0 - vec2(0.0, 2.0 * t), text, color);
+        let left = pos2(part.left() + pad, part.center().y - 2.0 * t);
+        if let Some(sign) = sign {
+            icon(ui.painter(), *sign, left + vec2(7.0, 0.0), 16.0, color);
+        }
+        ui.painter().galley(left + vec2(front(sign), -text.size().y / 2.0), text, color);
         if t > 0.0 {
             dash(ui.painter(), pos2(part.center().x, part.bottom() - 4.5), t);
         }
@@ -1235,6 +1278,43 @@ pub fn page(ui: &mut Ui, name: &str, at: usize, below_each_other: bool, content:
         ui.multiply_opacity(1.0 - away.abs().min(1.0));
         content(ui);
     });
+}
+
+/// Something that changes now and then, for example a message: the old one goes the way it came, then the new one
+/// comes. Returns what to show now, `content` draws it.
+pub fn turn<T: Clone + PartialEq + Send + Sync + 'static>(ui: &mut Ui, name: &str, now: &T, content: impl FnOnce(&mut Ui, &T)) {
+    let id = ui.id().with(name);
+    let mut shown = ui.data(|d| d.get_temp::<T>(id)).unwrap_or_else(|| now.clone());
+    let there = shown == *now;
+    let mut share = glide(ui.ctx(), id.with("share"), there as u8 as f32, QUICK).clamp(0.0, 1.0);
+    if !there && share < 0.05 {
+        shown = now.clone();
+        share = 0.0;
+        ui.ctx().request_repaint();
+    }
+    ui.data_mut(|d| d.insert_temp(id, shown.clone()));
+    if !animated(ui.ctx()) {
+        share = 1.0;
+    }
+    ui.with_visual_transform(TSTransform::from_translation(vec2(0.0, 8.0 * (1.0 - share))), |ui| {
+        ui.multiply_opacity(share);
+        content(ui, &shown);
+    });
+}
+
+/// Puts controls at the right end of a row, but in reading order, also for the Tab key.
+pub fn at_right<R>(ui: &mut Ui, name: &str, content: impl FnOnce(&mut Ui) -> R) -> R {
+    let id = ui.id().with(name);
+    // As wide as it was last; if that has changed, the picture is made once more before anybody sees it.
+    let known = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
+    ui.add_space((ui.available_width() - known).max(0.0));
+    let r = ui.scope(content);
+    let width = r.response.rect.width();
+    if (width - known).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(id, width));
+        ui.ctx().request_discard("controls at the right have another width");
+    }
+    r.inner
 }
 
 /// Something that is recorded, as in video calls: a click on the icon switches it on and off, the arrow next to it opens a menu.

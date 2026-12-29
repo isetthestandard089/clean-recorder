@@ -61,7 +61,7 @@ enum Section {
 }
 
 /// Pages of the control window.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Page {
     Apps,
     /// Only while recording, setting up the desktop needs no sound.
@@ -105,6 +105,7 @@ struct Scenery {
 /// Videos to write at the same time, and the graphics card for it.
 type Load = (Vec<VideoSpec>, Option<String>);
 
+#[derive(Clone, PartialEq)]
 struct Message {
     text: String,
     error: bool,
@@ -250,6 +251,12 @@ pub struct App {
     /// The list of apps is complete and keeps its order.
     listed: bool,
     search: String,
+    /// Ctrl+F was pressed.
+    focus_search: bool,
+    /// The X of the control window was clicked during a recording.
+    leaving: bool,
+    /// When this picture began, a menu or a dialog was open. Esc belongs to it.
+    floating: bool,
     tab: Tab,
     side: Side,
     /// What hidden apps were before, by id, to show them the same way again. Only until the program ends.
@@ -394,6 +401,14 @@ fn device_options(ui: &mut Ui, chosen: &mut Option<Device>, list: &[Device]) -> 
     changed
 }
 
+/// Buttons of a dialog.
+fn answers(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        theme::at_right(ui, "answers", content);
+    });
+}
+
 fn volume(ui: &mut Ui, v: &mut Volume, name: &str) -> bool {
     theme::volume(ui, &mut v.percent, Volume::MAX, &mut v.muted, name)
 }
@@ -459,6 +474,9 @@ impl App {
             loading: true,
             listed: false,
             search: String::new(),
+            focus_search: false,
+            leaving: false,
+            floating: false,
             tab: Tab::All,
             side: Side::Apps,
             shown_before: HashMap::new(),
@@ -578,6 +596,7 @@ impl App {
             None => "Templates".to_string(),
         };
         let button = ui.add(pill(&title).menu().limit((ui.available_width() - 200.0).min(520.0)));
+        let button = button.on_hover_text("Everything you set up here under a name (Ctrl+S saves)");
         self.templates_at = button.rect.center();
         theme::menu_with_room(&button, 250.0, |ui, room| {
             if self.settings.templates.is_empty() {
@@ -631,14 +650,13 @@ impl App {
                     ui.label(muted(ui, "Saves everything except file name and save location."));
                 }
                 ui.add_space(4.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    let ok = ui.add_enabled(!trimmed.is_empty(), pill(if exists { "Replace" } else { "Save" })).clicked();
-                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !trimmed.is_empty();
-                    save = ok || enter;
+                answers(ui, |ui| {
                     if ui.add(pill("Cancel")).clicked() {
                         keep = false;
                     }
+                    let ok = ui.add_enabled(!trimmed.is_empty(), pill(if exists { "Replace" } else { "Save" }));
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !trimmed.is_empty();
+                    save = ok.on_disabled_hover_text("Type a name first").clicked() || enter;
                 });
             });
             if save {
@@ -654,16 +672,15 @@ impl App {
                 ui.label(RichText::new(format!("Delete template “{name}”?")).font(bold(16.0)));
                 ui.label(muted(ui, "Your current setup stays as it is."));
                 ui.add_space(4.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
+                answers(ui, |ui| {
+                    if ui.add(pill("Cancel")).clicked() {
+                        self.confirm_delete = false;
+                    }
                     if ui.add(pill("Delete")).clicked() {
                         self.settings.templates.remove(&name);
                         self.settings.template = None;
                         self.msg = Message::info(format!("Template “{name}” deleted."));
                         self.dirty = true;
-                        self.confirm_delete = false;
-                    }
-                    if ui.add(pill("Cancel")).clicked() {
                         self.confirm_delete = false;
                     }
                 });
@@ -719,8 +736,15 @@ impl App {
                 let reading = edit.reading.as_ref().is_some_and(|r| r.0 == c);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(c.label()).font(bold(14.0)));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    theme::at_right(ui, c.label(), |ui| {
+                        let text = if reading { "Press keys".to_string() } else { keys.map_or("None".into(), |k| shortcut_text(&k)) };
+                        let button = ui.add(pill(&text).small().toggle(reading).width(190.0));
+                        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{}: {text}", c.label())));
+                        if button.clicked() {
+                            edit.reading = (!reading).then(|| (c, KeyReader::new(ctx.clone())));
+                            edit.refused = None;
+                        }
                         let remove = ui.add_enabled(now.can_remove(c), pill("Remove").small());
                         remove.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, now.can_remove(c), format!("Remove: {}", c.label())));
                         let why = "The control window or “Stop” needs a shortcut, otherwise a hidden control window cannot be reached.";
@@ -728,13 +752,6 @@ impl App {
                             now.remove(c);
                             (edit.reading, edit.refused) = (None, None);
                             self.dirty = true;
-                        }
-                        let text = if reading { "Press keys".to_string() } else { keys.map_or("None".into(), |k| shortcut_text(&k)) };
-                        let button = ui.add(pill(&text).small().toggle(reading).width(190.0));
-                        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{}: {text}", c.label())));
-                        if button.clicked() {
-                            edit.reading = (!reading).then(|| (c, KeyReader::new(ctx.clone())));
-                            edit.refused = None;
                         }
                     });
                 });
@@ -928,6 +945,7 @@ impl App {
                 let sound = self.settings.microphone_among(&self.devices).is_some() || self.settings.system_audio;
                 if live {
                     let r = ui.add_enabled(sound, pill("Test sound"));
+                    let r = r.on_disabled_hover_text("Switch on the microphone or PC sound first");
                     if r.on_hover_text(format!("{CHECK_SECONDS} seconds, only kept until you close this window")).clicked() {
                         check.test();
                     }
@@ -1643,6 +1661,7 @@ impl App {
         ] {
             ctx.send_viewport_cmd(c);
         }
+        self.leaving = false;
         self.session = Some(Session::start(cfg, ctx.clone()));
     }
 
@@ -1811,23 +1830,38 @@ impl App {
             let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::hover());
             let c = palette(ui);
             // The buttons first, the rest gets what they leave free.
-            let mut buttons = ui.new_child(UiBuilder::new().max_rect(row).id_salt("buttons").layout(Layout::right_to_left(Align::Center)));
-            buttons.spacing_mut().item_spacing.x = 14.0;
-            let stop = if self.recording { round(Icon::Stop, "Stop", 52.0).red() } else { round(Icon::Check, "Done", 52.0) }.below();
+            let running = match state {
+                SessionState::Running { paused, .. } if self.recording => Some(*paused),
+                _ => None,
+            };
+            let width = if running.is_some() { 2.0 * 58.0 + 14.0 } else { 58.0 };
+            let place = Rect::from_min_max(pos2(row.right() - width, row.top()), row.max);
+            let mut buttons = ui.new_child(UiBuilder::new().max_rect(place).id_salt("buttons").layout(Layout::left_to_right(Align::Center)));
+            buttons.spacing_mut().item_spacing.x = 0.0;
             let keys = |c: Command| self.settings.shortcuts.get(c).map(|k| shortcut_text(&k));
             let hint = |r: egui::Response, c: Command| if let Some(k) = keys(c) { r.on_hover_text(k) } else { r };
-            if hint(buttons.add_enabled(!busy, stop), Command::Stop).clicked()
-                && let Some(s) = &mut self.session
-            {
-                s.stop();
-            }
-            if self.recording && let SessionState::Running { paused, .. } = state {
-                let (icon, text) = if *paused { (Icon::Play, "Resume") } else { (Icon::Pause, "Pause") };
-                if hint(buttons.add(round(icon, text, 52.0).below()), Command::Pause).clicked()
+            let button = |ui: &mut Ui, r: theme::Round<'_>| {
+                ui.allocate_ui_with_layout(vec2(58.0, row.height()), Layout::top_down(Align::Center), |ui| {
+                    ui.add_space((row.height() - 76.0) / 2.0);
+                    ui.add_enabled(!busy, r)
+                })
+                .inner
+            };
+            if let Some(paused) = running {
+                let (icon, text) = if paused { (Icon::Play, "Resume") } else { (Icon::Pause, "Pause") };
+                if hint(button(&mut buttons, round(icon, text, 52.0).below()), Command::Pause).clicked()
                     && let Some(s) = &mut self.session
                 {
                     s.toggle_pause();
                 }
+                buttons.add_space(14.0);
+            }
+            let stop = if self.recording { round(Icon::Stop, "Stop", 52.0).red() } else { round(Icon::Check, "Done", 52.0) }.below();
+            let stop = button(&mut buttons, stop).on_disabled_hover_text(if self.recording { "Your video is being saved" } else { "Your desktop is being restored" });
+            if hint(stop, Command::Stop).clicked()
+                && let Some(s) = &mut self.session
+            {
+                s.stop();
             }
 
             let center = pos2(row.left() + 46.0, row.center().y);
@@ -1843,7 +1877,7 @@ impl App {
             theme::icon(ui.painter(), sign, middle.center(), 26.0, color);
 
             let left = center.x + 44.0 + 16.0;
-            let place = Rect::from_min_max(pos2(left, row.top()), pos2(buttons.min_rect().left().max(left + 60.0), row.bottom()));
+            let place = Rect::from_min_max(pos2(left, row.top()), pos2(place.left().max(left + 60.0), row.bottom()));
             // Small text above or below the large one; together they are one line for screen readers.
             let (above, big, size, below) = match state {
                 _ if !self.recording => ("Set up desktop", if busy { "Closing" } else { "Not recording" }.into(), 26.0, ""),
@@ -1896,9 +1930,14 @@ impl App {
             if busy {
                 ui.disable();
             }
-            let mut pages = vec![(Page::Apps, "Apps".to_string()), (Page::Sound, "Sound".to_string()), (Page::Blur, "Blur".to_string()), (Page::Settings, "Settings".to_string())];
+            let mut pages = vec![
+                (Page::Apps, Icon::Apps, "Apps"),
+                (Page::Sound, Icon::Speaker, "Sound"),
+                (Page::Blur, Icon::Blur, "Blur"),
+                (Page::Settings, Icon::Gear, "Settings"),
+            ];
             pages.retain(|p| self.recording || p.0 != Page::Sound);
-            segmented(ui, &pages, &mut self.page, 16.0);
+            theme::tabs(ui, &pages, &mut self.page, 10.0);
             // While setting up they can always be changed on the screen, during a recording only on their page.
             let edit = !self.recording || self.page == Page::Blur;
             if let Some(s) = &mut self.session
@@ -1923,7 +1962,7 @@ impl App {
                                 }
                                 ui.separator();
                                 caption(ui, "Separate audio tracks");
-                                ui.add_enabled_ui(false, |ui| self.tracks_picker(ui));
+                                ui.add_enabled_ui(false, |ui| self.tracks_picker(ui)).response.on_hover_text("Cannot change during a recording");
                                 ui.label(muted(ui, "Cannot change during a recording"));
                                 if self.settings.tracks() == Tracks::EveryApp
                                     && self.settings.system_audio
@@ -1942,6 +1981,53 @@ impl App {
                 }
             }
         });
+    }
+
+    /// After a click on the X: the recording goes on until "Stop and save" is clicked.
+    fn ask_to_stop(&mut self, ctx: &egui::Context, state: &SessionState) {
+        self.leaving &= matches!(state, SessionState::Countdown(_) | SessionState::Running { .. });
+        if !self.leaving {
+            return;
+        }
+        let mut stop = false;
+        let close = theme::dialog(ctx, "stop", None, 24, |ui| {
+            ui.set_width(340.0);
+            ui.label(RichText::new("Stop and save?").font(bold(16.0)));
+            ui.label(muted(ui, "Your recording is still running."));
+            ui.add_space(4.0);
+            answers(ui, |ui| {
+                if ui.add(pill("Keep recording")).clicked() {
+                    self.leaving = false;
+                }
+                stop = ui.add(pill("Stop and save")).clicked();
+            });
+        });
+        if stop && let Some(s) = &mut self.session {
+            s.stop();
+        }
+        self.leaving &= !stop && !close;
+    }
+
+    /// Ctrl+F searches the apps, Ctrl+S saves the template, Ctrl+Comma opens the settings.
+    fn keys(&mut self, ctx: &egui::Context) {
+        let pressed = |key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key));
+        if self.floating || self.starting.is_some() {
+            return;
+        }
+        if pressed(egui::Key::F) {
+            (self.side, self.page, self.focus_search) = (Side::Apps, Page::Apps, true);
+        }
+        if self.session.is_some() {
+            return;
+        }
+        if pressed(egui::Key::Comma) {
+            self.open_settings();
+        } else if pressed(egui::Key::S) {
+            match self.settings.template.clone().filter(|n| self.settings.templates.contains_key(n)) {
+                Some(name) => self.save_template(name),
+                None => (self.save_as, self.focus_name) = (Some(String::new()), true),
+            }
+        }
     }
 
     /// Parts of the screen that nobody may see in the video.
@@ -2152,7 +2238,7 @@ impl App {
         let mut right = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("settings").layout(Layout::right_to_left(Align::Center)));
         let gear = right.add(pill("Settings").sign(Icon::Gear));
         self.gear_at = gear.rect.center();
-        if gear.on_hover_text("Look, save location, video, audio and shortcuts").clicked() {
+        if gear.on_hover_text("Look, save location, video, audio and shortcuts (Ctrl+,)").clicked() {
             self.open_settings();
         }
     }
@@ -2210,7 +2296,7 @@ impl App {
         ui.add_space(4.0);
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
-            segmented(ui, &[(Side::Apps, "Apps".to_string()), (Side::Desktop, "Desktop".to_string())], &mut self.side, 22.0);
+            theme::tabs(ui, &[(Side::Apps, Icon::Apps, "Apps"), (Side::Desktop, Icon::Display, "Desktop")], &mut self.side, 15.0);
             if self.loading {
                 theme::busy(ui);
             }
@@ -2347,7 +2433,11 @@ impl App {
     }
 
     fn app_list(&mut self, ui: &mut Ui) {
-        theme::search_field(ui, "Search apps", ui.available_width(), &mut self.search);
+        let search = theme::search_field(ui, "Search apps", ui.available_width(), &mut self.search);
+        if std::mem::take(&mut self.focus_search) {
+            search.request_focus();
+        }
+        search.on_hover_text("Ctrl+F");
 
         let n_desk = self.apps.iter().filter(|a| a.on_desktop).count();
         let n_sel = self.apps.iter().filter(|a| a.selected()).count();
@@ -2531,21 +2621,22 @@ impl App {
         ui.spacing_mut().interact_size.y = if self.msg.file.is_some() { 30.0 } else { 18.0 };
         let mut one_video = false;
         let microphone = self.settings.microphone_note(&self.devices).filter(|_| self.devices_known);
-        ui.horizontal_wrapped(|ui| {
+        let now = self.msg.clone();
+        theme::turn(ui, "message", &now, |ui, msg| ui.horizontal_wrapped(|ui| {
             let opens = self.opens.iter().map(|&i| &self.apps[i]).filter(|a| a.choice.window == WindowMode::Open);
             let missing: Vec<&str> = opens.map(|a| a.name.as_str()).take(3).collect();
-            if self.msg.error {
+            if msg.error {
                 theme::warning_sign(ui);
-                ui.label(RichText::new(&self.msg.text).font(bold(14.5)));
-            } else if microphone.is_none() || self.msg.text != TIP {
-                ui.label(&self.msg.text);
+                ui.label(RichText::new(&msg.text).font(bold(14.5)));
+            } else if microphone.is_none() || msg.text != TIP {
+                ui.label(&msg.text);
             }
-            if let Some(p) = self.msg.file.clone()
+            if let Some(p) = &msg.file
                 && ui.add(pill("Show in folder").small()).clicked()
             {
-                platform::show_file(&p);
+                platform::show_file(p);
             }
-            one_video = self.msg.refused.is_some() && ui.add(pill("One video").small()).clicked();
+            one_video = msg.refused.is_some() && ui.add(pill("One video").small()).clicked();
             let tiny = |(p, m): (&FrameLayout, &MonitorInfo)| p.dst[2] * 3 < m.w as u32;
             if video.displays.len() > 1 && video.layout.places.iter().zip(&displays).any(tiny) {
                 ui.label(muted(ui, "Very small displays: try “One video per display”."));
@@ -2556,7 +2647,7 @@ impl App {
             if !missing.is_empty() {
                 ui.label(muted(ui, format!("Opens when you start: {}", missing.join(", "))));
             }
-        });
+        }).inner);
         if one_video {
             self.choose_files(Files::OneVideo);
         }
@@ -2708,12 +2799,13 @@ impl App {
     /// arrangement for one point on the screen.
     fn arrange_displays(&mut self, ui: &mut Ui, canvas: Rect, displays: &[MonitorInfo], order: &[usize], places: &[Rect], per_point: f64) {
         // Without the focus: a click next to the displays.
-        if ui.interact(canvas, ui.id().with("beside"), Sense::CLICK).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let escape = !self.floating && ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if ui.interact(canvas, ui.id().with("beside"), Sense::CLICK).clicked() || escape {
             self.picked = None;
             self.grab = None;
         }
         let typing = ui.ctx().memory(|m| m.focused()).is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
-        if !typing && self.grab.is_none() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
+        if !typing && !self.floating && self.grab.is_none() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
             self.undo_layout();
         }
         let mut parts = Vec::new();
@@ -2859,15 +2951,13 @@ impl App {
             self.saved = None;
             return;
         }
+        // It comes and goes with springs, one after the other for every recording.
+        let going = t > SAVED - 0.3;
+        let seen = theme::glide_from(ui.ctx(), ui.id().with(("saved", since)), 0.0, if going { 0.0 } else { 1.0 }, theme::MENU);
+        let share = theme::glide_from(ui.ctx(), ui.id().with(("ring", since)), 0.0, 1.0, theme::PANEL);
         let mut p = ui.painter().clone();
-        let mut share = 1.0;
-        if theme::animated(ui.ctx()) {
-            p.multiply_opacity((t / 0.15).min((SAVED - t) / 0.25).clamp(0.0, 1.0));
-            share = 1.0 - (1.0 - (t / 0.5).min(1.0)).powi(3);
-            ui.ctx().request_repaint();
-        } else {
-            ui.ctx().request_repaint_after(Duration::from_secs_f32(SAVED - t));
-        }
+        p.multiply_opacity(seen.clamp(0.0, 1.0));
+        ui.ctx().request_repaint_after(Duration::from_secs_f32(if going { SAVED - t } else { SAVED - 0.3 - t }));
         let c = palette(ui);
         p.circle_filled(center, 70.0, c.ground);
         let middle = theme::dial(&p, center, 60.0, share, false);
@@ -3442,11 +3532,18 @@ impl eframe::App for App {
             theme::animate(ctx, platform::animations());
         }
 
+        self.floating = theme::open(ctx);
+        self.keys(ctx);
         if let Some(state) = self.session.as_ref().map(|s| s.state()) {
             if ctx.input(|i| i.viewport().close_requested()) {
                 // Finish cleanly first so the video and the desktop are intact.
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                if let Some(s) = &mut self.session {
+                if self.recording {
+                    // Nobody loses or ends a recording by mistake. It goes on until there is an answer.
+                    self.leaving = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                } else if let Some(s) = &mut self.session {
                     s.stop();
                 }
             }
@@ -3457,6 +3554,7 @@ impl eframe::App for App {
                 self.settings.webcam = shown.clone();
                 self.camera_aspect = self.session.as_ref().and_then(|s| s.camera_aspect()).unwrap_or(self.camera_aspect);
                 self.control(ctx, &state);
+                self.ask_to_stop(ctx, &state);
                 theme::leave(ctx);
                 self.update_scenery(ctx);
                 self.update_session(&shown);
