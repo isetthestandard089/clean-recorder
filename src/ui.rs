@@ -1000,43 +1000,42 @@ impl App {
         };
         let button = ui.add(pill(&text).small().menu().width(width));
         button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, format!("Format and resolution: {text}")));
-        theme::menu_with_room(&button, 250.0, |ui, room| {
+        theme::menu_with_room(&button, 380.0, |ui, room| {
             // Only the formats scroll, the rest stays in reach.
-            let rest = if now == Format::Display { 170.0 } else if several { 0.0 } else { 100.0 };
+            let rest = if now == Format::Display || !several { 84.0 } else { 0.0 };
             theme::scroll(ui, room - rest, |ui| {
                 if theme::option(ui, now == Format::Display, label(Format::Display)).clicked() {
                     self.settings.format = Format::Display;
                 }
-                for (name, list) in Format::GROUPS {
-                    ui.add_space(8.0);
-                    caption(ui, name);
-                    for f in list {
-                        let mut r = theme::option(ui, now == *f, f.label());
-                        if let Some((w, h)) = f.size() {
-                            r = r.on_hover_text(format!("{w} × {h}"));
-                        }
-                        if r.clicked() {
-                            self.settings.format = *f;
+                // Vertical ones on the left, all others on the right, so that nobody has to scroll for YouTube.
+                let (left, right) = Format::GROUPS.split_at(1);
+                ui.columns(2, |columns| {
+                    for (ui, groups) in columns.iter_mut().zip([left, right]) {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for (name, list) in groups {
+                            ui.add_space(8.0);
+                            caption(ui, name);
+                            for f in *list {
+                                let mut r = theme::option(ui, now == *f, f.label());
+                                if let Some((w, h)) = f.size() {
+                                    r = r.on_hover_text(format!("{w} × {h}"));
+                                }
+                                if r.clicked() {
+                                    self.settings.format = *f;
+                                }
+                            }
                         }
                     }
-                }
+                });
             });
             if now == Format::Display {
                 ui.separator();
                 caption(ui, "Resolution");
-                for r in Resolution::ALL {
-                    if theme::option(ui, before.1 == r, r.label()).clicked() {
-                        self.settings.resolution = r;
-                    }
-                }
+                segmented(ui, &Resolution::ALL.map(|r| (r, r.label().to_string())), &mut self.settings.resolution, 13.0);
             } else if !several {
                 ui.separator();
                 caption(ui, "Picture");
-                for (fit, name) in FITS {
-                    if theme::option(ui, before.2 == fit, name).clicked() {
-                        self.settings.fit = fit;
-                    }
-                }
+                segmented(ui, &FITS.map(|(fit, name)| (fit, name.to_string())), &mut self.settings.fit, 13.0);
             }
         });
         button.on_hover_text("Format and resolution");
