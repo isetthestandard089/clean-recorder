@@ -44,17 +44,18 @@ impl KeyReader {
     }
 }
 pub fn show_file(_p: &std::path::Path) {}
+pub fn open_folder(_p: &std::path::Path) {}
 
 pub fn audio_devices() -> Vec<Device> {
     ["Microphone (USB Audio)", "Headset (Bluetooth)", "Line-In"]
         .iter()
         .enumerate()
-        .map(|(i, n)| Device { id: format!("demo.{i}"), name: n.to_string() })
+        .map(|(i, n)| Device { id: format!("demo.{i}"), name: long(n) })
         .collect()
 }
 
 pub fn webcams() -> Vec<Device> {
-    vec![Device { id: "demo.cam".into(), name: "HD Webcam".into() }]
+    vec![Device { id: "demo.cam".into(), name: long("HD Webcam") }]
 }
 
 #[derive(Clone)]
@@ -81,10 +82,22 @@ impl Camera {
     }
 }
 
+/// Number from an environment variable, to see the user interface with few or many displays and apps:
+/// `CLEAN_RECORDER_DISPLAYS`, `CLEAN_RECORDER_APPS`. With `CLEAN_RECORDER_LONG=1` all names are long.
+fn number(name: &str, usual: usize) -> usize {
+    std::env::var(name).ok().and_then(|n| n.parse().ok()).unwrap_or(usual)
+}
+fn long(name: &str) -> String {
+    if number("CLEAN_RECORDER_LONG", 0) == 0 { name.into() } else { format!("{name} with a very long name that nobody could read to the end") }
+}
+
 pub fn monitors() -> Vec<MonitorInfo> {
     // Different sizes and scales, one upright, and some left of and above the main display.
+    let more = (0..).map(|i| (6400 + 1920 * i, 0, 1920, 1080, 1.0));
     [(0, 0, 2560, 1440, 1.25), (-1080, -300, 1080, 1920, 1.0), (320, -1080, 1920, 1080, 1.0), (2560, 0, 3840, 2160, 1.5)]
         .into_iter()
+        .chain(more)
+        .take(number("CLEAN_RECORDER_DISPLAYS", 4))
         .enumerate()
         .map(|(i, (x, y, w, h, scale))| {
             let n = i + 1;
@@ -103,8 +116,10 @@ pub fn load_apps(_extra: Vec<std::path::PathBuf>, _ctx: eframe::egui::Context) -
     let mut list: Vec<AppEntry> = names
         .iter()
         .enumerate()
-        .map(|(i, n)| AppEntry { id: format!("demo.{i}"), name: n.to_string(), on_desktop: i < 4, ..Default::default() })
+        .map(|(i, n)| AppEntry { id: format!("demo.{i}"), name: long(n), on_desktop: i < 4, ..Default::default() })
         .collect();
+    let more = names.len()..number("CLEAN_RECORDER_APPS", 0);
+    list.extend(more.map(|i| AppEntry { id: format!("demo.{i}"), name: long(&format!("Program {i}")), ..Default::default() }));
     list.push(AppEntry { id: "demo.bin".into(), name: "Recycle Bin".into(), on_desktop: true, is_folder: true, ..Default::default() });
     let n = list.len();
     let _ = tx.send(AppEvent::List(list));

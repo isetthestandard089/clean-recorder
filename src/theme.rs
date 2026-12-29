@@ -5,13 +5,15 @@
 //! progress and marks of what is active.
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Label, Layout, Margin, Mesh, Painter,
+    self, Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Label, Layout, Margin, Mesh, Painter,
     Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Theme, Ui, UiBuilder, Vec2, Widget, WidgetInfo, WidgetType,
+    emath::TSTransform,
     epaint::{PathShape, PathStroke, RectShape},
     pos2, vec2,
 };
+use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, TAU};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub struct Palette {
     /// Surface everything lies on, also the fill of cards and buttons.
@@ -134,8 +136,198 @@ pub const CARD: f32 = 28.0;
 pub const PILL: f32 = 255.0;
 const TILE: f32 = 16.0;
 const FIELD_HEIGHT: f32 = 50.0;
-/// Seconds an animation takes.
-const ANIMATION: f32 = 0.16;
+
+// Motion
+
+/// How something moves. `response`: seconds until it is nearly there, `damping`: 1 never swings beyond the target.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Pace {
+    pub damping: f32,
+    pub response: f32,
+}
+/// Switches, tabs and everything else that is used all the time.
+pub const QUICK: Pace = Pace { damping: 1.0, response: 0.2 };
+/// Menus and messages.
+pub const MENU: Pace = Pace { damping: 1.0, response: 0.25 };
+/// Settings and dialogs.
+pub const PANEL: Pace = Pace { damping: 1.0, response: 0.35 };
+
+/// Closer than this counts as arrived.
+const ARRIVED: f32 = 0.002;
+
+/// A value on its way. It can get another target or pace at any time and goes on from where it is, as fast
+/// as it is. The motion is calculated exactly, so it does not depend on the number of pictures per second.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Spring {
+    pub at: f32,
+    /// Per second.
+    pub speed: f32,
+    pub to: f32,
+}
+
+impl Spring {
+    pub fn resting(at: f32) -> Self {
+        Self { at, speed: 0.0, to: at }
+    }
+
+    pub fn moving(&self) -> bool {
+        self.at != self.to || self.speed != 0.0
+    }
+
+    pub fn step(&mut self, seconds: f32, pace: Pace) {
+        let (x, v, t) = (self.at - self.to, self.speed, seconds.max(0.0));
+        let w = TAU / pace.response.max(0.001);
+        let (x, v) = if pace.damping >= 1.0 {
+            let c = v + w * x;
+            let fade = (-w * t).exp();
+            ((x + c * t) * fade, (v - w * c * t) * fade)
+        } else {
+            let slow = pace.damping * w;
+            let turn = w * (1.0 - pace.damping * pace.damping).sqrt();
+            let b = (v + slow * x) / turn;
+            let (sin, cos) = (turn * t).sin_cos();
+            let fade = (-slow * t).exp();
+            ((x * cos + b * sin) * fade, (v * cos - (slow * b + turn * x) * sin) * fade)
+        };
+        if x.abs() < ARRIVED && v.abs() < ARRIVED * w {
+            *self = Self::resting(self.to);
+        } else {
+            (self.at, self.speed) = (self.to + x, v);
+        }
+    }
+}
+
+/// A spring that belongs to something on the screen, and when it was last moved.
+#[derive(Clone, Copy)]
+struct Glide {
+    spring: Spring,
+    at: f64,
+}
+
+impl Glide {
+    /// Moves it to the time of this picture. While nothing moves, nothing is drawn, so the time since the last
+    /// picture says nothing then.
+    fn follow(&mut self, ctx: &egui::Context, to: f32, pace: Pace) -> f32 {
+        let (now, usual) = ctx.input(|i| (i.time, i.predicted_dt));
+        if !animated(ctx) {
+            self.spring = Spring::resting(to);
+        } else {
+            let since = if self.spring.moving() { (now - self.at) as f32 } else { usual };
+            self.spring.to = to;
+            if now > self.at {
+                self.spring.step(since.min(0.1), pace);
+            }
+            if self.spring.moving() {
+                ctx.request_repaint();
+            }
+        }
+        self.at = now;
+        self.spring.at
+    }
+}
+
+/// Moves a value to `to` with a spring. The first time it is there already.
+pub fn glide(ctx: &egui::Context, id: egui::Id, to: f32, pace: Pace) -> f32 {
+    let known: Option<Glide> = ctx.data(|d| d.get_temp(id));
+    let mut g = known.unwrap_or(Glide { spring: Spring::resting(to), at: 0.0 });
+    let at = g.follow(ctx, to, pace);
+    ctx.data_mut(|d| d.insert_temp(id, g));
+    at
+}
+
+/// The same between off (0) and on (1).
+fn glide_on(ctx: &egui::Context, id: egui::Id, on: bool) -> f32 {
+    glide(ctx, id, on as u8 as f32, QUICK).clamp(0.0, 1.0)
+}
+
+/// Something on top of everything else: a menu or a dialog.
+struct Floating {
+    glide: Glide,
+    pace: Pace,
+    /// Point it grows from.
+    from: Pos2,
+    /// What it looked like last. Once it is closed, only this picture goes back; it takes no clicks.
+    picture: Vec<egui::epaint::ClippedShape>,
+    shown: u64,
+}
+
+#[derive(Clone, Default)]
+struct AllFloating(Arc<Mutex<HashMap<egui::Id, Floating>>>);
+
+impl AllFloating {
+    fn of(ctx: &egui::Context) -> Self {
+        ctx.data_mut(|d| d.get_temp_mut_or_default::<Self>(egui::Id::NULL).clone())
+    }
+}
+
+/// How large something is that has come this far. It starts large enough to be recognized.
+fn grown(from: Pos2, share: f32) -> TSTransform {
+    let scale = 1.0 - 0.14 * (1.0 - share);
+    TSTransform::new(from.to_vec2() * (1.0 - scale), scale)
+}
+
+/// It is solid early, so that nobody reads two texts on top of each other.
+fn solid(share: f32) -> f32 {
+    (share * 2.0).min(1.0)
+}
+
+/// Before drawing something that floats: how far it has come. `layer`: where it is drawn, `from`: where it grows from.
+fn float(ctx: &egui::Context, layer: egui::LayerId, from: Pos2, pace: Pace) -> f32 {
+    let all = AllFloating::of(ctx);
+    let mut all = all.0.lock().unwrap();
+    let new = || Floating { glide: Glide { spring: Spring::resting(0.0), at: 0.0 }, pace, from, picture: Vec::new(), shown: 0 };
+    let f = all.entry(layer.id).or_insert_with(new);
+    (f.from, f.shown) = (from, ctx.cumulative_pass_nr());
+    let share = f.glide.follow(ctx, 1.0, pace).clamp(0.0, 1.0);
+    ctx.set_transform_layer(layer, grown(from, share));
+    share
+}
+
+/// After drawing it: remembers what it looks like. `share`: how far it has come.
+fn remember(ctx: &egui::Context, layer: egui::LayerId, share: f32) {
+    if !animated(ctx) {
+        return;
+    }
+    let picture = ctx.graphics(|g| g.get(layer).map(|l| l.all_entries().cloned().collect::<Vec<_>>()));
+    let all = AllFloating::of(ctx);
+    // While it still fades in it would be too faint to fade out again.
+    if let Some(f) = all.0.lock().unwrap().get_mut(&layer.id)
+        && (solid(share) >= 1.0 || f.picture.is_empty())
+    {
+        f.picture = picture.unwrap_or_default();
+    }
+}
+
+/// Once at the end of every picture: what was closed goes back to where it came from.
+pub fn leave(ctx: &egui::Context) {
+    let all = AllFloating::of(ctx);
+    let now = ctx.cumulative_pass_nr();
+    all.0.lock().unwrap().retain(|id, f| {
+        if f.shown == now {
+            return true;
+        }
+        let share = f.glide.follow(ctx, 0.0, f.pace).clamp(0.0, 1.0);
+        if share < 0.01 {
+            return false;
+        }
+        let mut p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, id.with("leaving")));
+        p.set_opacity(solid(share));
+        let way = grown(f.from, share);
+        for s in &f.picture {
+            let mut shape = s.shape.clone();
+            shape.transform(way);
+            // Nothing times zero would be no number.
+            p.set_clip_rect(if s.clip_rect == Rect::EVERYTHING { s.clip_rect } else { way * s.clip_rect });
+            p.add(shape);
+        }
+        true
+    });
+}
+
+/// Whether a menu or a dialog is on top of everything, or just going away.
+pub fn covered(ctx: &egui::Context) -> bool {
+    !AllFloating::of(ctx).0.lock().unwrap().is_empty()
+}
 
 // Fonts
 
@@ -149,9 +341,6 @@ pub fn heavy(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("heavy".into()))
 }
 
-pub fn title(ui: &mut Ui, text: &str) -> Response {
-    ui.label(RichText::new(text).font(heavy(25.0)))
-}
 pub fn heading(ui: &mut Ui, text: &str) -> Response {
     ui.label(RichText::new(text).font(bold(15.5)))
 }
@@ -166,15 +355,20 @@ pub fn muted(ui: &Ui, text: impl Into<String>) -> RichText {
     RichText::new(text).size(13.0).color(palette(ui).muted)
 }
 
+fn motion() -> egui::Id {
+    egui::Id::new("motion")
+}
 /// Switches all animations on or off, as set in Windows.
 pub fn animate(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(motion(), on));
     ctx.all_styles_mut(|s| {
-        s.animation_time = if on { ANIMATION } else { 0.0 };
+        // egui animates with a fixed duration, here everything moves with springs.
+        s.animation_time = 0.0;
         s.scroll_animation = if on { Default::default() } else { egui::style::ScrollAnimation::none() };
     });
 }
 pub fn animated(ctx: &egui::Context) -> bool {
-    ctx.style().animation_time > 0.0
+    ctx.data(|d| d.get_temp(motion())).unwrap_or(false)
 }
 
 /// Loads the fonts and sets the style for light and dark.
@@ -461,8 +655,6 @@ pub enum Icon {
     Search,
     File,
     Folder,
-    Sun,
-    Moon,
     Down,
     Warning,
     Speaker,
@@ -471,6 +663,12 @@ pub enum Icon {
     /// A window that has its place.
     Placed,
     Delete,
+    Gear,
+    Microphone,
+    Webcam,
+    Eye,
+    Close,
+    Keyboard,
 }
 
 /// Draws an icon into a square with the given side length.
@@ -508,25 +706,6 @@ pub fn icon(p: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
             path(&[(0.08, -0.4), (0.08, -0.18), (0.3, -0.18)]);
         }
         Icon::Folder => path(&[(-0.4, -0.3), (-0.1, -0.3), (0.0, -0.17), (0.4, -0.17), (0.4, 0.32), (-0.4, 0.32), (-0.4, -0.3)]),
-        Icon::Sun => {
-            p.circle_stroke(center, size * 0.19, stroke);
-            for i in 0..8 {
-                let v = Vec2::angled(i as f32 * TAU / 8.0);
-                p.line_segment([center + v * size * 0.34, center + v * size * 0.44], stroke);
-            }
-        }
-        Icon::Moon => {
-            // A large arc outside and a smaller one inside, between the same two tips.
-            let arc = |c: Pos2, r: f32, a: f32, b: f32| (0..=20).map(move |i| c + r * size * Vec2::angled(a + (b - a) * i as f32 / 20.0));
-            let mut points: Vec<Pos2> = arc(center, 0.38, -1.75, -1.75 - 4.35).collect();
-            let (first, last) = (points[0], points[20]);
-            let middle = first + (last - first) / 2.0;
-            let inner = middle + (middle - center).normalized() * size * 0.1;
-            let r = (first - inner).length() / size;
-            let (a, b) = ((last - inner).angle(), (first - inner).angle());
-            points.extend(arc(inner, r, a, if b < a { b + TAU } else { b }));
-            p.add(PathShape::closed_line(points, stroke));
-        }
         Icon::Down => path(&[(-0.26, -0.13), (0.0, 0.14), (0.26, -0.13)]),
         Icon::Warning => {
             path(&[(0.0, -0.36), (0.42, 0.36), (-0.42, 0.36), (0.0, -0.36)]);
@@ -547,6 +726,44 @@ pub fn icon(p: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
             path(&[(-0.13, -0.26), (-0.13, -0.4), (0.13, -0.4), (0.13, -0.26)]);
             path(&[(-0.27, -0.22), (-0.21, 0.4), (0.21, 0.4), (0.27, -0.22)]);
         }
+        Icon::Gear => {
+            p.circle_stroke(center, size * 0.13, stroke);
+            // Eight teeth around a ring.
+            let points = (0..32).map(|i| {
+                let r = if i % 4 < 2 { 0.42 } else { 0.31 };
+                center + r * size * Vec2::angled((i as f32 - 0.5) * TAU / 32.0)
+            });
+            p.add(PathShape::closed_line(points.collect(), stroke));
+        }
+        Icon::Microphone => {
+            let body = Rect::from_center_size(at(0.0, -0.14), vec2(0.28, 0.54) * size);
+            p.rect_stroke(body, size * 0.14, stroke, StrokeKind::Middle);
+            p.line((0..=16).map(|i| at(0.0, -0.06) + 0.31 * size * Vec2::angled(i as f32 / 16.0 * TAU / 2.0)).collect(), stroke);
+            path(&[(0.0, 0.25), (0.0, 0.42)]);
+            path(&[(-0.16, 0.42), (0.16, 0.42)]);
+        }
+        Icon::Webcam => {
+            let body = Rect::from_min_max(at(-0.44, -0.25), at(0.16, 0.25));
+            p.rect_stroke(body, size * 0.1, stroke, StrokeKind::Middle);
+            path(&[(0.16, -0.07), (0.43, -0.23), (0.43, 0.23), (0.16, 0.07)]);
+        }
+        Icon::Eye => {
+            let lid = |up: f32| (0..=16).map(move |i| i as f32 / 8.0 - 1.0).map(move |x| (x * 0.44, up * 0.27 * (1.0 - x * x)));
+            path(&lid(-1.0).collect::<Vec<_>>());
+            path(&lid(1.0).collect::<Vec<_>>());
+            p.circle_filled(center, size * 0.12, color);
+        }
+        Icon::Close => {
+            path(&[(-0.28, -0.28), (0.28, 0.28)]);
+            path(&[(0.28, -0.28), (-0.28, 0.28)]);
+        }
+        Icon::Keyboard => {
+            p.rect_stroke(Rect::from_center_size(center, vec2(0.88, 0.58) * size), size * 0.09, stroke, StrokeKind::Middle);
+            for x in [-0.24, 0.0, 0.24] {
+                p.circle_filled(at(x, -0.09), stroke.width * 0.6, color);
+            }
+            path(&[(-0.17, 0.12), (0.17, 0.12)]);
+        }
         Icon::Speaker | Icon::Muted => {
             path(&[(-0.42, -0.14), (-0.24, -0.14), (-0.02, -0.34), (-0.02, 0.34), (-0.24, 0.14), (-0.42, 0.14), (-0.42, -0.14)]);
             if icon == Icon::Muted {
@@ -561,12 +778,24 @@ pub fn icon(p: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
     }
 }
 
+/// The icon of something that can be off; then it is crossed out. `back`: what is behind it.
+pub fn icon_on(p: &Painter, sign: Icon, center: Pos2, size: f32, on: bool, back: Color32) {
+    let c = painted(p);
+    icon(p, sign, center, size, if on { c.ink } else { c.muted });
+    if !on {
+        let ends = [center + vec2(-0.4, -0.4) * size, center + vec2(0.4, 0.4) * size];
+        // A gap on both sides, so that the line does not get lost in the icon.
+        p.line_segment(ends, line(size * 0.085 + 4.0, back));
+        p.line_segment(ends, line((size * 0.1).max(1.8), c.ink));
+    }
+}
+
 // Controls
 
 /// Draws the body of a button and returns its color: raised, lighter under the mouse, sunken while pressed.
 fn body(ui: &Ui, r: &Response, rect: Rect, radius: f32, height: Height) {
     let c = palette(ui);
-    let hover = ui.ctx().animate_bool(r.id.with("hover"), r.hovered() || r.has_focus());
+    let hover = glide_on(ui.ctx(), r.id.with("hover"), r.hovered() || r.has_focus());
     if r.is_pointer_button_down_on() {
         inset(ui.painter(), rect, radius);
     } else {
@@ -584,12 +813,13 @@ pub struct Pill<'a> {
     chosen: bool,
     on: Option<bool>,
     menu: bool,
+    sign: Option<Icon>,
     width: Option<f32>,
     limit: f32,
 }
 
 pub fn pill(text: &str) -> Pill<'_> {
-    Pill { text, small: false, chosen: false, on: None, menu: false, width: None, limit: f32::INFINITY }
+    Pill { text, small: false, chosen: false, on: None, menu: false, sign: None, width: None, limit: f32::INFINITY }
 }
 
 impl Pill<'_> {
@@ -612,6 +842,11 @@ impl Pill<'_> {
         self.menu = true;
         self
     }
+    /// With an icon in front of the text.
+    pub fn sign(mut self, icon: Icon) -> Self {
+        self.sign = Some(icon);
+        self
+    }
     /// Longer text is cut off.
     pub fn limit(mut self, w: f32) -> Self {
         self.limit = w;
@@ -627,14 +862,15 @@ impl Pill<'_> {
 impl Widget for Pill<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let c = palette(ui);
-        let (height, pad, font) = if self.small { (30.0, 13.0, bold(13.0)) } else { (38.0, 18.0, bold(14.5)) };
+        let (height, pad, font) = if self.small { (32.0, 13.0, bold(13.0)) } else { (38.0, 18.0, bold(14.5)) };
         // Room for the dot also while there is none, so that the button keeps its size.
         let arrow = if self.menu || self.on.is_some() { 18.0 } else { 0.0 };
-        let room = self.width.unwrap_or(self.limit) - 2.0 * pad - arrow;
+        let front = if self.sign.is_some() { 25.0 } else { 0.0 };
+        let room = self.width.unwrap_or(self.limit) - 2.0 * pad - arrow - front;
         let mut job = egui::text::LayoutJob::simple_singleline(self.text.into(), font, c.ink);
         job.wrap = egui::text::TextWrapping::truncate_at_width(room);
         let text = ui.painter().layout_job(job);
-        let size = vec2(self.width.unwrap_or(text.size().x + 2.0 * pad + arrow), height);
+        let size = vec2(self.width.unwrap_or(text.size().x + 2.0 * pad + arrow + front), height);
         let (rect, r) = ui.allocate_exact_size(size, Sense::click());
         r.widget_info(|| match self.on {
             Some(on) => WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), on, self.text),
@@ -645,7 +881,11 @@ impl Widget for Pill<'_> {
             Some(on) => toggle(ui, &r, rect, PILL, height, on, pos2(rect.right() - pad - 2.0, rect.center().y)),
             None => body(ui, &r, rect, PILL, height),
         }
-        let x = if self.menu || self.on.is_some() || self.width.is_some_and(|_| text.elided) { rect.left() + pad } else { rect.center().x - text.size().x / 2.0 };
+        let x = if self.menu || self.on.is_some() || self.width.is_some_and(|_| text.elided) { rect.left() + pad } else { rect.center().x - (text.size().x + front) / 2.0 };
+        if let Some(sign) = self.sign {
+            icon(ui.painter(), sign, pos2(x + 8.0, rect.center().y), 18.0, c.ink);
+        }
+        let x = x + front;
         ui.painter().galley(pos2(x, rect.center().y - text.size().y / 2.0), text, c.ink);
         if self.menu {
             icon(ui.painter(), Icon::Down, pos2(rect.right() - pad - 3.0, rect.center().y), 13.0, c.muted);
@@ -751,7 +991,8 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, options: &[(T, String)], valu
     for (i, ((v, name), text)) in options.iter().zip(&texts).enumerate() {
         let part = Rect::from_min_size(pos2(x, rect.top() + EDGE), vec2(text.size().x + 2.0 * pad, rect.height() - 2.0 * EDGE));
         x = part.right();
-        let r = ui.interact(part, group.id.with(i), Sense::click());
+        // The groove belongs to it as well, that is easier to hit.
+        let r = ui.interact(part.expand2(vec2(0.0, EDGE)), group.id.with(i), Sense::click());
         if r.clicked() {
             *value = *v;
         }
@@ -763,7 +1004,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, options: &[(T, String)], valu
         if on {
             chosen = Some(*part);
         }
-        let t = ui.ctx().animate_bool(r.id, on);
+        let t = glide_on(ui.ctx(), r.id.with("on"), on);
         let color = if on || r.hovered() { c.ink } else { c.muted };
         ui.painter().galley(part.center() - text.size() / 2.0 - vec2(0.0, 2.0 * t), text, color);
         if t > 0.0 {
@@ -775,9 +1016,8 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, options: &[(T, String)], valu
     }
     if let Some(part) = chosen {
         // Relative to the group, so that it does not slide when the whole group moves.
-        let time = ui.style().animation_time;
-        let left = ui.ctx().animate_value_with_time(group.id.with("left"), part.left() - rect.left(), time);
-        let width = ui.ctx().animate_value_with_time(group.id.with("width"), part.width(), time);
+        let left = glide(ui.ctx(), group.id.with("left"), part.left() - rect.left(), QUICK);
+        let width = glide(ui.ctx(), group.id.with("width"), part.width(), QUICK);
         let thumb = Rect::from_min_size(pos2(rect.left() + left, part.top()), vec2(width, part.height()));
         let corner = CornerRadius::same((thumb.height() / 2.0) as u8);
         let shadow = |o: f32, color| RectShape::filled(thumb.translate(Vec2::splat(o)), corner, color).with_blur_width(5.0);
@@ -789,11 +1029,107 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, options: &[(T, String)], valu
     before != *value
 }
 
+/// Categories below each other, the chosen one is raised.
+pub fn sections<T: PartialEq + Copy>(ui: &mut Ui, options: &[(T, Icon, &str)], value: &mut T, width: f32) {
+    const HEIGHT: f32 = 40.0;
+    let c = palette(ui);
+    let (rect, group) = ui.allocate_exact_size(vec2(width, options.len() as f32 * HEIGHT), Sense::hover());
+    let row = |i: usize| Rect::from_min_size(rect.min + vec2(0.0, i as f32 * HEIGHT), vec2(width, HEIGHT));
+    let below = ui.painter().add(Shape::Noop);
+    for (i, (v, sign, name)) in options.iter().enumerate() {
+        let r = ui.interact(row(i), group.id.with(i), Sense::click());
+        if r.clicked() {
+            *value = *v;
+        }
+        let on = *v == *value;
+        r.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), on, *name));
+        let color = if on || r.hovered() { c.ink } else { c.muted };
+        let middle = row(i).left_center();
+        icon(ui.painter(), *sign, middle + vec2(24.0, 0.0), 17.0, color);
+        ui.painter().text(middle + vec2(44.0, 0.0), egui::Align2::LEFT_CENTER, *name, bold(14.5), color);
+        if r.has_focus() {
+            focus(ui.painter(), row(i).shrink(4.0), 12.0);
+        }
+    }
+    let at = options.iter().position(|o| o.0 == *value).unwrap_or(0) as f32;
+    let at = glide(ui.ctx(), group.id.with("at"), at, QUICK);
+    let thumb = Rect::from_min_size(rect.min + vec2(0.0, at * HEIGHT), vec2(width, HEIGHT)).shrink(2.0);
+    let mark = Rect::from_center_size(thumb.left_center() + vec2(5.0, 0.0), vec2(3.0, 16.0));
+    ui.painter().set(below, Shape::Vec(vec![RectShape::filled(thumb, 12.0, c.raised).into(), RectShape::filled(mark, 1.5, c.mark).into()]));
+}
+
+/// What belongs to a tab. It comes from the side where its tab is, `at` counts them.
+pub fn page(ui: &mut Ui, name: &str, at: usize, below_each_other: bool, content: impl FnOnce(&mut Ui)) {
+    let away = at as f32 - glide(ui.ctx(), ui.id().with(name), at as f32, QUICK);
+    let by = away.clamp(-1.0, 1.0) * 16.0;
+    let by = if below_each_other { vec2(0.0, by) } else { vec2(by, 0.0) };
+    ui.with_visual_transform(TSTransform::from_translation(by), |ui| {
+        ui.multiply_opacity(1.0 - away.abs().min(1.0));
+        content(ui);
+    });
+}
+
+/// Something that is recorded, as in video calls: a click on the icon switches it on and off, the arrow next to it opens a menu.
+/// Returns whether it was switched, and the arrow.
+pub fn source(ui: &mut Ui, sign: Icon, name: &str, on: bool, now: &str) -> (bool, Response) {
+    const SIZE: f32 = 46.0;
+    const ARROW: f32 = 32.0;
+    let c = palette(ui);
+    let (rect, all) = ui.allocate_exact_size(vec2(SIZE + ARROW + 6.0, SIZE + 26.0), Sense::hover());
+    let circle = Rect::from_min_size(rect.min, Vec2::splat(SIZE));
+    let r = ui.interact(circle, all.id.with("switch"), Sense::click());
+    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), on, name));
+    body(ui, &r, circle, PILL, Height::Button);
+    icon_on(ui.painter(), sign, circle.center(), 22.0, on, c.ground);
+    let r = r.on_hover_text(if on { format!("{name} is on: {now}") } else { format!("{name} is off") });
+    let place = Rect::from_min_size(pos2(circle.right() + 6.0, rect.top() + (SIZE - ARROW) / 2.0), Vec2::splat(ARROW));
+    let arrow = ui.interact(place, all.id.with("menu"), Sense::click());
+    arrow.widget_info(|| WidgetInfo::labeled(WidgetType::ComboBox, ui.is_enabled(), format!("{name}: options")));
+    body(ui, &arrow, place, PILL, Height::Small);
+    icon(ui.painter(), Icon::Down, place.center(), 13.0, c.muted);
+    let text = ui.painter().layout_no_wrap(name.into(), bold(13.0), if on { c.ink } else { c.muted });
+    ui.painter().galley(pos2(rect.center().x - text.size().x / 2.0, rect.bottom() - text.size().y), text, c.ink);
+    (r.clicked(), arrow.on_hover_text(format!("{name}: options")))
+}
+
+/// The eye in front of an app, crossed out if it is hidden.
+pub fn eye(ui: &mut Ui, on: bool, name: &str) -> bool {
+    let (rect, r) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), on, format!("Show {name}")));
+    let c = palette(ui);
+    let lit = glide_on(ui.ctx(), r.id.with("hover"), r.hovered() || r.has_focus());
+    let back = if r.is_pointer_button_down_on() { c.groove } else { c.ground.lerp_to_gamma(c.raised, lit) };
+    ui.painter().circle_filled(rect.center(), 16.0, back);
+    icon_on(ui.painter(), Icon::Eye, rect.center(), 19.0, on, back);
+    if r.has_focus() {
+        focus(ui.painter(), rect.shrink(2.0), PILL);
+    }
+    r.on_hover_text(if on { "Hide" } else { "Show" }).clicked()
+}
+
+/// The largest and only red button: starts the recording.
+pub fn record(ui: &mut Ui, text: &str) -> Response {
+    const SIZE: f32 = 64.0;
+    let c = palette(ui);
+    let text_shape = ui.painter().layout_no_wrap(text.into(), bold(14.5), c.ink);
+    let (rect, all) = ui.allocate_exact_size(vec2(text_shape.size().x.max(SIZE), SIZE + 8.0 + text_shape.size().y), Sense::hover());
+    let circle = Rect::from_center_size(pos2(rect.center().x, rect.top() + SIZE / 2.0), Vec2::splat(SIZE));
+    let r = ui.interact(circle, all.id.with("button"), Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), text));
+    body(ui, &r, circle, PILL, Height::Button);
+    let down = glide_on(ui.ctx(), r.id.with("down"), r.is_pointer_button_down_on());
+    let lit = glide_on(ui.ctx(), r.id.with("lit"), r.hovered());
+    ui.painter().circle_filled(circle.center(), SIZE * (0.41 - 0.03 * down), c.accent.lerp_to_gamma(video::PAPER, 0.1 * lit));
+    ui.painter().circle_filled(circle.center(), SIZE * 0.13, video::PAPER);
+    ui.painter().galley(pos2(rect.center().x - text_shape.size().x / 2.0, rect.bottom() - text_shape.size().y), text_shape, c.ink);
+    r
+}
+
 /// Groove with a raised knob; returns the middle of the knob.
 fn slide(ui: &Ui, r: &Response, on: bool) -> Pos2 {
     let track = Rect::from_center_size(r.rect.center(), vec2(48.0, 26.0));
     inset(ui.painter(), track, PILL);
-    let t = ui.ctx().animate_bool(r.id, on);
+    let t = glide_on(ui.ctx(), r.id.with("on"), on);
     let knob = pos2(egui::lerp(track.left() + 13.0..=track.right() - 13.0, t), track.center().y);
     raised(ui.painter(), Rect::from_center_size(knob, Vec2::splat(20.0)), PILL, Height::Small, palette(ui).raised);
     if r.has_focus() {
@@ -828,43 +1164,43 @@ pub fn switch_row(ui: &mut Ui, on: &mut bool, name: &str) -> bool {
     .inner
 }
 
-/// Switch between light and dark.
-pub fn theme_switch(ui: &mut Ui, dark: &mut bool) -> bool {
-    let (_, r) = ui.allocate_exact_size(vec2(48.0, 32.0), Sense::click());
-    if r.clicked() {
-        *dark = !*dark;
-    }
-    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *dark, "Dark mode"));
-    let knob = slide(ui, &r, *dark);
-    icon(ui.painter(), if *dark { Icon::Moon } else { Icon::Sun }, knob, 14.0, palette(ui).mark);
-    r.on_hover_text(if *dark { "Light mode" } else { "Dark mode" }).clicked()
-}
-
 /// Sunken field with an icon and a small label; returns the user interface for the value.
-/// Without a value (`empty`) the label takes its place.
-fn field(ui: &mut Ui, sign: Icon, label: &str, width: f32, empty: bool) -> (Rect, Ui, Response) {
+/// Without a value (`empty`) the label takes its place. A `low` one shows its label only then.
+fn field(ui: &mut Ui, sign: Icon, label: &str, width: f32, empty: bool, low: bool) -> (Rect, Ui, Response) {
     let c = palette(ui);
-    let (rect, r) = ui.allocate_exact_size(vec2(width, FIELD_HEIGHT), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(vec2(width, if low { 38.0 } else { FIELD_HEIGHT }), Sense::click());
     inset(ui.painter(), rect, PILL);
     icon(ui.painter(), sign, pos2(rect.left() + 25.0, rect.center().y), 17.0, c.muted);
     let inner = Rect::from_min_max(rect.min + vec2(44.0, 6.0), rect.max - vec2(20.0, 5.0));
     let mut head = Rect::from_min_size(inner.min, vec2(inner.width(), 16.0));
-    let value = Rect::from_min_max(pos2(inner.left(), head.bottom()), inner.max);
-    if empty {
+    let value = if low { inner } else { Rect::from_min_max(pos2(inner.left(), head.bottom()), inner.max) };
+    if empty || low {
         head = inner;
     }
     let place = |rect| UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center));
-    let text = RichText::new(label).size(if empty { 14.5 } else { 12.0 }).color(c.muted);
+    let color = if low && !empty { Color32::TRANSPARENT } else { c.muted };
+    let text = RichText::new(label).size(if empty || low { 14.5 } else { 12.0 }).color(color);
     let name = ui.new_child(place(head)).add(Label::new(text).selectable(false));
     (rect, ui.new_child(place(value).id_salt(label)), name.union(r))
 }
 
 /// Field for text.
 pub fn text_field(ui: &mut Ui, sign: Icon, label: &str, hint: &str, width: f32, text: &mut String) -> Response {
-    let c = palette(ui);
     let id = ui.id().with(label);
     let empty = text.is_empty() && hint.is_empty() && !ui.memory(|m| m.has_focus(id));
-    let (rect, mut inner, name) = field(ui, sign, label, width, empty);
+    let parts = field(ui, sign, label, width, empty, false);
+    edit(ui, id, parts, hint, text)
+}
+
+/// Lower field to search a list.
+pub fn search_field(ui: &mut Ui, label: &str, width: f32, text: &mut String) -> Response {
+    let id = ui.id().with(label);
+    let parts = field(ui, Icon::Search, label, width, text.is_empty(), true);
+    edit(ui, id, parts, "", text)
+}
+
+fn edit(ui: &mut Ui, id: egui::Id, (rect, mut inner, name): (Rect, Ui, Response), hint: &str, text: &mut String) -> Response {
+    let c = palette(ui);
     let edit = egui::TextEdit::singleline(text)
         .id(id)
         .hint_text(RichText::new(hint).color(c.muted))
@@ -883,7 +1219,7 @@ pub fn text_field(ui: &mut Ui, sign: Icon, label: &str, hint: &str, width: f32, 
 
 /// Field that only shows something; what does not fit appears under the mouse.
 pub fn value_field(ui: &mut Ui, sign: Icon, label: &str, width: f32, text: &str) {
-    let (_, mut inner, _) = field(ui, sign, label, width, false);
+    let (_, mut inner, _) = field(ui, sign, label, width, false, false);
     inner.add(Label::new(text).truncate()).on_hover_text(text);
 }
 
@@ -901,16 +1237,60 @@ pub fn menu(button: &Response, width: f32, content: impl FnOnce(&mut Ui)) -> boo
 }
 
 /// Menu that does not scroll by itself. `content` gets the height there is for it.
+/// It grows out of its button and goes back there.
 pub fn menu_with_room(button: &Response, width: f32, content: impl FnOnce(&mut Ui, f32)) -> bool {
-    let window = button.ctx.viewport_rect();
+    const SPACE: f32 = 6.0;
+    let ctx = &button.ctx;
+    let window = ctx.viewport_rect();
     // Above or below the button, wherever more fits; less gap, frame and a little distance to the edge.
     let room = (window.bottom() - button.rect.bottom()).max(button.rect.top() - window.top()) - 34.0;
-    let shown = egui::Popup::menu(button).gap(6.0).show(|ui| {
-        ui.set_width(width);
-        ui.spacing_mut().item_spacing.y = 2.0;
-        content(ui, room.clamp(100.0, 640.0));
+    let popup = egui::Popup::menu(button).gap(SPACE).frame(Frame::NONE);
+    if !popup.is_open() {
+        // With a click on the button it is open from this picture on.
+        if !button.clicked() {
+            return popup.show(|_| ()).is_some();
+        }
+    }
+    let layer = egui::LayerId::new(egui::Order::Foreground, popup.get_id());
+    // Where it was last says whether it is above or below. The very first time it follows the room.
+    let above = match popup.get_popup_rect() {
+        Some(r) => r.center().y < button.rect.center().y,
+        None => window.bottom() - button.rect.bottom() < button.rect.top() - window.top(),
+    };
+    let from = if above { button.rect.center_top() } else { button.rect.center_bottom() };
+    let mut share = 0.0;
+    let shown = popup.show(|ui| {
+        share = float(ui.ctx(), layer, from, MENU);
+        ui.multiply_opacity(solid(share));
+        Frame::popup(ui.style()).show(ui, |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            content(ui, room.clamp(100.0, 640.0));
+        });
     });
+    if shown.is_some() {
+        remember(ctx, layer, share);
+    }
     shown.is_some()
+}
+
+/// Dialog in the middle of the window. It grows out of `from`, or out of its own middle, and goes back there.
+/// `true`: a click next to it or Esc wants to close it.
+pub fn dialog(ctx: &egui::Context, name: &str, from: Option<Pos2>, margin: i8, content: impl FnOnce(&mut Ui)) -> bool {
+    let id = egui::Id::new(name);
+    let layer = egui::LayerId::new(egui::Order::Foreground, id);
+    let share = float(ctx, layer, from.unwrap_or(ctx.content_rect().center()), PANEL);
+    let modal = egui::Modal::new(id).backdrop_color(Color32::TRANSPARENT).frame(Frame::NONE).show(ctx, |ui| {
+        ui.multiply_opacity(solid(share));
+        // Much larger than the window, so that it covers all of it at every size.
+        let mut p = ui.painter().clone();
+        p.set_clip_rect(Rect::EVERYTHING);
+        p.rect_filled(ctx.content_rect().expand(4000.0), 0.0, black(100));
+        let frame = Frame::popup(ui.style()).inner_margin(Margin::same(margin)).corner_radius(CornerRadius::same(CARD as u8));
+        frame.show(ui, content);
+    });
+    remember(ctx, layer, share);
+    modal.should_close()
 }
 
 /// List that is as high as its content, up to `height`.
@@ -1079,6 +1459,91 @@ mod tests {
                     assert!(found >= least, "{name}: {what} on {place} has only {found:.2}:1");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn springs_arrive_without_going_beyond_the_target() {
+        for pace in [QUICK, MENU, PANEL] {
+            let mut s = Spring { to: 100.0, ..Spring::resting(0.0) };
+            let mut last = 0.0;
+            for _ in 0..240 {
+                s.step(1.0 / 60.0, pace);
+                assert!(s.at >= last && s.at <= 100.0, "{pace:?}: {last} to {}", s.at);
+                last = s.at;
+            }
+            assert!(!s.moving() && s.at == 100.0);
+            let mut s = Spring { to: 1.0, ..Spring::resting(0.0) };
+            s.step(pace.response, pace);
+            assert!(s.at > 0.98, "{pace:?}: only {} in time", s.at);
+        }
+    }
+
+    #[test]
+    fn springs_do_not_depend_on_the_number_of_pictures() {
+        for damping in [1.0, 0.8] {
+            let pace = Pace { damping, response: 0.3 };
+            let run = |n: u32| {
+                let mut s = Spring { at: 0.0, speed: -300.0, to: 200.0 };
+                (0..n).for_each(|_| s.step(0.15 / n as f32, pace));
+                s
+            };
+            let (once, often) = (run(1), run(40));
+            assert!((once.at - often.at).abs() < 0.05 && (once.speed - often.speed).abs() < 1.0, "{once:?} {often:?}");
+        }
+    }
+
+    /// Turned around at any moment: neither the place nor the speed jumps, and it still arrives.
+    #[test]
+    fn springs_can_be_turned_around_at_any_moment() {
+        const STEP: f32 = 1.0 / 1000.0;
+        for damping in [1.0, 0.8] {
+            let pace = Pace { damping, response: 0.25 };
+            for turn in (1..400).step_by(13) {
+                let mut s = Spring { to: 100.0, ..Spring::resting(0.0) };
+                (0..turn).for_each(|_| s.step(STEP, pace));
+                let before = s;
+                s.to = 0.0;
+                assert_eq!((s.at, s.speed), (before.at, before.speed));
+                s.step(STEP, pace);
+                // The most a force can change within one step, from either side of the turn.
+                let w = TAU / pace.response;
+                let force = w * w * 100.0 * 1.2 + 2.0 * w * before.speed.abs();
+                assert!((s.speed - before.speed).abs() <= force * STEP, "after {turn} steps: {before:?} {s:?}");
+                assert!((s.at - before.at).abs() <= (before.speed.abs() + force * STEP) * STEP, "after {turn} steps: {before:?} {s:?}");
+                (0..3000).for_each(|_| s.step(STEP, pace));
+                assert_eq!(s, Spring::resting(0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_throw_swings_beyond_the_target() {
+        let pace = Pace { damping: 0.8, response: 0.3 };
+        let mut s = Spring { at: 0.0, speed: 2000.0, to: 100.0 };
+        let mut most: f32 = 0.0;
+        for _ in 0..200 {
+            s.step(1.0 / 60.0, pace);
+            most = most.max(s.at);
+        }
+        assert!(most > 101.0 && most < 150.0, "{most}");
+        assert_eq!(s, Spring::resting(100.0));
+    }
+
+    #[test]
+    fn nothing_moves_without_animations() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        for (on, jumps) in [(false, true), (true, false)] {
+            animate(&ctx, on);
+            let id = egui::Id::new(("test", on));
+            let mut seen = Vec::new();
+            for (i, to) in [0.0, 1.0, 1.0].into_iter().enumerate() {
+                let input = egui::RawInput { time: Some(1.0 + on as u8 as f64 + i as f64 / 60.0), ..Default::default() };
+                let _ = ctx.run(input, |ctx| seen.push(glide(ctx, id, to, QUICK)));
+            }
+            assert_eq!(seen[1] == 1.0, jumps, "{seen:?}");
+            assert!(seen[1] > 0.0, "it moves in the very next picture");
         }
     }
 

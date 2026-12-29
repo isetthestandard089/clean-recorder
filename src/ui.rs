@@ -3,6 +3,7 @@
 use crate::model::*;
 use crate::platform::{self, AppEvent, Camera, KeyReader, Session, SoundCheck, Thumbnails};
 use crate::theme::{self, Height, Icon, bold, caption, heading, heavy, line, muted, palette, pill, regular, round, segmented, switch, video};
+use std::collections::HashMap;
 use crate::wallpaper;
 use eframe::egui::{
     self, Align, Align2, Color32, ColorImage, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, StrokeKind, TextureHandle,
@@ -16,11 +17,17 @@ use std::time::{Duration, Instant};
 const ROW: f32 = 46.0;
 /// Shown for `Tracks::EveryApp` if there is no sound of single apps.
 const NO_SINGLE_APPS: &str = "Windows mixes all sound together, so you get Microphone.m4a and PC sound.m4a.";
+/// How a display fits into the chosen format.
+const FITS: [(Fit, &str); 2] = [(Fit::Whole, "Whole display"), (Fit::Fill, "Fill video")];
+/// Why nothing can start yet.
+const READING: &str = "Reading your installed apps, just a moment";
 /// Size of the control window while recording, and the smallest size of the main window.
 const CONTROL: Vec2 = vec2(440.0, 640.0);
 const MAIN: Vec2 = vec2(1060.0, 700.0);
-/// Height of the header, width of the right card, room between the cards and at the edge of the window.
-const HEADER: f32 = 66.0;
+/// Height of the header and of the bar at the bottom, width of the right card, room between the cards and at the
+/// edge of the window.
+const HEADER: f32 = 62.0;
+const BAR: f32 = 112.0;
 const SIDE: f32 = 380.0;
 const GAP: f32 = 16.0;
 /// Displays next to each other in the right card, and the height all of them get before they scroll.
@@ -34,6 +41,22 @@ enum Tab {
     All,
     Desktop,
     Selected,
+}
+
+/// Tabs of the right card.
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Apps,
+    Desktop,
+}
+
+/// Categories of the settings.
+#[derive(Clone, Copy, PartialEq)]
+enum Section {
+    General,
+    Video,
+    Audio,
+    Shortcuts,
 }
 
 /// Pages of the control window.
@@ -110,7 +133,7 @@ struct Grab {
     of: (Vec<MonitorInfo>, Format),
 }
 
-/// The window with the shortcuts.
+/// The page with the shortcuts.
 #[derive(Default)]
 struct ShortcutEditor {
     /// Waits for new keys for this one.
@@ -150,6 +173,9 @@ pub struct App {
     listed: bool,
     search: String,
     tab: Tab,
+    side: Side,
+    /// What hidden apps were before, by id, to show them the same way again. Only until the program ends.
+    shown_before: HashMap<String, WindowMode>,
     wall_thumbs: Vec<TextureHandle>,
     preview: Option<Preview>,
     live: Vec<LiveWindow>,
@@ -184,11 +210,16 @@ pub struct App {
     save_as: Option<String>,
     focus_name: bool,
     confirm_delete: bool,
-    shortcuts: Option<ShortcutEditor>,
+    /// The settings are open, and which category was open last.
+    settings_open: bool,
+    section: Section,
+    shortcuts: ShortcutEditor,
+    /// The buttons that open templates, settings and sound check. Dialogs grow out of them.
+    templates_at: egui::Pos2,
+    gear_at: egui::Pos2,
+    check_at: egui::Pos2,
     /// Open sound check, and what it knows already.
     check: Option<(SoundCheck, SoundConfig)>,
-    /// A menu covers the preview; live thumbnails would be drawn on top of it.
-    overlay: bool,
     /// Main window before the recording: size, position in desktop pixels, maximized.
     restore: Option<(Vec2, egui::Pos2, bool)>,
     /// Settings and apps before the recording. Changes in the control window are only for one recording.
@@ -209,8 +240,6 @@ pub struct App {
     staged: Vec<MonitorInfo>,
     msg: Message,
     dirty: bool,
-    /// Height of the card with the video settings; it depends on the width of the window.
-    video_height: f32,
     /// Countdown as last seen, to move the ring evenly between two seconds.
     countdown: Option<(u32, Instant)>,
     /// A video was just saved, the check mark is shown.
@@ -223,8 +252,8 @@ fn texture(ctx: &egui::Context, name: &str, img: &image::RgbaImage) -> TextureHa
 }
 
 /// Menu to choose a device. The list is refreshed on opening in case something was just plugged in.
-/// `used`: takes the place of a chosen device that is missing. `more`: what else is in the menu.
-fn device_menu(ui: &mut Ui, name: &str, width: f32, chosen: &mut Option<Device>, used: Option<Device>, list: &mut Vec<Device>, refresh: fn() -> Vec<Device>, more: impl FnOnce(&mut Ui)) -> bool {
+/// `used`: takes the place of a chosen device that is missing.
+fn device_menu(ui: &mut Ui, name: &str, width: f32, chosen: &mut Option<Device>, used: Option<Device>, list: &mut Vec<Device>, refresh: fn() -> Vec<Device>) -> bool {
     let text = match &*chosen {
         None => "None chosen".to_string(),
         // First the important part, the end of a long name is cut off.
@@ -232,19 +261,7 @@ fn device_menu(ui: &mut Ui, name: &str, width: f32, chosen: &mut Option<Device>,
         Some(d) => d.name.clone(),
     };
     let mut changed = false;
-    let r = theme::select(ui, name, width, 270.0, &text, |ui| {
-        for d in list.iter() {
-            // Also counts if the device was already chosen but switched off.
-            if theme::option(ui, chosen.as_ref() == Some(d), &d.name).clicked() {
-                *chosen = Some(d.clone());
-                changed = true;
-            }
-        }
-        if list.is_empty() {
-            ui.label(muted(ui, "No device found"));
-        }
-        more(ui);
-    });
+    let r = theme::select(ui, name, width, 270.0, &text, |ui| changed = device_options(ui, chosen, list));
     if r.clicked() {
         *list = refresh();
     }
@@ -259,6 +276,21 @@ fn app_icon(ui: &mut Ui, icon: Option<&TextureHandle>) {
             ui.painter().rect_filled(rect, CornerRadius::same(6), palette(ui).groove);
         }
     }
+}
+
+/// Devices to choose from in a menu. Also counts if the device was already chosen but switched off.
+fn device_options(ui: &mut Ui, chosen: &mut Option<Device>, list: &[Device]) -> bool {
+    let mut changed = false;
+    for d in list {
+        if theme::option(ui, chosen.as_ref() == Some(d), &d.name).clicked() {
+            *chosen = Some(d.clone());
+            changed = true;
+        }
+    }
+    if list.is_empty() {
+        ui.label(muted(ui, "No device found"));
+    }
+    changed
 }
 
 fn volume(ui: &mut Ui, v: &mut Volume, name: &str) -> bool {
@@ -326,6 +358,8 @@ impl App {
             listed: false,
             search: String::new(),
             tab: Tab::All,
+            side: Side::Apps,
+            shown_before: HashMap::new(),
             wall_thumbs,
             preview: None,
             live: Vec::new(),
@@ -350,9 +384,13 @@ impl App {
             save_as: None,
             focus_name: false,
             confirm_delete: false,
-            shortcuts: None,
+            settings_open: false,
+            section: Section::General,
+            shortcuts: ShortcutEditor::default(),
+            templates_at: egui::Pos2::ZERO,
+            gear_at: egui::Pos2::ZERO,
+            check_at: egui::Pos2::ZERO,
             check: None,
-            overlay: false,
             restore: None,
             before: None,
             volumes: Volumes::default(),
@@ -365,7 +403,6 @@ impl App {
             staged: Vec::new(),
             msg: Message::info(TIP),
             dirty: false,
-            video_height: 220.0,
             countdown: None,
             saved: None,
         }
@@ -425,8 +462,9 @@ impl App {
             Some(n) => format!("Template: {n}"),
             None => "Templates".to_string(),
         };
-        let button = ui.add(pill(&title).menu().limit(ui.available_width() - 548.0));
-        let open = theme::menu_with_room(&button, 250.0, |ui, room| {
+        let button = ui.add(pill(&title).menu().limit((ui.available_width() - 200.0).min(520.0)));
+        self.templates_at = button.rect.center();
+        theme::menu_with_room(&button, 250.0, |ui, room| {
             if self.settings.templates.is_empty() {
                 ui.label(muted(ui, "No templates saved yet"));
             }
@@ -456,14 +494,12 @@ impl App {
                 self.confirm_delete = true;
             }
         });
-        self.overlay = open || self.save_as.is_some() || self.confirm_delete || self.check.is_some() || self.shortcuts.is_some();
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        let style = Frame::popup(&ctx.style()).inner_margin(Margin::same(24)).corner_radius(CornerRadius::same(theme::CARD as u8));
         if let Some(mut name) = self.save_as.take() {
             let (mut keep, mut save) = (true, false);
-            let modal = egui::Modal::new("save-template".into()).frame(style).show(ctx, |ui| {
+            let close = theme::dialog(ctx, "save-template", Some(self.templates_at), 24, |ui| {
                 ui.set_width(340.0);
                 let r = theme::text_field(ui, Icon::File, "Template name", "", ui.available_width(), &mut name);
                 if let Some((end, _)) = name.char_indices().nth(60) {
@@ -492,13 +528,13 @@ impl App {
             });
             if save {
                 self.save_template(name.trim().to_string());
-            } else if keep && !modal.should_close() {
+            } else if keep && !close {
                 self.save_as = Some(name);
             }
         }
         if self.confirm_delete {
             let name = self.settings.template.clone().unwrap_or_default();
-            let modal = egui::Modal::new("delete-template".into()).frame(style).show(ctx, |ui| {
+            let close = theme::dialog(ctx, "delete-template", Some(self.templates_at), 24, |ui| {
                 ui.set_width(340.0);
                 ui.label(RichText::new(format!("Delete template “{name}”?")).font(bold(16.0)));
                 ui.label(muted(ui, "Your current setup stays as it is."));
@@ -517,15 +553,16 @@ impl App {
                     }
                 });
             });
-            if modal.should_close() {
+            if close {
                 self.confirm_delete = false;
             }
         }
     }
 
     /// Click a shortcut, press the new keys, done.
-    fn shortcut_editor(&mut self, ctx: &egui::Context) {
-        let Some(mut edit) = self.shortcuts.take() else { return };
+    fn shortcut_editor(&mut self, ui: &mut Ui) {
+        let ctx = &ui.ctx().clone();
+        let edit = &mut self.shortcuts;
         let now = &mut self.settings.shortcuts;
         while let Some((command, pressed)) = edit.reading.as_ref().and_then(|(c, r)| Some((*c, r.next()?))) {
             let result = match pressed {
@@ -559,11 +596,7 @@ impl App {
             edit.checked = Some(Instant::now());
         }
 
-        let style = Frame::popup(&ctx.style()).inner_margin(Margin::same(24)).corner_radius(CornerRadius::same(theme::CARD as u8));
-        let mut done = false;
-        let modal = egui::Modal::new("shortcuts".into()).frame(style).show(ctx, |ui| {
-            ui.set_width(520.0);
-            heading(ui, "Shortcuts");
+        {
             ui.label(muted(ui, "They work while recording, in every program. Click one, then press the new keys."));
             ui.add_space(4.0);
             for c in Command::ALL {
@@ -604,19 +637,138 @@ impl App {
                 None => drop(ui.label(muted(ui, " "))),
             }
             ui.add_space(2.0);
+            let reset = ui.add_enabled(*now != Shortcuts::default(), pill("Reset").small()).on_hover_text("Back to Ctrl+Shift+F6 to F9");
+            if reset.on_disabled_hover_text("These are the usual shortcuts already").clicked() {
+                *now = Shortcuts::default();
+                (edit.reading, edit.refused, edit.checked) = (None, None, None);
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn open_settings(&mut self) {
+        self.settings_open = true;
+        self.shortcuts = ShortcutEditor::default();
+    }
+
+    /// Categories on the left, what belongs to them on the right. Everything counts at once.
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        // While keys are read, Escape belongs to them.
+        let reading = self.shortcuts.reading.is_some();
+        let mut done = false;
+        let close = theme::dialog(ctx, "settings", Some(self.gear_at), 20, |ui| {
+            let size = vec2(780.0, 470.0).min(ctx.content_rect().size() - Vec2::splat(80.0));
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            const LEFT: f32 = 180.0;
+            let left = Rect::from_min_size(rect.min, vec2(LEFT, rect.height()));
+            let right = Rect::from_min_max(pos2(left.right() + 28.0, rect.top()), rect.max);
+            let before = self.section;
+            let mut nav = theme::inside(ui, left, Vec2::ZERO, "categories");
+            nav.add_space(4.0);
+            nav.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.label(RichText::new("Settings").font(heavy(20.0)));
+            });
+            nav.add_space(10.0);
+            let all = [
+                (Section::General, Icon::Gear, "General"),
+                (Section::Video, Icon::Display, "Video"),
+                (Section::Audio, Icon::Speaker, "Audio"),
+                (Section::Shortcuts, Icon::Keyboard, "Shortcuts"),
+            ];
+            theme::sections(&mut nav, &all, &mut self.section, LEFT);
+            if self.section != before {
+                self.shortcuts = ShortcutEditor::default();
+            }
+            let at = all.iter().position(|s| s.0 == self.section).unwrap_or(0);
+            let ui = &mut theme::inside(ui, right, Vec2::ZERO, "content");
             ui.horizontal(|ui| {
-                let reset = ui.add_enabled(*now != Shortcuts::default(), pill("Reset"));
-                if reset.on_hover_text("Back to Ctrl+Shift+F6 to F9").clicked() {
-                    *now = Shortcuts::default();
-                    (edit.reading, edit.refused, edit.checked) = (None, None, None);
-                    self.dirty = true;
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| done = ui.add(pill("Done")).clicked());
+                ui.set_min_height(40.0);
+                ui.label(RichText::new(all[at].2).font(bold(17.0)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    done = ui.add(round(Icon::Close, "Close settings", 34.0).quiet()).on_hover_text("Close").clicked();
+                });
+            });
+            ui.add_space(6.0);
+            theme::page(ui, "settings-page", at, true, |ui| {
+                egui::ScrollArea::vertical().id_salt(at).auto_shrink([false, false]).show(ui, |ui| {
+                    // Room for the shadows, the list cuts them off otherwise.
+                    Frame::new().inner_margin(Margin { left: 6, right: 14, top: 4, bottom: 10 }).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        match self.section {
+                            Section::General => self.general_settings(ui),
+                            Section::Video => self.video_settings(ui),
+                            Section::Audio => self.audio_settings(ui),
+                            Section::Shortcuts => self.shortcut_editor(ui),
+                        }
+                    });
+                });
             });
         });
-        // While keys are read, Escape belongs to them.
-        if !done && (!modal.should_close() || edit.reading.is_some()) {
-            self.shortcuts = Some(edit);
+        if done || close && !reading {
+            self.settings_open = false;
+            self.shortcuts = ShortcutEditor::default();
+        }
+    }
+
+    fn general_settings(&mut self, ui: &mut Ui) {
+        caption(ui, "Look");
+        let looks = [(Look::System, "System"), (Look::Light, "Light"), (Look::Dark, "Dark")].map(|(l, t)| (l, t.to_string()));
+        if segmented(ui, &looks, &mut self.settings.look, 18.0) {
+            apply_look(ui.ctx(), self.settings.look);
+            self.dirty = true;
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let folder = self.settings.output_dir();
+            let width = (ui.available_width() - 90.0).max(120.0);
+            theme::value_field(ui, Icon::Folder, "Save location", width, &folder.display().to_string());
+            if ui.add(pill("Change").small()).on_hover_text("Choose another folder for your recordings").clicked()
+                && let Some(p) = rfd::FileDialog::new().set_title("Choose save location").set_directory(&folder).pick_folder()
+            {
+                self.settings.folder = Some(p);
+                self.dirty = true;
+            }
+        });
+    }
+
+    /// What is seldom changed about the video. The format is in the bar at the bottom.
+    fn video_settings(&mut self, ui: &mut Ui) {
+        if let Some((w, h)) = self.settings.format.size() {
+            ui.vertical(|ui| {
+                caption(ui, "Resolution");
+                ui.label(format!("{w} × {h}, set by the format {}", self.settings.format.label()));
+            });
+        }
+        self.size_picker(ui);
+        ui.vertical(|ui| {
+            caption(ui, "Frames per second");
+            self.dirty |= segmented(ui, &[30u32, 60].map(|f| (f, format!("  {f}  "))), &mut self.settings.fps, 18.0);
+        });
+        self.quality_picker(ui);
+        self.graphics_picker(ui, 290.0);
+    }
+
+    fn audio_settings(&mut self, ui: &mut Ui) {
+        caption(ui, "Separate audio tracks");
+        self.tracks_picker(ui);
+        let s = &self.settings;
+        let what = match s.tracks() {
+            Tracks::Off => "One track with everything.",
+            Tracks::MicAndApps => "1 everything, 2 microphone, 3 apps, 4 like 1 for Windows players. When you edit, mute 1 and 4.",
+            Tracks::EveryApp if s.system_audio && s.sound_from == SoundFrom::All => NO_SINGLE_APPS,
+            Tracks::EveryApp => "A folder next to the video has a file for the microphone and for each app. When you edit, mute the video.",
+        };
+        ui.add(egui::Label::new(muted(ui, what)).wrap());
+        ui.add_space(8.0);
+        caption(ui, "Volume of every app, live levels and a test");
+        let r = ui.add_enabled(self.listed, pill("Sound check")).on_disabled_hover_text(READING);
+        if r.clicked() {
+            self.check_at = r.rect.center();
+            self.open_sound_check();
         }
     }
 
@@ -631,9 +783,8 @@ impl App {
     fn sound_check(&mut self, ctx: &egui::Context) {
         let Some((mut check, known)) = self.check.take() else { return };
         let state = check.state();
-        let style = Frame::popup(&ctx.style()).inner_margin(Margin::same(24)).corner_radius(CornerRadius::same(theme::CARD as u8));
         let mut done = false;
-        let modal = egui::Modal::new("sound-check".into()).frame(style).show(ctx, |ui| {
+        let close = theme::dialog(ctx, "sound-check", Some(self.check_at), 24, |ui| {
             ui.set_width(420.0);
             heading(ui, "Sound check");
             let live = state.phase == CheckPhase::Live;
@@ -685,7 +836,7 @@ impl App {
             }
         }
         // Closing releases microphone and apps.
-        if !done && !modal.should_close() {
+        if !done && !close {
             self.check = Some((check, cfg));
             if ctx.input(|i| i.viewport().minimized != Some(true)) {
                 ctx.request_repaint_after(Duration::from_millis(33));
@@ -693,34 +844,60 @@ impl App {
         }
     }
 
-    fn format_picker(&mut self, ui: &mut Ui) {
-        ui.vertical(|ui| {
-            caption(ui, "Format");
-            let before = self.settings.format;
-            ui.horizontal(|ui| {
-                let several = self.arranged();
-                let label = |f: Format| if several && f == Format::Display { "Same as displays" } else { f.label() };
-                theme::select(ui, "Video format", 170.0, 230.0, label(before), |ui| {
-                    if theme::option(ui, before == Format::Display, label(Format::Display)).clicked() {
-                        self.settings.format = Format::Display;
-                    }
-                    for (name, list) in Format::GROUPS {
-                        ui.add_space(8.0);
-                        caption(ui, name);
-                        for f in list {
-                            let mut r = theme::option(ui, before == *f, f.label());
-                            if let Some((w, h)) = f.size() {
-                                r = r.on_hover_text(format!("{w} × {h}"));
-                            }
-                            if r.clicked() {
-                                self.settings.format = *f;
-                            }
+    /// Format and resolution in one menu.
+    fn format_menu(&mut self, ui: &mut Ui, width: f32) {
+        let before = (self.settings.format, self.settings.resolution, self.settings.fit);
+        let several = self.arranged();
+        let label = |f: Format| if several && f == Format::Display { "Same as displays" } else { f.label() };
+        let now = before.0;
+        let text = match now.size() {
+            Some((w, h)) => format!("{} {}p", label(now), w.min(h)),
+            None if before.1 == Resolution::Original => label(now).to_string(),
+            None => format!("{}, {}", label(now), before.1.label()),
+        };
+        let button = ui.add(pill(&text).small().menu().width(width));
+        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, format!("Format and resolution: {text}")));
+        theme::menu_with_room(&button, 250.0, |ui, room| {
+            // Only the formats scroll, the rest stays in reach.
+            let rest = if now == Format::Display { 170.0 } else if several { 0.0 } else { 100.0 };
+            theme::scroll(ui, room - rest, |ui| {
+                if theme::option(ui, now == Format::Display, label(Format::Display)).clicked() {
+                    self.settings.format = Format::Display;
+                }
+                for (name, list) in Format::GROUPS {
+                    ui.add_space(8.0);
+                    caption(ui, name);
+                    for f in list {
+                        let mut r = theme::option(ui, now == *f, f.label());
+                        if let Some((w, h)) = f.size() {
+                            r = r.on_hover_text(format!("{w} × {h}"));
+                        }
+                        if r.clicked() {
+                            self.settings.format = *f;
                         }
                     }
-                });
+                }
             });
-            self.dirty |= self.settings.format != before;
+            if now == Format::Display {
+                ui.separator();
+                caption(ui, "Resolution");
+                for r in Resolution::ALL {
+                    if theme::option(ui, before.1 == r, r.label()).clicked() {
+                        self.settings.resolution = r;
+                    }
+                }
+            } else if !several {
+                ui.separator();
+                caption(ui, "Picture");
+                for (fit, name) in FITS {
+                    if theme::option(ui, before.2 == fit, name).clicked() {
+                        self.settings.fit = fit;
+                    }
+                }
+            }
         });
+        button.on_hover_text("Format and resolution");
+        self.dirty |= (self.settings.format, self.settings.resolution, self.settings.fit) != before;
     }
 
     /// Resolution, or how the display fits into the chosen format. Several displays in one video are always whole.
@@ -734,8 +911,7 @@ impl App {
                 self.dirty |= segmented(ui, &Resolution::ALL.map(|r| (r, r.label().to_string())), &mut self.settings.resolution, 13.0);
             } else {
                 caption(ui, "Picture");
-                let options = [(Fit::Whole, "Whole display".to_string()), (Fit::Fill, "Fill video".to_string())];
-                self.dirty |= segmented(ui, &options, &mut self.settings.fit, 13.0);
+                self.dirty |= segmented(ui, &FITS.map(|(f, t)| (f, t.to_string())), &mut self.settings.fit, 13.0);
             }
         });
     }
@@ -747,6 +923,117 @@ impl App {
         });
     }
 
+    fn switch_microphone(&mut self, on: bool) {
+        self.settings.mic = on;
+        if on && self.settings.audio.is_none() {
+            self.devices = platform::audio_devices();
+            self.settings.audio = self.devices.first().cloned();
+            if self.settings.audio.is_none() {
+                self.msg = Message::error("No microphone found.");
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn switch_webcam(&mut self, on: bool) {
+        let w = &mut self.settings.webcam;
+        w.on = on;
+        if on && w.device.is_none() {
+            self.webcams = platform::webcams();
+            w.device = self.webcams.first().cloned();
+            if w.device.is_none() {
+                w.on = false;
+                self.msg = Message::error("No webcam found.");
+            }
+        }
+        if w.on {
+            self.msg = Message::info("Drag the webcam to move it, drag its round handle to resize it.");
+        }
+        self.dirty = true;
+    }
+
+    /// Microphone, PC sound and webcam, as in video calls.
+    fn sources(&mut self, ui: &mut Ui) {
+        let used = self.settings.microphone_among(&self.devices).cloned();
+        let on = self.settings.microphone().is_some();
+        let name = |d: &Option<Device>| d.as_ref().map_or("none chosen".to_string(), |d| d.name.clone());
+        let mut check = None;
+        let mut sound_check = |ui: &mut Ui, ready: bool, at: egui::Pos2| {
+            ui.separator();
+            let r = ui.add_enabled_ui(ready, |ui| theme::option(ui, false, "Sound check")).inner;
+            if r.on_hover_text("Volume of every app, live levels and a test").on_disabled_hover_text(READING).clicked() {
+                check = Some(at);
+            }
+        };
+
+        let (switched, arrow) = theme::source(ui, Icon::Microphone, "Microphone", on, &name(&used));
+        if switched {
+            self.switch_microphone(!on);
+        }
+        if arrow.clicked() {
+            self.devices = platform::audio_devices();
+        }
+        theme::menu(&arrow, 270.0, |ui| {
+            if device_options(ui, &mut self.settings.audio, &self.devices) {
+                self.settings.mic = true;
+                self.dirty = true;
+            }
+            if let Some(note) = self.settings.microphone_note(&self.devices) {
+                ui.add(egui::Label::new(muted(ui, note)).wrap());
+            }
+            sound_check(ui, self.listed, arrow.rect.center());
+        });
+
+        let s = &mut self.settings;
+        let (switched, arrow) = theme::source(ui, Icon::Speaker, "PC sound", s.system_audio, s.sound_from.label());
+        if switched {
+            s.system_audio = !s.system_audio;
+            self.dirty = true;
+        }
+        theme::menu(&arrow, 230.0, |ui| {
+            for from in SoundFrom::ALL {
+                // Choosing something also switches it on, as with the microphone.
+                if theme::option(ui, s.sound_from == from, from.label()).clicked() {
+                    s.sound_from = from;
+                    s.system_audio = true;
+                    self.dirty = true;
+                }
+            }
+            sound_check(ui, self.listed, arrow.rect.center());
+        });
+
+        let w = &self.settings.webcam;
+        let on = w.on;
+        let (switched, arrow) = theme::source(ui, Icon::Webcam, "Webcam", on, &name(&w.device));
+        if switched {
+            self.switch_webcam(!on);
+        }
+        if arrow.clicked() {
+            self.webcams = platform::webcams();
+        }
+        let w = &mut self.settings.webcam;
+        let (mut outline, mirror) = (w.outline, w.mirror);
+        theme::menu(&arrow, 270.0, |ui| {
+            self.dirty |= device_options(ui, &mut w.device, &self.webcams);
+            ui.separator();
+            caption(ui, "Shape");
+            for o in Outline::ALL {
+                if theme::option(ui, outline == o, o.label()).clicked() {
+                    outline = o;
+                }
+            }
+            ui.separator();
+            theme::switch_row(ui, &mut w.mirror, "Mirror");
+        });
+        self.dirty |= w.mirror != mirror;
+        self.set_outline(outline);
+
+        if let Some(at) = check {
+            self.check_at = at;
+            self.open_sound_check();
+        }
+    }
+
     fn microphone_picker(&mut self, ui: &mut Ui, width: f32) {
         ui.vertical(|ui| {
             caption(ui, "Microphone");
@@ -754,18 +1041,10 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let mut on = self.settings.microphone().is_some();
                 if switch(ui, &mut on, "Record microphone") {
-                    self.settings.mic = on;
-                    if on && self.settings.audio.is_none() {
-                        self.devices = platform::audio_devices();
-                        self.settings.audio = self.devices.first().cloned();
-                        if self.settings.audio.is_none() {
-                            self.msg = Message::error("No microphone found.");
-                        }
-                    }
-                    self.dirty = true;
+                    self.switch_microphone(on);
                 }
                 let used = self.settings.microphone_among(&self.devices).cloned();
-                if device_menu(ui, "Microphone device", width, &mut self.settings.audio, used, &mut self.devices, platform::audio_devices, |_| {}) {
+                if device_menu(ui, "Microphone device", width, &mut self.settings.audio, used, &mut self.devices, platform::audio_devices) {
                     self.settings.mic = true;
                     self.dirty = true;
                 }
@@ -773,76 +1052,23 @@ impl App {
         });
     }
 
-    fn pc_sound_picker(&mut self, ui: &mut Ui, width: f32) {
-        ui.vertical(|ui| {
-            caption(ui, "PC sound");
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let s = &mut self.settings;
-                self.dirty |= switch(ui, &mut s.system_audio, "Record PC sound");
-                theme::select(ui, "Which PC sound", width, 230.0, s.sound_from.label(), |ui| {
-                    for from in SoundFrom::ALL {
-                        // Choosing something also switches it on, as with the microphone.
-                        if theme::option(ui, s.sound_from == from, from.label()).clicked() {
-                            s.sound_from = from;
-                            s.system_audio = true;
-                            self.dirty = true;
-                        }
-                    }
-                });
-            });
-        });
-    }
-
+    /// For the control window. In the main window it is one of the `sources`.
     fn webcam_picker(&mut self, ui: &mut Ui, width: f32) {
         ui.vertical(|ui| {
             caption(ui, "Webcam");
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let w = &mut self.settings.webcam;
-                if switch(ui, &mut w.on, "Show webcam") {
-                    if w.on && w.device.is_none() {
-                        self.webcams = platform::webcams();
-                        w.device = self.webcams.first().cloned();
-                        if w.device.is_none() {
-                            w.on = false;
-                            self.msg = Message::error("No webcam found.");
-                        }
-                    }
-                    if w.on && w.device.is_some() {
-                        self.msg = Message::info("Drag the webcam to move it, drag its round handle to resize it.");
-                    }
-                    self.dirty = true;
+                let mut on = self.settings.webcam.on;
+                if switch(ui, &mut on, "Show webcam") {
+                    self.switch_webcam(on);
                 }
-                let (mut outline, mut mirror) = (w.outline, w.mirror);
-                // The control window has room for it below.
-                let below = self.session.is_some();
-                let shape = |ui: &mut Ui| {
-                    if below {
-                        return;
-                    }
-                    ui.separator();
-                    caption(ui, "Shape");
-                    for o in Outline::ALL {
-                        if theme::option(ui, outline == o, o.label()).clicked() {
-                            outline = o;
-                        }
-                    }
-                    ui.separator();
-                    theme::switch_row(ui, &mut mirror, "Mirror");
-                };
-                let name = if below { "Webcam device" } else { "Webcam device and shape" };
-                self.dirty |= device_menu(ui, name, width, &mut w.device, None, &mut self.webcams, platform::webcams, shape);
-                self.dirty |= w.mirror != mirror;
-                w.mirror = mirror;
-                self.set_outline(outline);
+                let w = &mut self.settings.webcam;
+                self.dirty |= device_menu(ui, "Webcam device", width, &mut w.device, None, &mut self.webcams, platform::webcams);
             });
-            if self.session.is_some() {
-                let mut outline = self.settings.webcam.outline;
-                segmented(ui, &Outline::ALL.map(|o| (o, o.label().to_string())), &mut outline, 14.0);
-                self.set_outline(outline);
-                self.dirty |= theme::switch_row(ui, &mut self.settings.webcam.mirror, "Mirror webcam");
-            }
+            let mut outline = self.settings.webcam.outline;
+            segmented(ui, &Outline::ALL.map(|o| (o, o.label().to_string())), &mut outline, 14.0);
+            self.set_outline(outline);
+            self.dirty |= theme::switch_row(ui, &mut self.settings.webcam.mirror, "Mirror webcam");
         });
     }
 
@@ -869,7 +1095,6 @@ impl App {
             let maker = |name: &str| name.split(' ').next().unwrap_or_default().to_string();
             let short = |name: &String| if self.cards.iter().filter(|c| maker(c) == maker(name)).count() > 1 { name.clone() } else { maker(name) };
             let text = now.as_ref().map_or("Automatic".to_string(), short);
-            // In a row of its own, so that it is as high as the webcam next to it.
             ui.horizontal(|ui| {
                 theme::select(ui, "Graphics card", width, 290.0, &text, |ui| {
                     if theme::option(ui, now.is_none(), &automatic).clicked() {
@@ -1103,7 +1328,7 @@ impl App {
         self.trial = None;
         self.msg = Message::info("");
         // Something was changed or opened meanwhile, so nobody waits for the start any more.
-        let waiting = load == self.load() && !self.overlay;
+        let waiting = load == self.load() && !theme::covered(ctx);
         if result == Trial::Works {
             self.writable = Some(load);
             if waiting {
@@ -1447,7 +1672,7 @@ impl App {
             }
             ui.add_space(2.0);
             match self.page {
-                Page::Apps => self.app_list(ui, ctx),
+                Page::Apps => self.app_list(ui),
                 page => {
                     egui::ScrollArea::vertical().id_salt(page as u8).auto_shrink([false, false]).show(ui, |ui| {
                         // Room for the shadows, the list cuts them off otherwise.
@@ -1663,72 +1888,117 @@ impl App {
         open
     }
 
-    /// Header and three cards: preview, video settings, and on the right display, wallpaper and apps.
+    /// Header, preview, on the right displays, apps and desktop, and below everything for the recording itself.
     fn main_window(&mut self, ui: &mut Ui) {
         let all = ui.max_rect();
         let header = Rect::from_min_size(all.min, vec2(all.width(), HEADER)).shrink2(vec2(24.0, 0.0));
         self.header(ui, header);
-        if self.session.is_some() {
-            return;
-        }
         let area = Rect::from_min_max(pos2(all.left() + GAP, header.bottom()), all.max - Vec2::splat(GAP));
-        let side = Rect::from_min_max(pos2(area.right() - SIDE, area.top()), area.max);
-        let left = Rect::from_min_max(area.min, pos2(side.left() - GAP, area.bottom()));
-        let video = Rect::from_min_max(pos2(left.left(), left.bottom() - self.video_height), left.max);
-        let preview = Rect::from_min_max(left.min, pos2(left.right(), video.top() - GAP));
+        let bar = Rect::from_min_max(pos2(area.left(), area.bottom() - BAR), area.max);
+        let side = Rect::from_min_max(pos2(area.right() - SIDE, area.top()), pos2(area.right(), bar.top() - GAP));
+        let preview = Rect::from_min_max(area.min, pos2(side.left() - GAP, side.bottom()));
         let ground = palette(ui).ground;
-        for card in [preview, video, side] {
+        for card in [preview, side, bar] {
             theme::raised(ui.painter(), card, theme::CARD, Height::Card, ground);
-        }
-        let margin = vec2(18.0, 14.0);
-        let mut inner = theme::inside(ui, video, margin, "video");
-        self.video_settings(&mut inner);
-        let height = (inner.min_rect().height() + 2.0 * margin.y).ceil();
-        if height != self.video_height {
-            self.video_height = height;
-            ui.ctx().request_discard("height of the video settings");
         }
         let mut inner = theme::inside(ui, preview, vec2(12.0, 14.0), "preview");
         inner.set_clip_rect(preview);
         self.center(&mut inner);
-        self.side(&mut theme::inside(ui, side, vec2(16.0, 14.0), "side"));
+        let mut inner = theme::inside(ui, side, vec2(16.0, 14.0), "side");
+        inner.set_clip_rect(side);
+        self.side(&mut inner);
+        self.bar(ui, bar);
     }
 
     fn header(&mut self, ui: &mut Ui, rect: Rect) {
-        let ctx = ui.ctx().clone();
         let mut left = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("header").layout(Layout::left_to_right(Align::Center)));
-        theme::title(&mut left, "Set up recording");
-        left.add_space(12.0);
         self.template_menu(&mut left);
-        left.add_space(10.0);
-        if left.add(pill("Shortcuts")).on_hover_text("Keys for pause, stop and more while recording").clicked() {
-            self.shortcuts = Some(ShortcutEditor::default());
+        let mut right = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("settings").layout(Layout::right_to_left(Align::Center)));
+        let gear = right.add(pill("Settings").sign(Icon::Gear));
+        self.gear_at = gear.rect.center();
+        if gear.on_hover_text("Look, save location, video, audio and shortcuts").clicked() {
+            self.open_settings();
         }
-        let ui = &mut ui.new_child(UiBuilder::new().max_rect(rect).id_salt("start").layout(Layout::right_to_left(Align::Center)));
-        ui.spacing_mut().item_spacing.x = 18.0;
-        let mut dark = ui.visuals().dark_mode;
-        if theme::theme_switch(ui, &mut dark) {
-            self.settings.look = if dark { Look::Dark } else { Look::Light };
-            apply_look(&ctx, self.settings.look);
-            self.dirty = true;
-        }
-        if ui.add_enabled(self.listed, round(Icon::Record, "Start recording", 44.0).red()).clicked() {
-            self.start(&ctx, true);
-        }
-        let setup = ui.add_enabled(self.listed, pill("Set up desktop"));
-        if setup.on_hover_text("Place your apps and blur private areas. Nothing is recorded.").clicked() {
+    }
+
+    /// What is needed for every recording: format, name, sources and the start.
+    fn bar(&mut self, ui: &mut Ui, card: Rect) {
+        const LEFT: f32 = 356.0;
+        const RIGHT: f32 = 268.0;
+        let inner = card.shrink2(vec2(20.0, 11.0));
+        let left = Rect::from_min_size(inner.min, vec2(LEFT, inner.height()));
+        let right = Rect::from_min_max(pos2(inner.right() - RIGHT, inner.top()), inner.max);
+
+        let place = &mut theme::inside(ui, left, Vec2::ZERO, "target");
+        place.spacing_mut().item_spacing.y = 8.0;
+        self.format_menu(place, 270.0);
+        place.horizontal(|ui| {
+            let r = theme::text_field(ui, Icon::File, "File name", "Recording with date and time", 270.0, &mut self.settings.file_name);
+            self.dirty |= r.changed();
+            ui.label(muted(ui, ".mp4"));
+            if ui.add(round(Icon::Folder, "Open recordings folder", 36.0).quiet()).on_hover_text("Open the folder with your recordings").clicked() {
+                platform::open_folder(&self.settings.output_dir());
+            }
+        });
+
+        const SOURCES: f32 = 3.0 * 84.0 + 2.0 * 22.0;
+        let middle = Rect::from_min_max(pos2(left.right(), inner.top()), pos2(right.left(), inner.bottom()));
+        let middle = Rect::from_center_size(middle.center(), vec2(SOURCES, 72.0));
+        let place = UiBuilder::new().max_rect(middle).id_salt("sources").layout(Layout::left_to_right(Align::Min));
+        let place = &mut ui.new_child(place);
+        place.spacing_mut().item_spacing.x = 22.0;
+        self.sources(place);
+
+        let ctx = ui.ctx().clone();
+        let ready = self.listed;
+        let ui = &mut ui.new_child(UiBuilder::new().max_rect(right).id_salt("start").layout(Layout::left_to_right(Align::Center)));
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let setup = ui.add_enabled(ready, pill("Set up desktop")).on_disabled_hover_text(READING);
+        let setup = setup.on_hover_text("Place your apps and blur private areas. Nothing is recorded.").clicked();
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let start = ui.add_enabled_ui(ready, |ui| theme::record(ui, "Start recording")).inner;
+            if start.on_disabled_hover_text(READING).clicked() {
+                self.start(&ctx, true);
+            }
+        });
+        if setup {
             self.start(&ctx, false);
         }
     }
 
     fn side(&mut self, ui: &mut Ui) {
         self.display_picker(ui);
-        ui.add_space(2.0);
-        self.wallpaper_picker(ui);
-        ui.scope(|ui| self.desktop_switches(ui));
-        ui.separator();
+        ui.add_space(4.0);
         let ctx = ui.ctx().clone();
-        self.app_list(ui, &ctx);
+        ui.horizontal(|ui| {
+            segmented(ui, &[(Side::Apps, "Apps".to_string()), (Side::Desktop, "Desktop".to_string())], &mut self.side, 22.0);
+            if self.loading {
+                theme::busy(ui);
+            }
+            if self.side == Side::Desktop {
+                return;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(pill("Add program").small()).on_hover_text("For programs that are not in the Start menu").clicked()
+                    && let Some(p) = rfd::FileDialog::new().set_title("Choose program").add_filter("Programs", &["exe"]).pick_file()
+                    && !self.settings.extra.contains(&p)
+                {
+                    self.settings.extra.push(p);
+                    self.dirty = true;
+                    self.reload_apps(&ctx);
+                }
+            });
+        });
+        ui.add_space(2.0);
+        let side = self.side;
+        theme::page(ui, "side-page", side as usize, false, |ui| match side {
+            Side::Apps => self.app_list(ui),
+            Side::Desktop => {
+                self.wallpaper_picker(ui);
+                ui.add_space(6.0);
+                self.desktop_switches(ui);
+            }
+        });
     }
 
     /// All connected displays. Any number of them can be chosen, at least one.
@@ -1737,7 +2007,7 @@ impl App {
         let chosen = self.settings.chosen_displays(&self.monitors);
         if count > 1 {
             ui.horizontal(|ui| {
-                caption(ui, "Display");
+                caption(ui, "Displays");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let all = chosen.len() == count;
                     if ui.add(pill("All displays").small().toggle(all)).clicked() {
@@ -1839,37 +2109,14 @@ impl App {
     }
 
     fn desktop_switches(&mut self, ui: &mut Ui) {
-        if ui.ctx().viewport_rect().height() < 800.0 {
-            // More room for the apps.
-            ui.spacing_mut().item_spacing.y = 3.0;
-        }
         let s = &mut self.settings;
         for (name, on) in [("Show taskbar", &mut s.taskbar), ("Show mouse pointer", &mut s.cursor), ("Hide notifications", &mut s.hide_notifications)] {
             self.dirty |= theme::switch_row(ui, on, name);
         }
     }
 
-    fn app_list(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        // The control window has a tab with this name, and a file dialog would be in the video.
-        if self.session.is_none() {
-            ui.horizontal(|ui| {
-                heading(ui, "Apps");
-                if self.loading {
-                    theme::busy(ui);
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(pill("Add program").small()).on_hover_text("For programs that are not in the Start menu").clicked()
-                        && let Some(p) = rfd::FileDialog::new().set_title("Choose program").add_filter("Programs", &["exe"]).pick_file()
-                        && !self.settings.extra.contains(&p)
-                    {
-                        self.settings.extra.push(p);
-                        self.dirty = true;
-                        self.reload_apps(ctx);
-                    }
-                });
-            });
-        }
-        theme::text_field(ui, Icon::Search, "Search apps", "", ui.available_width(), &mut self.search);
+    fn app_list(&mut self, ui: &mut Ui) {
+        theme::search_field(ui, "Search apps", ui.available_width(), &mut self.search);
 
         let n_desk = self.apps.iter().filter(|a| a.on_desktop).count();
         let n_sel = self.apps.iter().filter(|a| a.selected()).count();
@@ -1878,7 +2125,7 @@ impl App {
                 ui,
                 &[
                     (Tab::All, format!("All {}", self.apps.len())),
-                    (Tab::Desktop, format!("Desktop {n_desk}")),
+                    (Tab::Desktop, format!("On desktop {n_desk}")),
                     (Tab::Selected, format!("Selected {n_sel}")),
                 ],
                 &mut self.tab,
@@ -1951,9 +2198,18 @@ impl App {
                 ui.painter().hline(rect.x_range(), rect.bottom() + 4.0, line(1.0, palette(ui).muted.gamma_multiply(0.18)));
                 let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("row", i)).layout(Layout::left_to_right(Align::Center)));
                 let ui = &mut row;
-                app_icon(ui, self.icons[i].as_ref());
                 let a = &mut self.apps[i];
                 let before = a.choice;
+                if theme::eye(ui, a.selected(), &a.name) {
+                    a.choice.window = match a.choice.window {
+                        WindowMode::Off => self.shown_before.get(&a.id).copied().unwrap_or(WindowMode::Launchable),
+                        shown => {
+                            self.shown_before.insert(a.id.clone(), shown);
+                            WindowMode::Off
+                        }
+                    };
+                }
+                app_icon(ui, self.icons[i].as_ref());
                 // Changing a running recording would have no effect.
                 let placed = self.session.is_none() && self.settings.places.contains_key(&a.id);
                 let mut forget = false;
@@ -1989,67 +2245,6 @@ impl App {
                 }
             }
         });
-    }
-
-    /// Everything about the finished video.
-    fn video_settings(&mut self, ui: &mut Ui) {
-        self.target_row(ui);
-        ui.add_space(4.0);
-        let wide = ui.available_width() > 888.0;
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 24.0;
-            self.format_picker(ui);
-            self.size_picker(ui);
-            ui.vertical(|ui| {
-                caption(ui, "Frames per second");
-                self.dirty |= segmented(ui, &[30u32, 60].map(|f| (f, format!("  {f}  "))), &mut self.settings.fps, 18.0);
-            });
-            if wide {
-                self.quality_picker(ui);
-            }
-        });
-        if !wide {
-            ui.add_space(4.0);
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 24.0;
-                self.quality_picker(ui);
-                self.webcam_picker(ui, 160.0);
-                self.graphics_picker(ui, 126.0);
-            });
-        }
-        ui.add_space(4.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 24.0;
-            self.microphone_picker(ui, 198.0);
-            self.pc_sound_picker(ui, 180.0);
-            if wide {
-                self.webcam_picker(ui, 150.0);
-                self.graphics_picker(ui, 126.0);
-            }
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let ready = self.listed;
-            if ui.add_enabled(ready, pill("Sound check").small()).on_hover_text("Volume of every app, live levels and a test").clicked() {
-                self.open_sound_check();
-            }
-            ui.add_space(16.0);
-            ui.label(RichText::new("Separate audio tracks").font(bold(14.0)));
-            self.tracks_picker(ui);
-        });
-        let s = &self.settings;
-        match s.tracks() {
-            Tracks::Off => {}
-            Tracks::MicAndApps => {
-                caption(ui, "1 everything, 2 microphone, 3 apps, 4 like 1 for Windows players. When you edit, mute 1 and 4.");
-            }
-            Tracks::EveryApp if s.system_audio && s.sound_from == SoundFrom::All => {
-                caption(ui, NO_SINGLE_APPS);
-            }
-            Tracks::EveryApp => {
-                caption(ui, "A folder next to the video has a file for the microphone and for each app. When you edit, mute the video.");
-            }
-        }
     }
 
     fn tracks_picker(&mut self, ui: &mut Ui) {
@@ -2430,25 +2625,6 @@ impl App {
         }
     }
 
-    fn target_row(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            let r = theme::text_field(ui, Icon::File, "File name", "Recording with date and time", 266.0, &mut self.settings.file_name);
-            self.dirty |= r.changed();
-            ui.label(muted(ui, ".mp4"));
-            ui.add_space(8.0);
-            let folder = self.settings.output_dir();
-            let width = (ui.available_width() - 96.0).max(120.0);
-            theme::value_field(ui, Icon::Folder, "Save location", width, &folder.display().to_string());
-            ui.add_space(4.0);
-            if ui.add(pill("Change").small()).clicked()
-                && let Some(p) = rfd::FileDialog::new().set_title("Choose save location").set_directory(&folder).pick_folder()
-            {
-                self.settings.folder = Some(p);
-                self.dirty = true;
-            }
-        });
-    }
-
     /// Red check mark in a ring for a moment after saving.
     fn paint_saved(&mut self, ui: &mut Ui, center: egui::Pos2) {
         let Some(since) = self.saved else { return };
@@ -2715,10 +2891,13 @@ impl App {
             let in_front = order.iter().skip_while(|&&i| i != l.display).skip(1).map(|&i| places[i].1);
             r.is_positive() && above.iter().copied().chain(in_front).chain(painted.iter().copied()).any(|other| r.intersects(other))
         };
-        let blocked = self.overlay
+        // A tooltip can be anywhere, and it is above everything too.
+        let tooltip = ui.ctx().memory(|m| m.layer_ids().any(|l| l.order == egui::Order::Tooltip && m.areas().is_visible(&l)));
+        let blocked = theme::covered(ui.ctx())
             || self.saved.is_some()
             || self.grab.is_some()
             || egui::Popup::is_any_open(ui.ctx())
+            || tooltip
             || windows.iter().any(covered);
         if blocked {
             self.thumbs.clear();
@@ -2914,6 +3093,7 @@ impl eframe::App for App {
                 self.settings.webcam = shown.clone();
                 self.camera_aspect = self.session.as_ref().and_then(|s| s.camera_aspect()).unwrap_or(self.camera_aspect);
                 self.control(ctx, &state);
+                theme::leave(ctx);
                 self.update_session(&shown);
                 ctx.request_repaint_after(Duration::from_millis(200));
                 return;
@@ -2947,8 +3127,9 @@ impl eframe::App for App {
             return;
         }
         self.dialogs(ctx);
-        self.shortcut_editor(ctx);
+        self.settings_window(ctx);
         self.sound_check(ctx);
+        theme::leave(ctx);
 
         if self.dirty {
             self.dirty = false;

@@ -93,6 +93,14 @@ pub fn show_file(path: &std::path::Path) {
     }
 }
 
+/// Opens a folder. The one for recordings is there only after the first one, so it is made if necessary.
+pub fn open_folder(path: &std::path::Path) {
+    let _ = std::fs::create_dir_all(path);
+    unsafe {
+        ShellExecuteW(None, w!("open"), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
 /// The windows as they will be in the video: at their saved place, otherwise where they are now. Order: back to
 /// front.
 pub fn live_windows(apps: &[AppEntry], displays: &[MonitorInfo], places: &Places) -> Vec<LiveWindow> {
