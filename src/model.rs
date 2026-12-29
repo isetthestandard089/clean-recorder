@@ -1111,6 +1111,11 @@ impl Arrangement {
         if t < 1.0 || wanted != width { [None, None] } else { guides }
     }
 
+    /// Where the mouse has a display, without snapping and limits. Only to draw it while it is dragged.
+    pub fn unbound(&self, i: usize, corner: Option<(bool, bool)>, by: (f64, f64)) -> [f64; 4] {
+        dragged_freely(self.places[i], corner, by)
+    }
+
     /// Makes a display larger or smaller around its middle.
     pub fn scale(&mut self, i: usize, factor: f64) {
         let [x, y, w, h] = self.places[i];
@@ -1431,6 +1436,16 @@ pub struct WebcamSpot {
     pub connected: bool,
 }
 
+/// A rectangle moved by this much, or one corner (left, top) of it. The opposite one stays, and so does the shape.
+fn dragged_freely([x, y, w, h]: [f64; 4], corner: Option<(bool, bool)>, by: (f64, f64)) -> [f64; 4] {
+    let Some((left, top)) = corner else { return [x + by.0, y + by.1, w, h] };
+    let aspect = w / h;
+    let (dx, dy) = (if left { -by.0 } else { by.0 }, if top { -by.1 } else { by.1 } * aspect);
+    let nw = (w + if dx.abs() > dy.abs() { dx } else { dy }).max(1.0);
+    let nh = nw / aspect;
+    [if left { x + w - nw } else { x }, if top { y + h - nh } else { y }, nw, nh]
+}
+
 /// The webcam when a drag began.
 #[derive(Clone, PartialEq, Debug)]
 pub struct WebcamGrab {
@@ -1441,6 +1456,11 @@ pub struct WebcamGrab {
 }
 
 impl WebcamGrab {
+    /// Where the mouse has it, without limits. Only to draw it while it is dragged.
+    pub fn unbound(&self, by: (f64, f64)) -> [f64; 4] {
+        dragged_freely(self.rect.map(f64::from), self.corner, by)
+    }
+
     /// `over`: the display below the mouse. The webcam belongs to it from now on and stays as large as it was.
     /// `by`: mouse movement since the drag began.
     pub fn drag(&self, webcam: &mut Webcam, spots: &[WebcamSpot], over: Option<usize>, aspect: f32, by: (i32, i32)) {

@@ -7,11 +7,13 @@
 use super::guard::{Lookout, Seen};
 use super::{behind_main, hwnd};
 use crate::model::*;
+use crate::theme::Trail;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::thread::JoinHandle;
+use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -290,6 +292,36 @@ enum Hold {
     Old { area: usize, below: isize, corner: Option<(bool, bool)>, mouse: POINT, rect: Rect4, before: Area },
 }
 
+/// Only the frame on the screen glides. What is covered in the video is the place of the area itself, at once.
+struct Gliding {
+    area: usize,
+    trail: Trail,
+    /// Where the mouse has it, while it holds it.
+    free: Option<Rect4>,
+    /// Where the frame was last.
+    at: Rect4,
+    moved: Instant,
+}
+
+impl Gliding {
+    fn edges([x, y, w, h]: Rect4) -> [f32; 4] {
+        [x, y, x + w, y + h].map(|v| v as f32)
+    }
+
+    /// `real`: the place of the area.
+    fn step(&mut self, real: Rect4) -> Rect4 {
+        let since = self.moved.elapsed().as_secs_f32().min(0.1);
+        self.moved = Instant::now();
+        let drawn = match self.free {
+            Some(free) => self.trail.drag(since, Self::edges(free), Self::edges(real), [false; 4]),
+            None => self.trail.rest(since, Self::edges(real), false),
+        };
+        let [l, t, r, b] = drawn.map(|v| v.round() as i32);
+        self.at = [l, t, (r - l).max(1), (b - t).max(1)];
+        self.at
+    }
+}
+
 /// Between two corners, not beyond the display.
 fn between(a: POINT, b: POINT, m: &MonitorInfo) -> Rect4 {
     let x = |v: i32| v.clamp(m.x, m.x + m.w);
@@ -348,6 +380,10 @@ struct Easel {
     /// The new area while it is being drawn.
     draft: Option<Field>,
     hold: Option<Hold>,
+    /// Frame of the area that was dragged last, until it has reached its place.
+    gliding: Option<Gliding>,
+    /// "Animation effects" are off in Windows.
+    still: bool,
     /// What the guard knows.
     told: Vec<Area>,
 }
@@ -374,7 +410,7 @@ impl Easel {
             AreaCommand::Remove(i) if known(i) => {
                 state.areas.remove(i);
                 state.picked = None;
-                self.hold = None;
+                (self.hold, self.gliding) = (None, None);
                 // They are numbered.
                 self.fields.clear();
             }
@@ -416,6 +452,7 @@ impl Easel {
                 let (Some((rect, _)), Some(before)) = (f.shown, state.areas.get(area)) else { return };
                 let corner = corner_at(rect, POINT { x: p.x - rect[0], y: p.y - rect[1] }, HANDLE * 2);
                 self.hold = Some(Hold::Old { area, below, corner, mouse: p, rect, before: before.clone() });
+                self.gliding = (!self.still).then(|| Gliding { area, trail: Trail::default(), free: Some(rect), at: rect, moved: Instant::now() });
                 state.picked = Some(area);
             }
             Mouse::Move(p) | Mouse::Up(p) => {
@@ -449,6 +486,9 @@ impl Easel {
                     Some(Hold::Old { area, below, corner, mouse, rect, before }) => {
                         let (area, below, before) = (*area, *below, before.clone());
                         let moved = p.x != mouse.x || p.y != mouse.y;
+                        if let Some(g) = &mut self.gliding {
+                            g.free = (!done).then(|| dragged(*rect, *corner, (p.x - mouse.x, p.y - mouse.y), 1));
+                        }
                         let rect = dragged(*rect, *corner, (p.x - mouse.x, p.y - mouse.y), Area::SMALLEST);
                         let resized = corner.is_some();
                         if done {
@@ -468,6 +508,9 @@ impl Easel {
                 }
             }
             Mouse::Lost => {
+                if let Some(g) = &mut self.gliding {
+                    g.free = None;
+                }
                 if let Some(Hold::Old { area, before, .. }) = self.hold.take()
                     && let Some(a) = state.areas.get_mut(area)
                 {
@@ -518,6 +561,17 @@ impl Easel {
             wanted.extend(self.places(a, &windows).into_iter().map(|(below, rect)| ((i, below), rect, look)));
         }
         self.fields.retain(|k, _| wanted.iter().any(|w| w.0 == *k));
+        if let Some(g) = &mut self.gliding {
+            // An app with several windows shows its area on each of them; the closest one is meant.
+            let way = |r: &Rect4| (0..2).map(|i| ((2 * r[i] + r[i + 2]) - (2 * g.at[i] + g.at[i + 2])).abs()).sum::<i32>();
+            match wanted.iter_mut().filter(|w| w.0.0 == g.area).min_by_key(|w| way(&w.1)) {
+                Some((_, rect, _)) => *rect = g.step(*rect),
+                None => self.gliding = None,
+            }
+        }
+        if self.gliding.as_ref().is_some_and(|g| g.free.is_none() && !g.trail.moving()) {
+            self.gliding = None;
+        }
         for (key, rect, look) in wanted {
             if !state.invisible && !self.fields.contains_key(&key) {
                 match Field::new() {
@@ -567,7 +621,7 @@ impl Areas {
         let thread = std::thread::spawn(move || {
             super::display::use_real_pixels();
             let told = board.state.lock().unwrap().areas.clone();
-            let mut easel = Easel { board, watch, displays: Vec::new(), fields: HashMap::new(), paper: None, draft: None, hold: None, told };
+            let mut easel = Easel { board, watch, displays: Vec::new(), fields: HashMap::new(), paper: None, draft: None, hold: None, gliding: None, still: !super::animations(), told };
             loop {
                 let end = s.load(Ordering::Relaxed);
                 let mut escape = false;
@@ -619,6 +673,27 @@ mod tests {
         assert_eq!(between(POINT { x: 50, y: 60 }, POINT { x: -30, y: 2000 }, &display(0)), [0, 60, 50, 1020]);
         assert_eq!(corner_at([0, 0, 200, 50], POINT { x: 195, y: 3 }, 12), Some((false, true)));
         assert_eq!(corner_at([0, 0, 200, 50], POINT { x: 100, y: 3 }, 12), None);
+    }
+
+    #[test]
+    fn a_frame_glides_back_to_its_area() {
+        let real = [100, 100, 16, 16];
+        let mut g = Gliding { area: 0, trail: Trail::default(), free: Some(real), at: real, moved: Instant::now() };
+        assert_eq!(g.step(real), real);
+        // Moved without any limit: exactly below the mouse.
+        for by in [3, 90, -40] {
+            let real = dragged(real, None, (by, 0), Area::SMALLEST);
+            g.free = Some(real);
+            assert_eq!(g.step(real), real);
+        }
+        g.free = None;
+        // Thrown or not, it ends exactly on the area.
+        let start = Instant::now();
+        while (g.trail.moving() || g.at != real) && start.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            g.step(real);
+        }
+        assert_eq!(g.at, real);
     }
 
     #[test]

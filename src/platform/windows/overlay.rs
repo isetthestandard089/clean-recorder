@@ -7,8 +7,10 @@
 use super::webcam::{CameraFrame, LiveWebcam};
 use super::{behind_main, hwnd};
 use crate::model::{Webcam, WebcamGrab, WebcamSpot, spot_at};
+use crate::theme::Trail;
 use std::cell::RefCell;
 use std::sync::{Arc, Once};
+use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -21,6 +23,8 @@ type Corner = (bool, bool);
 
 struct Grab {
     mouse: POINT,
+    /// Mouse movement since then.
+    by: (i32, i32),
     from: WebcamGrab,
 }
 
@@ -185,7 +189,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let mouse = screen(client());
             let grabbed = with_view(|v| {
                 let from = WebcamGrab { webcam: v.webcam.get(), rect: v.rect()?, corner: v.corner(client()) };
-                v.grab = Some(Grab { mouse, from });
+                v.grab = Some(Grab { mouse, by: (0, 0), from });
                 Some(())
             });
             if grabbed.is_some() {
@@ -197,8 +201,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let mouse = screen(client());
             // `Overlay::update` moves the window right afterwards.
             with_view(|v| {
-                let (g, aspect) = (v.grab.as_ref()?, v.aspect()?);
+                let aspect = v.aspect()?;
+                let g = v.grab.as_mut()?;
                 let by = (mouse.x - g.mouse.x, mouse.y - g.mouse.y);
+                g.by = by;
                 v.webcam.change(|w| g.from.drag(w, &v.spots, spot_at(&v.spots, (mouse.x, mouse.y)), aspect, by));
                 Some(())
             });
@@ -221,6 +227,21 @@ pub struct Overlay {
     window: isize,
     /// Where the window is right now, and how it looks there; `None` while it is hidden.
     shown: Option<([i32; 4], Webcam)>,
+    /// Where this window is drawn while it is dragged and until it has reached its place. The video always uses the
+    /// place itself.
+    trail: Trail,
+    moved: Instant,
+    /// "Animation effects" are off in Windows.
+    still: bool,
+}
+
+/// From x, y, width, height to the edges and back.
+fn edges([x, y, w, h]: [f64; 4]) -> [f32; 4] {
+    [x, y, x + w, y + h].map(|v| v as f32)
+}
+fn rounded(e: [f32; 4]) -> [i32; 4] {
+    let [l, t, r, b] = e.map(|v| v.round() as i32);
+    [l, t, (r - l).max(1), (b - t).max(1)]
 }
 
 impl Overlay {
@@ -239,7 +260,7 @@ impl Overlay {
             });
             let ex = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
             let h = CreateWindowExW(ex, w!("CleanRecorderWebcam"), PCWSTR::null(), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance), None).ok()?;
-            let overlay = Self { window: h.0 as isize, shown: None };
+            let overlay = Self { window: h.0 as isize, shown: None, trail: Trail::default(), moved: Instant::now(), still: !super::animations() };
             // Must never be skipped: otherwise the webcam would be in the video twice.
             SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE).ok()?;
             VIEW.with(|v| *v.borrow_mut() = Some(View { spots, webcam, frame: None, grab: None, hover: false }));
@@ -255,11 +276,27 @@ impl Overlay {
             GetCursorPos(&mut p).is_ok() && WindowFromPoint(p) == h
         };
         let mut changed = false;
+        let mut free = None;
         let target = with_view(|v| {
             changed = v.hover != hover || v.frame.as_ref().map(|f| f.number) != frame.as_ref().map(|f| f.number);
             v.hover = hover;
             v.frame = frame;
+            free = v.grab.as_ref().map(|g| g.from.unbound((g.by.0 as f64, g.by.1 as f64)));
             Some((v.rect()?, v.webcam.get()))
+        });
+        let since = if self.moving() || free.is_some() { self.moved.elapsed().as_secs_f32().min(0.1) } else { 0.016 };
+        self.moved = Instant::now();
+        if target.is_none() || self.still {
+            self.trail = Trail::default();
+        }
+        let target = target.map(|(place, webcam)| {
+            let real = edges(place.map(f64::from));
+            let drawn = match free {
+                _ if self.still => return (place, webcam),
+                Some(free) => self.trail.drag(since, edges(free), real, [false; 4]),
+                None => self.trail.rest(since, real, false),
+            };
+            (rounded(drawn), webcam)
         });
         unsafe {
             let Some((place, _)) = &target else {
@@ -285,6 +322,11 @@ impl Overlay {
 }
 
 impl Overlay {
+    /// It needs `update` more often for a moment.
+    pub fn moving(&self) -> bool {
+        self.trail.moving()
+    }
+
     /// After a display was moved, unplugged or has another size.
     pub fn set_spots(&self, spots: Vec<WebcamSpot>) {
         with_view(|v| {
@@ -328,6 +370,7 @@ mod tests {
         let mut spots = vec![spot("a", 0), spot("b", 1280)];
         let webcam = Arc::new(LiveWebcam::new(Webcam { on: true, x: 0.5, y: 0.5, size: 0.25, ..Default::default() }));
         let mut o = Overlay::open(spots.clone(), webcam.clone()).unwrap();
+        o.still = true;
         let h = hwnd(o.window);
         let frame = |number| Some(CameraFrame { w: 640, h: 360, bgra: Arc::new([200, 0, 200, 0].repeat(640 * 360)), number });
         let visible = || unsafe { IsWindowVisible(h) }.as_bool();
@@ -422,6 +465,32 @@ mod tests {
         o.set_spots(spots);
         o.update(frame(10));
         assert!(visible());
+
+        // With animations: beyond the edge it follows less and less, and glides back. The place in the video is
+        // the same at every moment as without them.
+        o.still = false;
+        o.update(frame(11));
+        let [x, y, ..] = rect();
+        send(WM_LBUTTONDOWN, 240, 135);
+        send(WM_MOUSEMOVE, 240 - x - 200, 135);
+        let place = webcam.get();
+        assert_eq!((place.x, rect()[0]), (0.0, x));
+        for n in 12..40 {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            o.update(frame(n));
+        }
+        assert!((-80..-40).contains(&rect()[0]) && rect()[1] == y, "{:?}", rect());
+        assert_eq!(webcam.get(), place);
+        send(WM_LBUTTONUP, 0, 0);
+        let mut last = rect()[0];
+        for n in 40..120 {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            o.update(frame(n));
+            assert!((last..=0).contains(&rect()[0]), "{last} to {:?}", rect());
+            last = rect()[0];
+        }
+        assert!(last == 0 && !o.moving());
+        assert_eq!(webcam.get(), place);
         drop(o);
         assert!(!unsafe { IsWindow(Some(h)) }.as_bool());
     }

@@ -35,6 +35,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
@@ -86,19 +87,31 @@ pub fn animations() -> bool {
     r.is_err() || on.as_bool()
 }
 
+/// Explorer takes a moment to answer, so this is done in a thread of its own.
+fn explore(work: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(|| {
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        work();
+        if com.is_ok() {
+            unsafe { CoUninitialize() };
+        }
+    });
+}
+
 pub fn show_file(path: &std::path::Path) {
     let args = HSTRING::from(format!("/select,\"{}\"", path.display()));
-    unsafe {
+    explore(move || unsafe {
         ShellExecuteW(None, PCWSTR::null(), w!("explorer.exe"), &args, PCWSTR::null(), SW_SHOWNORMAL);
-    }
+    });
 }
 
 /// Opens a folder. The one for recordings is there only after the first one, so it is made if necessary.
 pub fn open_folder(path: &std::path::Path) {
-    let _ = std::fs::create_dir_all(path);
-    unsafe {
-        ShellExecuteW(None, w!("open"), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-    }
+    let path = path.to_path_buf();
+    explore(move || {
+        let _ = std::fs::create_dir_all(&path);
+        unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(path.as_path()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    });
 }
 
 /// The windows as they will be in the video: at their saved place, otherwise where they are now. Order: back to

@@ -643,8 +643,10 @@ fn run(cfg: &SessionConfig, shared: &Shared, ctx: &eframe::egui::Context) -> Res
 
     let result = loop {
         let mut msg = MSG::default();
+        // Only while the webcam window glides to its place it needs more pictures.
+        let pause = if overlay.as_ref().is_some_and(Overlay::moving) { 8 } else { 30 };
         unsafe {
-            MsgWaitForMultipleObjects(None, false, 30, QS_ALLINPUT);
+            MsgWaitForMultipleObjects(None, false, pause, QS_ALLINPUT);
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_HOTKEY {
                     match HotKeys::command(msg.wParam.0) {

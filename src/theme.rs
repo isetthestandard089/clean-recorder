@@ -152,6 +152,9 @@ pub const MENU: Pace = Pace { damping: 1.0, response: 0.25 };
 /// Settings and dialogs.
 pub const PANEL: Pace = Pace { damping: 1.0, response: 0.35 };
 
+/// After letting go of something that was still moving: it swings a little.
+const THROWN: Pace = Pace { damping: 0.8, response: 0.3 };
+
 /// Closer than this counts as arrived.
 const ARRIVED: f32 = 0.002;
 
@@ -238,6 +241,165 @@ pub fn glide(ctx: &egui::Context, id: egui::Id, to: f32, pace: Pace) -> f32 {
 /// The same between off (0) and on (1).
 fn glide_on(ctx: &egui::Context, id: egui::Id, on: bool) -> f32 {
     glide(ctx, id, on as u8 as f32, QUICK).clamp(0.0, 1.0)
+}
+
+/// How far something still follows that was pulled this far beyond its limit: less and less, never further than `room`.
+pub fn resisted(over: f32, room: f32) -> f32 {
+    0.55 * over * room / (room + 0.55 * over.abs())
+}
+
+/// One edge of a `Trail`.
+#[derive(Clone, Copy, Debug)]
+struct Edge {
+    /// Where the mouse has it, and what limits have left of that.
+    free: f32,
+    base: f32,
+    /// How firmly it holds on to a line it has snapped to, from 0 to 1.
+    pull: Spring,
+    line: f32,
+    /// What is still missing to its place.
+    rest: Spring,
+    drawn: f32,
+    speed: f32,
+}
+
+/// Where something is drawn while it is dragged, and how it glides to its place afterwards: left, top, right, bottom.
+/// This is only for the eyes. The real place is always known at once and is the one that counts.
+#[derive(Clone, Debug, Default)]
+pub struct Trail {
+    edges: Option<[Edge; 4]>,
+    held: bool,
+    thrown: bool,
+}
+
+impl Trail {
+    /// Room beyond a limit in points or pixels.
+    const ROOM: f32 = 80.0;
+    /// From this speed on it was thrown, and faster than the second one makes no difference.
+    const THROW: [f32; 2] = [400.0, 1500.0];
+
+    /// `free`: where the mouse has it. `real`: its place, after snapping and limits. `snapped`: which edges have
+    /// snapped to a line; between lines and limits it follows the mouse exactly.
+    pub fn drag(&mut self, seconds: f32, free: [f32; 4], real: [f32; 4], snapped: [bool; 4]) -> [f32; 4] {
+        let new = |i: usize| Edge { free: free[i], base: free[i], pull: Spring::resting(0.0), line: real[i], rest: Spring::resting(0.0), drawn: free[i], speed: 0.0 };
+        let known = self.edges.is_some();
+        let mut edges = self.edges.unwrap_or_else(|| std::array::from_fn(new));
+        for (i, e) in edges.iter_mut().enumerate() {
+            let base = if snapped[i] { free[i] } else { real[i] + resisted(free[i] - real[i], Self::ROOM) };
+            if !self.held {
+                // Goes on from where it is, also in the middle of a motion.
+                *e = Edge { drawn: if known { e.drawn } else { base }, ..new(i) };
+                e.rest.at = e.drawn - base;
+            } else {
+                // More than the mouse has moved, or the other way: its place has jumped, for example to another display.
+                let (by, mouse) = (base - e.base, free[i] - e.free);
+                if by < mouse.min(0.0) - 1.5 || by > mouse.max(0.0) + 1.5 {
+                    e.rest.at -= by - mouse;
+                }
+            }
+            (e.free, e.base, e.pull.to) = (free[i], base, snapped[i] as u8 as f32);
+            if snapped[i] {
+                e.line = real[i];
+            }
+            e.pull.step(seconds, QUICK);
+            e.rest.step(seconds, QUICK);
+            let loose = base + e.rest.at;
+            let drawn = loose + (e.line - loose) * e.pull.at;
+            if seconds > 0.0 {
+                // Evened out over a few pictures, single ones say little.
+                e.speed += ((drawn - e.drawn) / seconds - e.speed) * (1.0 - (-seconds / 0.04).exp());
+            }
+            e.drawn = drawn;
+        }
+        (self.edges, self.held) = (Some(edges), true);
+        edges.map(|e| e.drawn)
+    }
+
+    /// Nobody holds it. `glide`: another place is reached by gliding too, for example after choosing a layout.
+    pub fn rest(&mut self, seconds: f32, real: [f32; 4], glide: bool) -> [f32; 4] {
+        let Some(edges) = &mut self.edges else {
+            let edge = |at| Edge { free: at, base: at, pull: Spring::resting(0.0), line: at, rest: Spring::resting(0.0), drawn: at, speed: 0.0 };
+            self.edges = Some(real.map(edge));
+            return real;
+        };
+        if self.held {
+            self.held = false;
+            self.thrown = edges.iter().any(|e| e.speed.abs() > Self::THROW[0]);
+            for (e, real) in edges.iter_mut().zip(real) {
+                let most = if self.thrown { Self::THROW[1] } else { 0.0 };
+                e.rest = Spring { at: e.drawn - real, speed: e.speed.clamp(-most, most), to: 0.0 };
+                e.base = real;
+            }
+        }
+        let pace = if self.thrown { THROWN } else { MENU };
+        for (e, real) in edges.iter_mut().zip(real) {
+            if glide {
+                e.rest.at += e.base - real;
+            }
+            e.base = real;
+            e.rest.step(seconds, pace);
+            (e.drawn, e.speed) = (real + e.rest.at, 0.0);
+        }
+        self.thrown &= edges.iter().any(|e| e.rest.moving());
+        edges.map(|e| e.drawn)
+    }
+
+    /// Whether it moves without the mouse.
+    pub fn moving(&self) -> bool {
+        self.edges.iter().flatten().any(|e| e.rest.moving() || self.held && e.pull.moving())
+    }
+}
+
+/// A `Trail` in the window.
+#[derive(Clone, Default)]
+pub struct Follower {
+    trail: Trail,
+    at: f64,
+}
+
+impl Follower {
+    /// As with `Glide`: the time since the last picture counts only while something moves.
+    fn since(&mut self, ctx: &egui::Context) -> f32 {
+        let (now, usual) = ctx.input(|i| (i.time, i.predicted_dt));
+        let since = if self.trail.moving() || self.trail.held { ((now - self.at) as f32).min(0.1) } else { usual };
+        let new = now > self.at;
+        self.at = now;
+        if new { since } else { 0.0 }
+    }
+
+    pub fn drag(&mut self, ctx: &egui::Context, free: Rect, real: Rect, snapped: [bool; 4]) -> Rect {
+        if !animated(ctx) {
+            *self = Self::default();
+            return real;
+        }
+        let since = self.since(ctx);
+        self.drawn(ctx, |t| t.drag(since, edges(free), edges(real), snapped))
+    }
+
+    pub fn rest(&mut self, ctx: &egui::Context, real: Rect, glide: bool) -> Rect {
+        if !animated(ctx) {
+            *self = Self::default();
+            return real;
+        }
+        let since = self.since(ctx);
+        self.drawn(ctx, |t| t.rest(since, edges(real), glide))
+    }
+
+    fn drawn(&mut self, ctx: &egui::Context, step: impl FnOnce(&mut Trail) -> [f32; 4]) -> Rect {
+        let [left, top, right, bottom] = step(&mut self.trail);
+        if self.trail.moving() {
+            ctx.request_repaint();
+        }
+        Rect::from_min_max(pos2(left, top), pos2(right, bottom))
+    }
+
+    pub fn moving(&self) -> bool {
+        self.trail.moving()
+    }
+}
+
+fn edges(r: Rect) -> [f32; 4] {
+    [r.left(), r.top(), r.right(), r.bottom()]
 }
 
 /// Something on top of everything else: a menu or a dialog.
@@ -1004,6 +1166,9 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, options: &[(T, String)], valu
         if on {
             chosen = Some(*part);
         }
+        if r.is_pointer_button_down_on() && !on {
+            ui.painter().rect_filled(*part, PILL, c.groove);
+        }
         let t = glide_on(ui.ctx(), r.id.with("on"), on);
         let color = if on || r.hovered() { c.ink } else { c.muted };
         ui.painter().galley(part.center() - text.size() / 2.0 - vec2(0.0, 2.0 * t), text, color);
@@ -1043,6 +1208,9 @@ pub fn sections<T: PartialEq + Copy>(ui: &mut Ui, options: &[(T, Icon, &str)], v
         }
         let on = *v == *value;
         r.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), on, *name));
+        if r.is_pointer_button_down_on() {
+            ui.painter().rect_filled(row(i).shrink(2.0), 12.0, c.groove);
+        }
         let color = if on || r.hovered() { c.ink } else { c.muted };
         let middle = row(i).left_center();
         icon(ui.painter(), *sign, middle + vec2(24.0, 0.0), 17.0, color);
@@ -1307,7 +1475,9 @@ pub fn option(ui: &mut Ui, on: bool, text: &str) -> Response {
     let c = palette(ui);
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
     r.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), on, text));
-    if r.hovered() || r.has_focus() {
+    if r.is_pointer_button_down_on() {
+        ui.painter().rect_filled(rect, 11.0, c.groove);
+    } else if r.hovered() || r.has_focus() {
         ui.painter().rect_filled(rect, 11.0, c.raised);
     }
     if on {
@@ -1323,26 +1493,56 @@ pub fn option(ui: &mut Ui, on: bool, text: &str) -> Response {
     r
 }
 
-/// Slider: red up to the raised knob.
+/// Slider: red up to the raised knob. The knob stays where it was grabbed, a click next to it brings it there.
 fn slider(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>, step: f64, width: f32, name: &str) -> Response {
+    const KNOB: f32 = 22.0;
     let c = palette(ui);
-    let r = ui
+    let mut r = ui
         .scope(|ui| {
-            // egui moves it, also with the keyboard. What it draws is not visible.
+            // egui moves it with the keyboard and for screen readers. What it draws is not visible.
             ui.set_opacity(0.0);
             ui.spacing_mut().slider_width = width;
+            ui.spacing_mut().interact_size.y = 32.0;
             ui.add(egui::Slider::new(value, range.clone()).step_by(step).show_value(false).handle_shape(egui::style::HandleShape::Circle))
         })
         .inner;
+    // Above it, for the mouse.
+    let mouse = ui.interact(r.rect, r.id.with("mouse"), Sense::DRAG);
+    let way = r.rect.x_range().shrink(KNOB / 2.0);
+    let held = r.id.with("held");
+    let pointer = ui.input(|i| i.pointer.latest_pos()).filter(|_| mouse.is_pointer_button_down_on());
+    let middle = r.rect.center().y;
+    let real = |value: f32| Rect::from_center_size(pos2(egui::remap_clamp(value, range.clone(), way), middle), Vec2::ZERO);
+    let mut follower: Follower = ui.data(|d| d.get_temp(r.id)).unwrap_or_default();
+    let at = if let Some(p) = pointer {
+        let grip = ui.data(|d| d.get_temp::<f32>(held)).unwrap_or_else(|| {
+            r.request_focus();
+            let off = real(*value).left() - p.x;
+            if off.abs() <= KNOB / 2.0 { off } else { 0.0 }
+        });
+        ui.data_mut(|d| d.insert_temp(held, grip));
+        let free = p.x + grip;
+        let new = egui::remap_clamp(free, way, range.clone());
+        let new = (new as f64 / step).round() as f32 * step as f32;
+        if new != *value {
+            *value = new;
+            r.mark_changed();
+        }
+        follower.drag(ui.ctx(), Rect::from_center_size(pos2(free, middle), Vec2::ZERO), real(new), [false; 4])
+    } else {
+        ui.data_mut(|d| d.remove::<f32>(held));
+        follower.rest(ui.ctx(), real(*value), false)
+    };
+    ui.data_mut(|d| d.insert_temp(r.id, follower));
     let now = *value;
     r.widget_info(|| WidgetInfo::slider(ui.is_enabled(), now as f64, name));
     let track = Rect::from_center_size(r.rect.center(), vec2(r.rect.width(), 10.0));
     inset(ui.painter(), track, PILL);
-    let x = egui::remap_clamp(now, range, r.rect.x_range().shrink(r.rect.height() / 2.5));
-    let done = Rect::from_min_max(track.min + vec2(3.0, 3.0), pos2(x, track.bottom() - 3.0));
+    let x = at.left();
+    let done = Rect::from_min_max(track.min + vec2(3.0, 3.0), pos2(x.max(track.left() + 3.0), track.bottom() - 3.0));
     ui.painter().rect_filled(done, 2.0, c.mark);
-    let knob = Rect::from_center_size(pos2(x, track.center().y), Vec2::splat(22.0));
-    raised(ui.painter(), knob, PILL, Height::Small, c.raised);
+    let knob = Rect::from_center_size(pos2(x, track.center().y), Vec2::splat(KNOB));
+    raised(ui.painter(), knob, PILL, Height::Small, if pointer.is_some() { c.ground } else { c.raised });
     if r.has_focus() {
         focus(ui.painter(), knob, PILL);
     }
@@ -1528,6 +1728,94 @@ mod tests {
         }
         assert!(most > 101.0 && most < 150.0, "{most}");
         assert_eq!(s, Spring::resting(100.0));
+    }
+
+    const TICK: f32 = 1.0 / 60.0;
+
+    fn square(x: f32) -> [f32; 4] {
+        [x, 0.0, x + 50.0, 50.0]
+    }
+
+    #[test]
+    fn dragging_follows_the_mouse_exactly_and_stops_softly_at_limits() {
+        let mut t = Trail::default();
+        t.rest(TICK, square(0.0), false);
+        for x in (0..300).step_by(7).map(|x| x as f32) {
+            assert_eq!(t.drag(TICK, square(x), square(x), [false; 4]), square(x));
+        }
+        // The limit is at 294: it goes on a little, less and less, and never far.
+        let mut last = [294.0, 0.0];
+        for x in (301..3000).step_by(7).map(|x| x as f32) {
+            let at = t.drag(TICK, square(x), square(294.0), [false; 4])[0];
+            let step = at - last[0];
+            assert!(step > 0.0 && step < 7.0 && at < 294.0 + Trail::ROOM, "{x}: {at}");
+            assert!(last[1] == 0.0 || step <= last[1] + 0.01, "{x}: {step} after {}", last[1]);
+            last = [at, step];
+        }
+        let mut at = last[0];
+        for _ in 0..90 {
+            let now = t.rest(TICK, square(294.0), false)[0];
+            assert!((now - at).abs() < 12.0 && now >= 293.0, "{at} to {now}");
+            at = now;
+        }
+        assert!(at == 294.0 && !t.moving());
+    }
+
+    #[test]
+    fn snapping_glides_to_the_line_and_away_from_it() {
+        let mut t = Trail::default();
+        let mut last = 80.0;
+        // The line is at 100 and holds everything closer than 8.
+        for x in (160..=280).chain((160..280).rev()).map(|x| x as f32 / 2.0) {
+            let snapped = (x - 100.0).abs() <= 8.0;
+            let at = t.drag(TICK, square(x), square(if snapped { 100.0 } else { x }), [snapped, false, snapped, false])[0];
+            assert!((at - last).abs() < 3.0, "at {x}: {last} to {at}");
+            last = at;
+        }
+        for _ in 0..60 {
+            last = t.drag(TICK, square(95.0), square(100.0), [true, false, true, false])[0];
+        }
+        assert_eq!(last, 100.0);
+    }
+
+    #[test]
+    fn another_place_is_reached_without_a_jump() {
+        // Letting go on another display, choosing a layout, and grabbing it in the middle of that. No step is
+        // larger than the fastest one of a spring over the longest way, 400 points.
+        let most = 400.0 * TAU / MENU.response / std::f32::consts::E * TICK * 1.05;
+        let mut t = Trail::default();
+        t.rest(TICK, square(0.0), true);
+        let mut last = 0.0;
+        for i in 0..200 {
+            let at = match i {
+                0..4 => t.rest(TICK, square(400.0), true),
+                4..8 => t.rest(TICK, square(100.0), true),
+                8..30 => t.drag(TICK, square(100.0 + i as f32), square(100.0 + i as f32), [false; 4]),
+                30..60 => t.drag(TICK, square(100.0 + i as f32), square(300.0), [false; 4]),
+                _ => t.rest(TICK, square(300.0), true),
+            }[0];
+            assert!((at - last).abs() < most, "step {i}: {last} to {at}");
+            last = at;
+        }
+        assert!(last == 300.0 && !t.moving());
+        // A window that changes its size takes everything along at once.
+        assert_eq!(t.rest(TICK, square(50.0), false), square(50.0));
+    }
+
+    #[test]
+    fn only_a_throw_swings_after_letting_go() {
+        for (speed, swings) in [(100.0, false), (1200.0, true)] {
+            let mut t = Trail::default();
+            let mut x = 0.0;
+            for _ in 0..20 {
+                x += speed * TICK;
+                t.drag(TICK, square(x), square(x), [false; 4]);
+            }
+            let list: Vec<f32> = (0..60).map(|_| t.rest(TICK, square(x), false)[0] - x).collect();
+            let most = list.iter().copied().fold(0.0, f32::max);
+            assert!(if swings { most > 2.0 && most < 40.0 } else { most == 0.0 }, "{speed}: {most}");
+            assert_eq!(list.last(), Some(&0.0));
+        }
     }
 
     #[test]

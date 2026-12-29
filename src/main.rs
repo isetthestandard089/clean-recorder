@@ -2,6 +2,7 @@
 // The sample data needs only a part of the program.
 #![cfg_attr(feature = "sample", allow(dead_code))]
 
+mod background;
 mod model;
 mod platform;
 mod theme;
