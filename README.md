@@ -4,11 +4,12 @@
 
 <p align="center">Screen recorder for Windows 11. The video shows only the wallpaper, icons and apps you choose.</p>
 
-![Demo: choose apps and displays, arrange them, place the webcam, cover private areas, check the sound, pick a platform, record](docs/demo.gif)
+![Demo: choose apps and displays, arrange them, place the webcam, change wallpaper and taskbar, cover private areas, pick a platform, check the sound, record](docs/demo.gif)
 
 [Watch the demo in full quality](docs/demo.mp4)
 
 - Records a clean desktop: no private icons, no unexpected windows
+- Eight wallpapers or your own picture, with a light or dark taskbar
 - Place your windows before you record: every app appears exactly there
 - Blur or cover private areas, before the first picture and while recording
 - One display, several or all of them: freely arranged in one video, or one video per display
@@ -32,9 +33,9 @@
 | --- | --- | --- |
 | ![Main window: preview, apps on the right, sources and the record button at the bottom](docs/screenshot.png) | ![A display is moved in the preview and snaps to the one next to it](docs/arrange.png) | ![Menu with the videos of three displays](docs/per-display.png) |
 
-| Vertical for TikTok | While recording | Result |
+| Vertical for TikTok | Wallpaper and taskbar | While recording |
 | --- | --- | --- |
-| ![Main window with the TikTok format, dark look](docs/formats.png) | ![Control window with the settings while recording, dark look](docs/control.png) | ![Frame of a finished video](docs/result.png) |
+| ![Main window with the menu of formats, dark look](docs/formats.png) | ![Desktop page with wallpapers and the color of the taskbar, dark look](docs/desktop.png) | ![Finished video next to the control window with the volumes](docs/control.png) |
 
 ## Start
 
@@ -67,7 +68,7 @@ Afterwards the preview shows the name of your video and **Show in folder**. The 
 2. Open **Blur** in the small window, click **Add area** and drag over whatever nobody should see.
 3. Click **Done**. The places and the areas are saved, and the preview shows them.
 
-![Preview with two covered parts of the browser, next to the small window with the list of blur areas](docs/blur.png)
+![Desktop with two covered parts of the browser, next to the small window with the list of blur areas](docs/blur.png)
 
 ### Places
 
@@ -99,7 +100,7 @@ The main window turns into a small control window. It is not visible in the vide
 - **Apps**: add or remove apps. **On launch** starts the app right away or brings its window to the front, **Open** lets you open it yourself, **Hidden** removes it from the video.
 - **Sound**: microphone and PC sound with volume, mute and live level, also for every app in the video. An app you add gets its row by itself.
 - **Blur**: add, change and remove [blur areas](#blur-areas)
-- **Settings**: webcam with its shape, wallpaper, taskbar, mouse pointer and notifications
+- **Settings**: webcam with its shape, wallpaper, taskbar and its color, mouse pointer and notifications
 
 Press **Ctrl+Shift+F6** to hide the control window and to show it again. The recording continues.
 
@@ -148,6 +149,17 @@ In the main window these keys work, as in most programs:
 | **Ctrl+Z** | Take back the last step in the arrangement |
 | **Esc** | Close what was opened last |
 | **Tab**, **Space**, arrow keys | Reach and use everything without a mouse |
+
+## Wallpaper and taskbar
+
+**Desktop** on the right has what is behind your windows in the video:
+
+- **Wallpaper**: four with light and depth, four plain ones, or **Your image**. The wallpaper of Windows stays as it is.
+- **Show taskbar** and **Taskbar color**: a taskbar with only the icons of your apps, **Light** or **Dark**
+- **Show mouse pointer**
+- **Hide notifications**, see below
+
+All of this can be changed while recording too, and templates remember it.
 
 ## Notifications
 
@@ -335,7 +347,7 @@ The program is then in `target\release\clean-recorder.exe`.
 | `src/theme.rs` | Colors, distances, fonts and controls of the user interface |
 | `src/background.rs` | Slow work in the background, so that the user interface never waits |
 | `src/model.rs` | Settings, templates, arrangement of displays, app name (`APP_NAME`) |
-| `src/wallpaper.rs` | Wallpapers |
+| `src/wallpaper.rs` | Wallpapers, with the pictures in `assets/wallpapers` |
 | `src/platform/windows/display.rs` | Connected displays |
 | `src/platform/windows/apps.rs` | Reads and starts installed apps |
 | `src/platform/windows/filter.rs` | Decides which windows are visible and which apps are heard |
