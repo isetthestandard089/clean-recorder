@@ -826,7 +826,7 @@ impl App {
             });
             ui.add_space(6.0);
             theme::page(ui, "settings-page", at, true, |ui| {
-                egui::ScrollArea::vertical().id_salt(at).auto_shrink([false, false]).show(ui, |ui| {
+                theme::list(ui).id_salt(at).auto_shrink([false, false]).show(ui, |ui| {
                     // Room for the shadows, the list cuts them off otherwise.
                     Frame::new().inner_margin(Margin { left: 6, right: 14, top: 4, bottom: 10 }).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 10.0;
@@ -933,7 +933,7 @@ impl App {
             }
             ui.add_space(2.0);
             let height = (ctx.content_rect().height() - 300.0).clamp(200.0, 560.0);
-            egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
+            theme::list(ui).max_height(height).min_scrolled_height(height).show(ui, |ui| {
                 Frame::new().inner_margin(Margin { left: 6, right: 14, top: 4, bottom: 10 }).show(ui, |ui| {
                     if let Some(app) = self.sound_settings(ui, state.levels.as_ref(), live) {
                         check.open_app(app);
@@ -1949,7 +1949,7 @@ impl App {
             match self.page {
                 Page::Apps => self.app_list(ui),
                 page => {
-                    egui::ScrollArea::vertical().id_salt(page as u8).auto_shrink([false, false]).show(ui, |ui| {
+                    theme::list(ui).id_salt(page as u8).auto_shrink([false, false]).show(ui, |ui| {
                         // Room for the shadows, the list cuts them off otherwise.
                         Frame::new().inner_margin(Margin { left: 6, right: 14, top: 4, bottom: 10 }).show(ui, |ui| match page {
                             Page::Sound => {
@@ -2373,7 +2373,7 @@ impl App {
             }
         };
         if rows as f32 * (height + gap) - gap > DISPLAYS_HEIGHT {
-            egui::ScrollArea::vertical().id_salt("displays").max_height(DISPLAYS_HEIGHT).show(ui, |ui| {
+            theme::list(ui).id_salt("displays").max_height(DISPLAYS_HEIGHT).show(ui, |ui| {
                 // Room for the shadows, the list cuts them off otherwise.
                 Frame::new().inner_margin(Margin { left: 6, right: 14, top: 4, bottom: 6 }).show(ui, tiles);
             });
@@ -2513,11 +2513,12 @@ impl App {
             return;
         }
 
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, ROW - 8.0, visible.len(), |ui, range| {
+        theme::list(ui).auto_shrink([false, false]).show_rows(ui, ROW - 8.0, visible.len(), |ui, range| {
             for &i in &visible[range] {
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW - 8.0), Sense::hover());
                 ui.painter().hline(rect.x_range(), rect.bottom() + 4.0, line(1.0, palette(ui).muted.gamma_multiply(0.18)));
-                let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("row", i)).layout(Layout::left_to_right(Align::Center)));
+                // An id of its own: otherwise it changes while scrolling, and the row loses the keyboard focus and its menu.
+                let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).id(("app", i)).layout(Layout::left_to_right(Align::Center)));
                 let ui = &mut row;
                 let a = &mut self.apps[i];
                 let before = a.choice;
@@ -2563,6 +2564,10 @@ impl App {
                 if a.choice != before || forget {
                     self.dirty = true;
                     self.look_again();
+                }
+                // Only visible lines are there, so the Tab key needs the next one in time.
+                if theme::new_focus_in(ui.ctx(), rect) {
+                    ui.scroll_to_rect(rect.expand2(vec2(0.0, ROW)), None);
                 }
             }
         });
@@ -3521,7 +3526,49 @@ fn note_time(ctx: &egui::Context, frame: &eframe::Frame) {
     }
 }
 
+/// For tests: writes which control has the keyboard focus, also while another program is in front.
+#[cfg(feature = "check")]
+fn note_focus(ctx: &egui::Context) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = ctx.memory(|m| m.focused()).map_or(0, |id| id.value());
+    if LAST.swap(now, Ordering::Relaxed) != now
+        && let Some(path) = std::env::var_os("CLEAN_RECORDER_FOCUS")
+    {
+        let _ = std::fs::write(path, now.to_string());
+    }
+}
+
+/// For tests: keys from a file, one per line such as "Ctrl+F" or "text abc", so that none of them can reach another program.
+#[cfg(feature = "check")]
+fn test_keys(raw: &mut egui::RawInput) {
+    let Some(path) = std::env::var_os("CLEAN_RECORDER_KEYS") else { return };
+    let Ok(list) = std::fs::read_to_string(&path) else { return };
+    let _ = std::fs::remove_file(&path);
+    for l in list.lines() {
+        if let Some(text) = l.strip_prefix("text ") {
+            raw.events.push(egui::Event::Text(text.into()));
+            continue;
+        }
+        let modifiers = egui::Modifiers { ctrl: l.contains("Ctrl+"), command: l.contains("Ctrl+"), shift: l.contains("Shift+"), ..Default::default() };
+        let Some(key) = l.rsplit('+').next().and_then(egui::Key::from_name) else { continue };
+        raw.modifiers = modifiers;
+        for pressed in [true, false] {
+            raw.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+        }
+    }
+}
+
 impl eframe::App for App {
+    #[cfg(feature = "check")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        test_keys(raw);
+        note_focus(ctx);
+        if let Some(zoom) = std::env::var("CLEAN_RECORDER_ZOOM").ok().and_then(|z| z.parse().ok()) {
+            ctx.set_zoom_factor(zoom);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(feature = "check")]
         note_time(ctx, _frame);

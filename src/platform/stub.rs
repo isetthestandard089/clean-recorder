@@ -12,9 +12,9 @@ pub enum AppEvent {
 pub fn startup() {}
 pub fn attach(_cc: &eframe::CreationContext<'_>) {}
 pub fn exclude_from_capture(_on: bool) {}
-/// Whether Windows shows animations.
+/// Whether Windows shows animations. `CLEAN_RECORDER_STILL=1` for none.
 pub fn animations() -> bool {
-    true
+    number("CLEAN_RECORDER_STILL", 0) == 0
 }
 /// Only F5 is taken, to see how that looks.
 pub fn shortcut_free(s: &Shortcut) -> bool {

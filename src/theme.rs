@@ -416,6 +416,9 @@ struct Floating {
     /// What it looked like last. Once it is closed, only this picture goes back; it takes no clicks.
     picture: Vec<egui::epaint::ClippedShape>,
     shown: u64,
+    open: bool,
+    /// What had the keyboard focus before, it gets that back.
+    before: Option<egui::Id>,
 }
 
 #[derive(Clone, Default)]
@@ -440,10 +443,14 @@ fn solid(share: f32) -> f32 {
 
 /// Before drawing something that floats: how far it has come. `layer`: where it is drawn, `from`: where it grows from.
 fn float(ctx: &egui::Context, layer: egui::LayerId, from: Pos2, pace: Pace) -> f32 {
+    let focused = ctx.memory(|m| m.focused());
     let all = AllFloating::of(ctx);
     let mut all = all.0.lock().unwrap();
-    let new = || Floating { glide: Glide { spring: Spring::resting(0.0), at: 0.0 }, pace, from, picture: Vec::new(), shown: 0 };
+    let new = || Floating { glide: Glide { spring: Spring::resting(0.0), at: 0.0 }, pace, from, picture: Vec::new(), shown: 0, open: false, before: None };
     let f = all.entry(layer.id).or_insert_with(new);
+    if !std::mem::replace(&mut f.open, true) {
+        f.before = focused;
+    }
     (f.from, f.shown) = (from, ctx.cumulative_pass_nr());
     let share = f.glide.follow(ctx, 1.0, pace).clamp(0.0, 1.0);
     ctx.set_transform_layer(layer, grown(from, share));
@@ -469,9 +476,16 @@ fn remember(ctx: &egui::Context, layer: egui::LayerId, share: f32) {
 pub fn leave(ctx: &egui::Context) {
     let all = AllFloating::of(ctx);
     let now = ctx.cumulative_pass_nr();
-    all.0.lock().unwrap().retain(|id, f| {
+    let mouse = ctx.input(|i| i.pointer.any_click() || i.pointer.any_pressed());
+    let there = |id: egui::Id| ctx.viewport(|v| v.this_pass.widgets.contains(id));
+    let mut focus = None;
+    let mut all = all.0.lock().unwrap();
+    all.retain(|id, f| {
         if f.shown == now {
             return true;
+        }
+        if std::mem::take(&mut f.open) && !mouse {
+            focus = f.before;
         }
         let share = f.glide.follow(ctx, 0.0, f.pace).clamp(0.0, 1.0);
         if share < 0.01 {
@@ -489,6 +503,49 @@ pub fn leave(ctx: &egui::Context) {
         }
         true
     });
+    if let Some(id) = focus {
+        if ctx.memory(|m| m.focused()).is_some_and(there) {
+            // A dialog that came out of a menu has the focus now. It gives it back to the button of the menu.
+            all.values_mut().filter(|f| f.open && !f.before.is_some_and(there)).for_each(|f| f.before = Some(id));
+        } else {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
+    drop(all);
+    pass_scroll_bar(ctx);
+    // The focus must never point at something that is gone, for example the button of a menu whose line replaced it:
+    // AccessKit ends the program then.
+    if let Some(id) = ctx.memory(|m| m.focused()).filter(|id| !there(*id)) {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+}
+
+/// The Tab key would stop at every scroll bar, which has no name and shows no focus. It goes on to the next control instead.
+fn pass_scroll_bar(ctx: &egui::Context) {
+    let back = ctx.input(|i| i.modifiers.shift);
+    let next = ctx.memory(|m| m.focused()).and_then(|id| {
+        ctx.viewport(|v| {
+            let all = &v.this_pass.widgets;
+            // No control is that thin.
+            let bar = |w: &egui::WidgetRect| w.rect.size().min_elem() < 14.0;
+            let (layer, at) = all.order(id).filter(|_| all.get(id).is_some_and(bar))?;
+            let list: Vec<_> = all.get_layer(layer).collect();
+            let free = |w: &&&egui::WidgetRect| w.enabled && w.sense.is_focusable() && !bar(w);
+            let (before, after) = (&list[..at], &list[at + 1..]);
+            if back { before.iter().rev().chain(after.iter().rev()).find(free) } else { after.iter().chain(before).find(free) }.map(|w| w.id)
+        })
+    });
+    if let Some(id) = next {
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+}
+
+/// Whether something in `rect` has only just got the keyboard focus.
+pub fn new_focus_in(ctx: &egui::Context, rect: Rect) -> bool {
+    let id = ctx.memory(|m| m.focused());
+    let inside = id.is_some_and(|id| ctx.viewport(|v| v.this_pass.widgets.get(id).is_some_and(|w| rect.contains(w.rect.center()))));
+    let key = egui::Id::new("focus in a list");
+    inside && ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default(key), id) != id)
 }
 
 /// Whether a menu or a dialog was open in the picture before.
@@ -1201,7 +1258,7 @@ fn segments<T: PartialEq + Copy>(ui: &mut Ui, options: &[(T, Option<Icon>, &str)
     }
     for ((part, r, v, sign, name), text) in parts.iter().zip(texts) {
         let on = *v == *value;
-        r.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), on, *name));
+        r.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), on, name.trim()));
         if on {
             chosen = Some(*part);
         }
@@ -1416,7 +1473,7 @@ pub fn switch_row(ui: &mut Ui, on: &mut bool, name: &str) -> bool {
 /// Without a value (`empty`) the label takes its place. A `low` one shows its label only then.
 fn field(ui: &mut Ui, sign: Icon, label: &str, width: f32, empty: bool, low: bool) -> (Rect, Ui, Response) {
     let c = palette(ui);
-    let (rect, r) = ui.allocate_exact_size(vec2(width, if low { 38.0 } else { FIELD_HEIGHT }), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(vec2(width, if low { 38.0 } else { FIELD_HEIGHT }), Sense::CLICK);
     inset(ui.painter(), rect, PILL);
     icon(ui.painter(), sign, pos2(rect.left() + 25.0, rect.center().y), 17.0, c.muted);
     let inner = Rect::from_min_max(rect.min + vec2(44.0, 6.0), rect.max - vec2(20.0, 5.0));
@@ -1492,7 +1549,12 @@ pub fn menu_with_room(button: &Response, width: f32, content: impl FnOnce(&mut U
     let window = ctx.viewport_rect();
     // Above or below the button, wherever more fits; less gap, frame and a little distance to the edge.
     let room = (window.bottom() - button.rect.bottom()).max(button.rect.top() - window.top()) - 34.0;
-    let popup = egui::Popup::menu(button).gap(SPACE).frame(Frame::NONE);
+    // A line that was chosen closes it, see `option`. Switches do not. The Tab key goes to the lines, not to the menu itself.
+    let popup = egui::Popup::menu(button)
+        .gap(SPACE)
+        .frame(Frame::NONE)
+        .sense(Sense::CLICK)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     if !popup.is_open() {
         // With a click on the button it is open from this picture on.
         if !button.clicked() {
@@ -1541,16 +1603,23 @@ pub fn dialog(ctx: &egui::Context, name: &str, from: Option<Pos2>, margin: i8, c
     modal.should_close()
 }
 
+/// Every list that scrolls. With a mouse nobody drags the content itself, and without that the Tab key does not stop at
+/// the list as a whole.
+pub fn list(ui: &Ui) -> egui::ScrollArea {
+    let drag = ui.input(|i| i.has_touch_screen());
+    egui::ScrollArea::vertical().scroll_source(egui::scroll_area::ScrollSource { drag, ..Default::default() })
+}
+
 /// List that is as high as its content, up to `height`.
 pub fn scroll(ui: &mut Ui, height: f32, content: impl FnOnce(&mut Ui)) {
     // Without the smallest height a menu would keep the height it had when it was opened first.
-    egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
+    list(ui).max_height(height).min_scrolled_height(height).show(ui, |ui| {
         ui.set_width(ui.available_width());
         content(ui);
     });
 }
 
-/// Line in a menu; a chosen one has a red dot and bold text.
+/// Line in a menu; a chosen one has a red dot and bold text. A click closes the menu, also with the keyboard.
 pub fn option(ui: &mut Ui, on: bool, text: &str) -> Response {
     let c = palette(ui);
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
@@ -1569,6 +1638,9 @@ pub fn option(ui: &mut Ui, on: bool, text: &str) -> Response {
     ui.painter().galley(pos2(rect.left() + 25.0, rect.center().y - text.size().y / 2.0), text, c.ink);
     if r.has_focus() {
         ui.painter().rect_stroke(rect, 11.0, line(2.0, c.ink), StrokeKind::Inside);
+    }
+    if r.clicked() {
+        ui.close();
     }
     r
 }
@@ -1939,6 +2011,118 @@ mod tests {
         // Stops at the end.
         (0..5).for_each(|_| press(Key::ArrowRight, &mut percent, &mut muted));
         assert_eq!(percent, 150);
+    }
+
+    #[test]
+    fn tab_passes_the_scroll_bar() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let tab = |modifiers| {
+            let mut names = Vec::new();
+            let event = Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers };
+            for events in [vec![event], Vec::new()] {
+                let input = egui::RawInput { events, modifiers, ..Default::default() };
+                let _ = ctx.run(input, |ctx| {
+                    names.clear();
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let lines = list(ui).max_height(60.0).show(ui, |ui| [0, 1, 2].map(|i| ui.add_sized([100.0, 40.0], egui::Button::new(format!("{i}")))));
+                        names.extend(lines.inner.map(|r| r.id));
+                        names.push(ui.button("After").id);
+                    });
+                    leave(ctx);
+                });
+            }
+            let focused = ctx.memory(|m| m.focused());
+            names.iter().position(|id| Some(*id) == focused)
+        };
+        let there: Vec<_> = (0..4).map(|_| tab(Modifiers::NONE)).collect();
+        assert_eq!(there, [Some(0), Some(1), Some(2), Some(3)]);
+        let back: Vec<_> = (0..3).map(|_| tab(Modifiers::SHIFT)).collect();
+        assert_eq!(back, [Some(2), Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn focus_goes_back_only_to_what_is_still_there() {
+        use egui::{Event, Key, Modifiers};
+        for stays in [true, false] {
+            let ctx = egui::Context::default();
+            setup(&ctx);
+            ctx.enable_accesskit();
+            let (mut chosen, mut button) = (false, None);
+            let mut press = |key: Option<Key>, chosen: &mut bool| {
+                let events = key.into_iter().flat_map(|key| {
+                    [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE })
+                });
+                let input = egui::RawInput { events: events.collect(), ..Default::default() };
+                let out = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if stays || !*chosen {
+                            let r = ui.button("Menu");
+                            button = Some(r.id);
+                            menu_with_room(&r, 200.0, |ui, _| *chosen |= option(ui, false, "One").clicked());
+                        }
+                    });
+                    leave(ctx);
+                });
+                let update = out.platform_output.accesskit_update.unwrap();
+                let there = update.nodes.iter().any(|(id, _)| *id == update.focus);
+                assert!(there, "the focus points at something that is gone");
+            };
+            for key in [Key::Tab, Key::Space, Key::Tab, Key::Enter] {
+                press(Some(key), &mut chosen);
+                press(None, &mut chosen);
+            }
+            assert!(chosen, "the menu works with the keyboard");
+            (0..3).for_each(|_| press(None, &mut chosen));
+            assert_eq!(ctx.memory(|m| m.focused()), button.filter(|_| stays));
+        }
+    }
+
+    #[test]
+    fn dialog_out_of_a_menu_keeps_the_focus_and_gives_it_back() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let (mut asks, mut button, mut field) = (false, None, None);
+        let mut press = |key: Option<Key>, asks: &mut bool| {
+            let event = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+            let input = egui::RawInput { events: key.map(event).into_iter().collect(), ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                let before = *asks;
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let r = ui.button("Menu");
+                    button = Some(r.id);
+                    menu_with_room(&r, 200.0, |ui, _| *asks |= option(ui, false, "Save").clicked());
+                });
+                if *asks {
+                    let closed = dialog(ctx, "ask", None, 10, |ui| {
+                        let r = ui.text_edit_singleline(&mut String::new());
+                        field = Some(r.id);
+                        if !before {
+                            r.request_focus();
+                        }
+                    });
+                    *asks = !closed;
+                }
+                leave(ctx);
+            });
+            (ctx.memory(|m| m.focused()), button, field)
+        };
+        for key in [Key::Tab, Key::Space, Key::Tab, Key::Enter] {
+            press(Some(key), &mut asks);
+            press(None, &mut asks);
+        }
+        let (focused, _, field) = (0..3).map(|_| press(None, &mut asks)).last().unwrap();
+        assert!(asks && focused.is_some());
+        assert_eq!(focused, field);
+        // The first Esc belongs to the text field, as everywhere in egui, if it takes it.
+        for key in [Some(Key::Escape), None, None, None] {
+            press(key, &mut asks);
+        }
+        assert!(!asks);
+        let (focused, button, _) = press(None, &mut asks);
+        assert_eq!(focused, button);
     }
 
     #[test]
