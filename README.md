@@ -43,6 +43,10 @@ All [known limits](docs/guide.md#known-limits)
 
 ## Ideas for later
 
+- [ ] Zoom in on the mouse with a shortcut while recording; blur areas stay covered
+- [ ] With **Fill video**, the visible part follows the mouse, for TikTok, Reels and Shorts
+- [ ] Highlight mouse clicks with a ring around the pointer
+- [ ] Show shortcuts such as **Ctrl+C** in the video, but never normal typing, so that no password appears
 - [ ] Remember the position of the control window after closing the program
 - [ ] Signed program and installation with winget
 - [ ] User interface in more languages
